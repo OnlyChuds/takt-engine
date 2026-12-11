@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   ArrowRight,
   Check,
   ChevronDown,
@@ -9,7 +10,11 @@ import {
   FileText,
   Inbox,
   Loader2,
+  MailCheck,
+  PlugZap,
+  RefreshCw,
   Reply,
+  Scale,
   Send,
 } from "lucide-react";
 import {
@@ -34,37 +39,65 @@ export interface CaseWorkbenchProps {
   onToggleEvidence: () => void;
   onRefreshCase: (caseId: string) => Promise<void>;
   onNotify: (kind: "success" | "error" | "info", message: string) => void;
+  totalCases?: number;
+  busyAction?: string | null;
+  onOpenOnboard?: () => void;
+  onSync?: () => void;
+  onOpenBrief?: () => void;
+  onOpenSearch?: () => void;
+  onOpenPolicies?: () => void;
 }
 
 function severityDotClass(severity: string): string {
   switch ((severity || "").toLowerCase()) {
     case "critical":
-      return "bg-[#DC2626]";
+      return "bg-[#FF3B30]";
     case "high":
-      return "bg-[#D97706]";
+      return "bg-[#FF9500]";
     case "medium":
-      return "bg-[#2563EB]";
+      return "bg-[#0071E3]";
     default:
-      return "bg-[#9CA3AF]";
+      return "bg-[#AEAEB2]";
   }
 }
 
-function statusTextLabel(status: string): { label: string; className: string } {
+function statusPillInfo(status: string): { label: string; pillClass: string } {
   switch ((status || "").toLowerCase()) {
     case "reply_received":
-      return { label: "Reply received", className: "text-[#2563EB]" };
+      return {
+        label: "Reply received",
+        pillClass: "bg-[#0071E3]/10 text-[#0071E3]",
+      };
     case "agent_sent":
-      return { label: "Agent sent", className: "text-[#4B5563]" };
+      return {
+        label: "Agent sent",
+        pillClass: "bg-black/[0.05] text-[#6E6E73]",
+      };
     case "resolved":
-      return { label: "Resolved", className: "text-[#059669]" };
+      return {
+        label: "Resolved",
+        pillClass: "bg-[#34C759]/12 text-[#1D8348]",
+      };
     case "approved":
-      return { label: "Approved", className: "text-[#059669]" };
+      return {
+        label: "Approved",
+        pillClass: "bg-[#34C759]/12 text-[#1D8348]",
+      };
     case "dismissed":
-      return { label: "Dismissed", className: "text-[#6B7280]" };
+      return {
+        label: "Dismissed",
+        pillClass: "bg-black/[0.05] text-[#86868B]",
+      };
     case "awaiting_approval":
-      return { label: "Awaiting approval", className: "text-[#D97706]" };
+      return {
+        label: "Awaiting approval",
+        pillClass: "bg-[#FF9500]/12 text-[#B25000]",
+      };
     default:
-      return { label: "Open", className: "text-[#6B7280]" };
+      return {
+        label: "Open",
+        pillClass: "bg-black/[0.05] text-[#6E6E73]",
+      };
   }
 }
 
@@ -81,22 +114,23 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
   if (!hasDetails) return null;
 
   return (
-    <div className="mt-3 rounded-md border border-[#E5E7EB] bg-[#F8F9FA] p-3 space-y-2">
+    <div className="mt-3.5 space-y-2.5 rounded-2xl border border-black/[0.05] bg-[#F5F5F7] p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-[#4B5563]">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[#6E6E73]">
           Extracted Commitment
         </span>
         <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium">
           {update.sentiment && (
-            <span className="text-[#4B5563] capitalize">
-              Sentiment: <span className="text-[#111827]">{update.sentiment}</span>
+            <span className="capitalize text-[#6E6E73]">
+              Sentiment:{" "}
+              <span className="text-[#1D1D1F]">{update.sentiment}</span>
             </span>
           )}
           {update.resolves_case != null && (
-            <span className="inline-flex items-center gap-1.5 text-[#111827]">
+            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
               <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  update.resolves_case ? "bg-[#059669]" : "bg-[#D97706]"
+                className={`h-2 w-2 rounded-full ${
+                  update.resolves_case ? "bg-[#34C759]" : "bg-[#FF9500]"
                 }`}
               />
               {update.resolves_case ? "Resolves Case" : "Follow-up Needed"}
@@ -106,58 +140,58 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
       </div>
 
       {update.summary_en && (
-        <p className="text-xs leading-relaxed text-[#4B5563]">
+        <p className="text-[13px] leading-relaxed text-[#6E6E73]">
           {update.summary_en}
         </p>
       )}
 
-      <dl className="grid grid-cols-1 sm:grid-cols-3 gap-x-4 gap-y-2 border-t border-[#E5E7EB] pt-2 text-xs">
+      <dl className="grid grid-cols-1 gap-x-4 gap-y-2 border-t border-black/[0.06] pt-2.5 text-xs sm:grid-cols-3">
         {update.new_promised_date && (
           <div>
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
               Promised Date
             </dt>
-            <dd className="mt-0.5 font-mono font-semibold tabular-nums text-[#111827]">
+            <dd className="mt-0.5 font-mono font-semibold tabular-nums text-[#1D1D1F]">
               {update.new_promised_date}
             </dd>
           </div>
         )}
         {update.confirmed_qty != null && (
           <div>
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
               Confirmed Qty
             </dt>
-            <dd className="mt-0.5 font-mono font-semibold tabular-nums text-[#111827]">
+            <dd className="mt-0.5 font-mono font-semibold tabular-nums text-[#1D1D1F]">
               {formatNumber(update.confirmed_qty)}
             </dd>
           </div>
         )}
         {update.shutdown_dates && (
           <div>
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
               Constraint Dates
             </dt>
-            <dd className="mt-0.5 font-mono font-semibold text-[#D97706]">
+            <dd className="mt-0.5 font-mono font-semibold text-[#B25000]">
               {update.shutdown_dates}
             </dd>
           </div>
         )}
         {update.dispute_response && (
           <div className="sm:col-span-3">
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
               Dispute Response
             </dt>
-            <dd className="mt-0.5 text-xs text-[#111827]">
+            <dd className="mt-0.5 text-xs text-[#1D1D1F]">
               {update.dispute_response}
             </dd>
           </div>
         )}
         {update.next_recommended_action && (
           <div className="sm:col-span-3">
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
               Resolution / Next Action
             </dt>
-            <dd className="mt-0.5 text-xs text-[#4B5563]">
+            <dd className="mt-0.5 text-xs text-[#6E6E73]">
               {update.next_recommended_action}
             </dd>
           </div>
@@ -165,37 +199,37 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
       </dl>
 
       {update.po_updates && update.po_updates.length > 0 && (
-        <div className="border-t border-[#E5E7EB] pt-2">
-          <div className="mb-1.5 text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+        <div className="border-t border-black/[0.06] pt-2.5">
+          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
             Projected PO Schedule Updates ({update.po_updates.length})
           </div>
-          <div className="overflow-x-auto rounded border border-[#E5E7EB] bg-white">
+          <div className="overflow-x-auto rounded-xl border border-black/[0.06] bg-white">
             <table className="w-full text-left text-[11px]">
-              <thead className="border-b border-[#E5E7EB] bg-[#F8F9FA] text-[10px] uppercase tracking-wider text-[#6B7280]">
+              <thead className="border-b border-black/[0.06] bg-[#F5F5F7]/70 text-[10px] uppercase tracking-wider text-[#86868B]">
                 <tr>
-                  <th className="px-2.5 py-1.5">PO</th>
-                  <th className="px-2.5 py-1.5">Material</th>
-                  <th className="px-2.5 py-1.5">Date</th>
-                  <th className="px-2.5 py-1.5 text-right">Qty</th>
-                  <th className="px-2.5 py-1.5">Status</th>
+                  <th className="px-3 py-1.5">PO</th>
+                  <th className="px-3 py-1.5">Material</th>
+                  <th className="px-3 py-1.5">Date</th>
+                  <th className="px-3 py-1.5 text-right">Qty</th>
+                  <th className="px-3 py-1.5">Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E5E7EB]">
+              <tbody className="divide-y divide-black/[0.05]">
                 {update.po_updates.map((po, idx) => (
                   <tr key={`${po.po_number}-${po.material_id || idx}`}>
-                    <td className="px-2.5 py-1 font-mono font-medium text-[#111827]">
+                    <td className="px-3 py-1.5 font-mono font-medium text-[#1D1D1F]">
                       {po.po_number}
                     </td>
-                    <td className="px-2.5 py-1 font-mono text-[#4B5563]">
+                    <td className="px-3 py-1.5 font-mono text-[#6E6E73]">
                       {po.material_id || "—"}
                     </td>
-                    <td className="px-2.5 py-1 font-mono tabular-nums text-[#111827]">
+                    <td className="px-3 py-1.5 font-mono tabular-nums text-[#1D1D1F]">
                       {po.confirmed_date || "—"}
                     </td>
-                    <td className="px-2.5 py-1 text-right font-mono tabular-nums text-[#4B5563]">
+                    <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[#6E6E73]">
                       {po.qty != null ? formatNumber(po.qty) : "—"}
                     </td>
-                    <td className="px-2.5 py-1 text-[#4B5563] capitalize">
+                    <td className="px-3 py-1.5 capitalize text-[#6E6E73]">
                       {po.delivery_status || "confirmed"}
                     </td>
                   </tr>
@@ -216,6 +250,13 @@ export function CaseWorkbench({
   onToggleEvidence,
   onRefreshCase,
   onNotify,
+  totalCases = 0,
+  busyAction = null,
+  onOpenOnboard,
+  onSync,
+  onOpenBrief,
+  onOpenSearch,
+  onOpenPolicies,
 }: CaseWorkbenchProps) {
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [draftTo, setDraftTo] = useState("");
@@ -225,9 +266,9 @@ export function CaseWorkbench({
   const [customInstruction, setCustomInstruction] = useState("");
 
   const [regenerating, setRegenerating] = useState(false);
-  const [submittingMode, setSubmittingMode] = useState<
-    "send" | "log" | null
-  >(null);
+  const [submittingMode, setSubmittingMode] = useState<"send" | "log" | null>(
+    null
+  );
   const [statusUpdating, setStatusUpdating] = useState<string | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
 
@@ -289,10 +330,136 @@ export function CaseWorkbench({
 
   if (loading && !caseDetail) {
     return (
-      <main className="flex-1 min-w-0 overflow-y-auto bg-[#F8F9FA] p-6">
-        <div className="flex h-full min-h-[320px] flex-col items-center justify-center gap-2.5 text-[#6B7280]">
-          <Loader2 className="h-5 w-5 animate-spin text-[#111827]" />
-          <p className="text-xs font-medium">Loading case workbench...</p>
+      <main className="apple-card flex-1 min-w-0 overflow-y-auto p-6">
+        <div className="flex h-full min-h-[340px] flex-col items-center justify-center gap-3 text-[#6E6E73]">
+          <Loader2 className="h-5 w-5 animate-spin text-[#0071E3]" />
+          <p className="text-[13px] font-medium">Loading case workbench...</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (!caseDetail && totalCases === 0) {
+    return (
+      <main className="apple-card relative flex-1 min-w-0 overflow-y-auto">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-72 bg-[radial-gradient(ellipse_at_top,rgba(0,113,227,0.065),transparent_70%)]"
+        />
+        <div className="relative mx-auto flex min-h-full max-w-3xl flex-col items-center justify-center px-8 py-12 text-center">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0071E3]/[0.08] px-3 py-1 text-[11px] font-semibold tracking-[0.06em] uppercase text-[#0071E3]">
+            Takt Ground-Truth Engine
+          </span>
+
+          <h1 className="mt-4 text-[32px] font-semibold leading-[1.12] tracking-[-0.03em] text-[#1D1D1F] sm:text-[38px]">
+            Supply ground truth, reconciled.
+          </h1>
+
+          <p className="mt-3 max-w-xl text-[15px] leading-relaxed text-[#6E6E73]">
+            Connect your supplier portal and nightly ERP exports to detect
+            line-stop risks, audit commercial contract terms, and execute
+            policy-governed supplier outreach automatically.
+          </p>
+
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+            {onOpenOnboard && (
+              <button
+                type="button"
+                onClick={onOpenOnboard}
+                className="apple-pill-primary inline-flex items-center gap-2 px-5 py-2.5 text-[14px] font-medium"
+              >
+                <PlugZap className="h-4 w-4" />
+                <span>Connect Plant</span>
+              </button>
+            )}
+            {onSync && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={onSync}
+                className="inline-flex items-center gap-2 rounded-full bg-[#F5F5F7] px-5 py-2.5 text-[14px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 text-[#6E6E73] ${
+                    busyAction === "sync" ? "animate-spin" : ""
+                  }`}
+                />
+                <span>Sync Portal</span>
+              </button>
+            )}
+          </div>
+
+          {/* Generic 3-Column Interactive Bento Capability Strip */}
+          <div className="mt-10 grid w-full grid-cols-1 gap-3.5 text-left md:grid-cols-3">
+            <button
+              type="button"
+              onClick={onOpenBrief}
+              className="group flex flex-col justify-between rounded-2xl border border-black/[0.05] bg-[#F5F5F7]/80 p-5 text-left transition-all hover:bg-[#F5F5F7] hover:shadow-[0_4px_14px_rgba(0,0,0,0.04)]"
+            >
+              <div>
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white text-[#FF3B30] shadow-sm">
+                  <Activity className="h-4 w-4" />
+                </div>
+                <h2 className="mt-3.5 text-[14px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+                  Line-Stop Protection
+                </h2>
+                <p className="mt-1 text-[12px] leading-relaxed text-[#6E6E73]">
+                  Recompute true days of stock cover from physical receiving
+                  scans, inspection holds, and carrier status.
+                </p>
+              </div>
+              <span className="mt-3.5 inline-flex items-center gap-1 text-[12px] font-medium text-[#0071E3]">
+                <span>View 1-page brief</span>
+                <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              className="group flex flex-col justify-between rounded-2xl border border-black/[0.05] bg-[#F5F5F7]/80 p-5 text-left transition-all hover:bg-[#F5F5F7] hover:shadow-[0_4px_14px_rgba(0,0,0,0.04)]"
+            >
+              <div>
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white text-[#0071E3] shadow-sm">
+                  <Scale className="h-4 w-4" />
+                </div>
+                <h2 className="mt-3.5 text-[14px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+                  Contract &amp; Price Audits
+                </h2>
+                <p className="mt-1 text-[12px] leading-relaxed text-[#6E6E73]">
+                  Cross-check PO lines against signed contracts and annexes with
+                  verbatim clause citations.
+                </p>
+              </div>
+              <span className="mt-3.5 inline-flex items-center gap-1 text-[12px] font-medium text-[#0071E3]">
+                <span>Search clauses (⌘K)</span>
+                <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenPolicies}
+              className="group flex flex-col justify-between rounded-2xl border border-black/[0.05] bg-[#F5F5F7]/80 p-5 text-left transition-all hover:bg-[#F5F5F7] hover:shadow-[0_4px_14px_rgba(0,0,0,0.04)]"
+            >
+              <div>
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white text-[#34C759] shadow-sm">
+                  <MailCheck className="h-4 w-4" />
+                </div>
+                <h2 className="mt-3.5 text-[14px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+                  Policy-Governed Loop
+                </h2>
+                <p className="mt-1 text-[12px] leading-relaxed text-[#6E6E73]">
+                  Automate routine order chases while routing commercial disputes
+                  through 1-click human sign-off.
+                </p>
+              </div>
+              <span className="mt-3.5 inline-flex items-center gap-1 text-[12px] font-medium text-[#0071E3]">
+                <span>Manage guardrails</span>
+                <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+              </span>
+            </button>
+          </div>
         </div>
       </main>
     );
@@ -300,13 +467,15 @@ export function CaseWorkbench({
 
   if (!caseDetail) {
     return (
-      <main className="flex-1 min-w-0 overflow-y-auto bg-[#F8F9FA] p-6">
-        <div className="mx-auto flex h-full min-h-[360px] max-w-lg flex-col items-center justify-center rounded-lg border border-dashed border-[#D1D5DB] bg-white px-6 py-12 text-center">
-          <Inbox className="mb-3 h-7 w-7 text-[#6B7280]" />
-          <h2 className="text-sm font-semibold text-[#111827]">
+      <main className="apple-card flex-1 min-w-0 overflow-y-auto p-6">
+        <div className="mx-auto flex h-full min-h-[360px] max-w-md flex-col items-center justify-center px-6 py-12 text-center">
+          <div className="mb-3.5 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#F5F5F7] text-[#86868B]">
+            <Inbox className="h-5 w-5" />
+          </div>
+          <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
             Select a case from the Queue
           </h2>
-          <p className="mt-1 text-xs text-[#6B7280]">
+          <p className="mt-1.5 text-[13px] leading-relaxed text-[#6E6E73]">
             Inspect inventory cover gaps, review supplier correspondence, and
             approve outbound actions.
           </p>
@@ -320,7 +489,7 @@ export function CaseWorkbench({
     caseDetail.autonomy_mode ??
     "human_approve";
   const isAutopilot = autonomyMode === "auto_act";
-  const statusInfo = statusTextLabel(caseDetail.status);
+  const statusInfo = statusPillInfo(caseDetail.status);
 
   const showCoverAlert =
     caseDetail.days_of_cover_erp != null &&
@@ -444,13 +613,13 @@ export function CaseWorkbench({
   const evidenceCount = caseDetail.evidence?.length ?? 0;
 
   return (
-    <main className="flex-1 min-w-0 overflow-y-auto bg-[#F8F9FA]">
-      <div className="mx-auto max-w-4xl p-6 space-y-5">
-        {/* Flat Header Strip */}
-        <header className="space-y-3 border-b border-[#E5E7EB] pb-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[#6B7280]">
-              <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wider text-[#111827]">
+    <main className="apple-card flex-1 min-w-0 overflow-y-auto">
+      <div className="mx-auto max-w-4xl space-y-6 p-6 sm:p-7">
+        {/* Header */}
+        <header className="space-y-3.5 border-b border-black/[0.06] pb-6">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#6E6E73]">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-[#1D1D1F]">
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${severityDotClass(
                     caseDetail.severity
@@ -458,28 +627,29 @@ export function CaseWorkbench({
                 />
                 {caseDetail.severity}
               </span>
-              <span>·</span>
-              <span className="font-mono text-[#4B5563]">
+              <span className="font-mono text-[11px] text-[#86868B]">
                 {caseDetail.case_id}
               </span>
-              <span>·</span>
-              <span className={`font-medium ${statusInfo.className}`}>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${statusInfo.pillClass}`}
+              >
                 {statusInfo.label}
               </span>
-              <span>·</span>
-              <span>Owner: {caseDetail.owner_name || "Unassigned"}</span>
+              <span className="truncate text-[12px] text-[#6E6E73]">
+                {caseDetail.owner_name || "Unassigned"}
+              </span>
               {loading && (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#6B7280]" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0071E3]" />
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               {caseDetail.status !== "resolved" && (
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={() => handleStatusUpdate("resolved")}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#D1D5DB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-[#F5F5F7] px-3 py-1.5 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {statusUpdating === "resolved" && (
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -491,10 +661,10 @@ export function CaseWorkbench({
               <button
                 type="button"
                 onClick={onToggleEvidence}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
                   evidenceOpen
-                    ? "border-[#111827] bg-[#111827] text-white"
-                    : "border-[#D1D5DB] bg-white text-[#111827] hover:bg-[#F3F4F6]"
+                    ? "bg-[#1D1D1F] text-white"
+                    : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#EAEAEF]"
                 }`}
               >
                 <FileText className="h-3.5 w-3.5" />
@@ -504,20 +674,20 @@ export function CaseWorkbench({
           </div>
 
           <div>
-            <h1 className="text-lg font-semibold leading-snug text-[#111827]">
+            <h1 className="text-[22px] font-semibold leading-snug tracking-[-0.02em] text-[#1D1D1F]">
               {caseDetail.title}
             </h1>
-            <p className="mt-1.5 text-sm leading-relaxed text-[#4B5563] whitespace-pre-wrap">
+            <p className="mt-2 whitespace-pre-wrap text-[14px] leading-relaxed text-[#6E6E73]">
               {caseDetail.summary}
             </p>
           </div>
 
-          {/* Inline Hairline-Divided Key Facts Row */}
-          <div className="flex flex-wrap items-center divide-x divide-[#E5E7EB] pt-1 text-xs">
+          {/* Rounded Metadata Strip */}
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-2xl bg-[#F5F5F7] px-4 py-2.5 text-xs">
             {caseDetail.material_id && (
-              <div className="pr-3.5 py-0.5">
-                <span className="text-[#6B7280]">Material </span>
-                <span className="font-mono font-medium text-[#111827]">
+              <div>
+                <span className="text-[#86868B]">Material </span>
+                <span className="font-mono font-semibold text-[#1D1D1F]">
                   {caseDetail.material_id}
                 </span>
               </div>
@@ -525,37 +695,37 @@ export function CaseWorkbench({
             {(caseDetail.supplier?.name ||
               caseDetail.supplier_name ||
               caseDetail.supplier_id) && (
-              <div className="px-3.5 first:pl-0 py-0.5">
-                <span className="text-[#6B7280]">Supplier </span>
-                <span className="font-medium text-[#111827]">
+              <div>
+                <span className="text-[#86868B]">Supplier </span>
+                <span className="font-semibold text-[#1D1D1F]">
                   {caseDetail.supplier?.name ||
                     caseDetail.supplier_name ||
                     caseDetail.supplier_id}
                 </span>
                 {caseDetail.supplier?.preferred_language && (
-                  <span className="ml-1.5 font-mono text-[10px] uppercase text-[#6B7280]">
+                  <span className="ml-1.5 font-mono text-[10px] uppercase text-[#86868B]">
                     ({caseDetail.supplier.preferred_language})
                   </span>
                 )}
               </div>
             )}
             {caseDetail.po_number && (
-              <div className="px-3.5 first:pl-0 py-0.5">
-                <span className="text-[#6B7280]">PO </span>
-                <span className="font-mono font-medium text-[#111827]">
+              <div>
+                <span className="text-[#86868B]">PO </span>
+                <span className="font-mono font-semibold text-[#1D1D1F]">
                   {caseDetail.po_number}
                 </span>
               </div>
             )}
-            <div className="pl-3.5 first:pl-0 py-0.5">
-              <span className="text-[#6B7280]">Impact </span>
-              <span className="font-mono font-semibold tabular-nums text-[#111827]">
+            <div>
+              <span className="text-[#86868B]">Impact </span>
+              <span className="font-mono font-semibold tabular-nums text-[#1D1D1F]">
                 {caseDetail.impact_eur > 0
                   ? formatEur(caseDetail.impact_eur)
                   : caseDetail.impact_label || "—"}
               </span>
               {caseDetail.impact_eur > 0 && caseDetail.impact_label && (
-                <span className="ml-1.5 text-[#6B7280]">
+                <span className="ml-1.5 text-[#86868B]">
                   ({caseDetail.impact_label})
                 </span>
               )}
@@ -563,26 +733,26 @@ export function CaseWorkbench({
           </div>
         </header>
 
-        {/* ERP vs Ground-Truth Cover Divergence Callout */}
+        {/* ERP vs Ground-Truth Cover Divergence */}
         {showCoverAlert && (
           <section
-            className={`rounded-lg border px-4 py-3 ${
+            className={`rounded-2xl border px-5 py-4 ${
               isNegativeDelta
-                ? "border-[#FECACA] bg-[#FEF2F2]"
-                : "border-[#E5E7EB] bg-white"
+                ? "border-[#FF3B30]/20 bg-[#FF3B30]/[0.05]"
+                : "border-black/[0.06] bg-[#F5F5F7]"
             }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#111827]">
+                <div className="flex items-center gap-2 text-[13px] font-semibold text-[#1D1D1F]">
                   <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      isNegativeDelta ? "bg-[#DC2626]" : "bg-[#059669]"
+                    className={`h-2 w-2 rounded-full ${
+                      isNegativeDelta ? "bg-[#FF3B30]" : "bg-[#34C759]"
                     }`}
                   />
                   <span>ERP vs. Ground-Truth Cover Divergence</span>
                 </div>
-                <p className="mt-0.5 text-xs text-[#4B5563]">
+                <p className="mt-0.5 text-xs text-[#6E6E73]">
                   Reconciled physical dock &amp; supplier receipts differ from
                   ERP book stock.
                 </p>
@@ -590,34 +760,34 @@ export function CaseWorkbench({
 
               <div className="flex items-center gap-4 font-mono tabular-nums">
                 <div>
-                  <div className="text-[10px] uppercase tracking-wider text-[#6B7280]">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
                     ERP Cover
                   </div>
-                  <div className="text-sm font-semibold text-[#4B5563]">
+                  <div className="text-[15px] font-semibold text-[#6E6E73]">
                     {formatNumber(caseDetail.days_of_cover_erp)}d
                   </div>
                 </div>
-                <ArrowRight className="h-3.5 w-3.5 text-[#6B7280]" />
+                <ArrowRight className="h-3.5 w-3.5 text-[#86868B]" />
                 <div>
-                  <div className="text-[10px] uppercase tracking-wider text-[#6B7280]">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
                     True Cover
                   </div>
                   <div
-                    className={`text-sm font-semibold ${
-                      isNegativeDelta ? "text-[#DC2626]" : "text-[#059669]"
+                    className={`text-[15px] font-semibold ${
+                      isNegativeDelta ? "text-[#D70015]" : "text-[#1D8348]"
                     }`}
                   >
                     {formatNumber(caseDetail.days_of_cover_true)}d
                   </div>
                 </div>
                 {coverDelta != null && (
-                  <div className="border-l border-[#E5E7EB] pl-4">
-                    <div className="text-[10px] uppercase tracking-wider text-[#6B7280]">
+                  <div className="border-l border-black/[0.08] pl-4">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
                       Delta
                     </div>
                     <div
-                      className={`text-sm font-semibold ${
-                        isNegativeDelta ? "text-[#DC2626]" : "text-[#059669]"
+                      className={`text-[15px] font-semibold ${
+                        isNegativeDelta ? "text-[#D70015]" : "text-[#1D8348]"
                       }`}
                     >
                       {coverDelta > 0 ? "+" : ""}
@@ -632,27 +802,27 @@ export function CaseWorkbench({
 
         {/* Decision & Options */}
         {(caseDetail.recommended_action || orderedOptions.length > 0) && (
-          <section className="rounded-lg border border-[#E5E7EB] bg-white p-5 space-y-4">
+          <section className="space-y-3.5 rounded-2xl border border-black/[0.06] bg-white p-5">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B7280]">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.04em] text-[#86868B]">
                 Decision &amp; Courses of Action
               </h2>
-              <span className="text-[11px] text-[#6B7280]">
+              <span className="text-[11px] text-[#86868B]">
                 Select an option to guide the draft
               </span>
             </div>
 
             {caseDetail.recommended_action && (
-              <div className="border-l-2 border-[#111827] bg-[#F8F9FA] px-3.5 py-2.5 text-xs text-[#111827]">
+              <div className="rounded-xl border-l-[3px] border-[#0071E3] bg-[#F5F5F7] px-4 py-3 text-[13px] text-[#1D1D1F]">
                 <span className="font-semibold">Recommended: </span>
-                <span className="text-[#4B5563]">
+                <span className="text-[#6E6E73]">
                   {caseDetail.recommended_action}
                 </span>
               </div>
             )}
 
             {orderedOptions.length > 0 && (
-              <div className="divide-y divide-[#E5E7EB] overflow-hidden rounded-lg border border-[#E5E7EB]">
+              <div className="divide-y divide-black/[0.06] overflow-hidden rounded-2xl border border-black/[0.06]">
                 {orderedOptions.map((opt, idx) => {
                   const chosen = selectedOptionId === opt.id;
                   return (
@@ -660,52 +830,46 @@ export function CaseWorkbench({
                       key={opt.id || idx}
                       type="button"
                       onClick={() => handleSelectOption(opt)}
-                      className={`w-full text-left px-4 py-3 transition-colors ${
+                      className={`w-full px-4 py-3.5 text-left transition-colors ${
                         chosen
-                          ? "bg-[#F3F4F6]"
-                          : "bg-white hover:bg-[#F8F9FA]"
+                          ? "bg-[#0071E3]/[0.06]"
+                          : "bg-white hover:bg-[#F5F5F7]"
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          <span
-                            className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                              chosen
-                                ? "border-[#111827] bg-[#111827] text-white"
-                                : "border-[#D1D5DB] bg-white"
-                            }`}
-                          >
-                            {chosen && <Check className="h-2.5 w-2.5" />}
-                          </span>
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={`text-xs ${
-                                  opt.recommended || chosen
-                                    ? "font-semibold text-[#111827]"
-                                    : "font-medium text-[#111827]"
-                                }`}
-                              >
-                                {opt.label}
+                      <div className="flex items-start gap-3">
+                        <span
+                          className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                            chosen
+                              ? "border-[#0071E3] bg-[#0071E3] text-white"
+                              : "border-[#D2D2D7] bg-white"
+                          }`}
+                        >
+                          {chosen && <Check className="h-2.5 w-2.5" />}
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[13px] font-semibold text-[#1D1D1F]">
+                              {opt.label}
+                            </span>
+                            {opt.recommended && (
+                              <span className="inline-flex items-center rounded-full bg-[#34C759]/12 px-2 py-0.5 text-[10px] font-medium text-[#1D8348]">
+                                Recommended
                               </span>
-                              {opt.recommended && (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#059669]">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" />
-                                  Recommended
-                                </span>
-                              )}
-                            </div>
-                            {opt.trade_off && (
-                              <p className="mt-0.5 text-xs text-[#6B7280]">
-                                {opt.trade_off}
-                              </p>
                             )}
                           </div>
+                          {opt.trade_off && (
+                            <p className="text-xs leading-relaxed text-[#6E6E73]">
+                              {opt.trade_off}
+                            </p>
+                          )}
+                          {opt.cost_or_impact && (
+                            <div className="pt-0.5">
+                              <span className="inline-flex items-center rounded-lg bg-[#F5F5F7] px-2.5 py-1 font-mono text-[11px] font-medium text-[#1D1D1F]">
+                                {opt.cost_or_impact}
+                              </span>
+                            </div>
+                          )}
                         </div>
-
-                        <span className="shrink-0 font-mono text-xs font-medium tabular-nums text-[#111827]">
-                          {opt.cost_or_impact}
-                        </span>
                       </div>
                     </button>
                   );
@@ -715,20 +879,18 @@ export function CaseWorkbench({
           </section>
         )}
 
-        {/* Inline Draft & 1-Click Approval Box */}
+        {/* Inline Draft & 1-Click Approval Composer */}
         <section
           ref={composerRef}
-          className="rounded-lg border border-[#E5E7EB] bg-white p-5 space-y-3.5"
+          className="space-y-4 rounded-2xl border border-black/[0.06] bg-white p-5"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B7280]">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.04em] text-[#86868B]">
               Draft &amp; 1-Click Approval
             </h2>
-            <span className="text-[11px] text-[#6B7280]">
-              {caseDetail.policy?.label
-                ? `${caseDetail.policy.label} · `
-                : ""}
-              <span className="font-medium text-[#111827]">
+            <span className="text-[11px] text-[#6E6E73]">
+              {caseDetail.policy?.label ? `${caseDetail.policy.label} · ` : ""}
+              <span className="font-semibold text-[#1D1D1F]">
                 {isAutopilot ? "Autopilot Eligible" : "Requires Human Approval"}
               </span>
             </span>
@@ -740,12 +902,12 @@ export function CaseWorkbench({
             onChange={(e) => setCustomInstruction(e.target.value)}
             placeholder="Optional instruction to refine draft (tone, split delivery, contract clause)..."
             aria-label="Draft instruction"
-            className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+            className="w-full rounded-xl border border-transparent bg-[#F5F5F7] px-3.5 py-2 text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
           />
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-[11px] font-medium text-[#6B7280]">
+              <label className="mb-1.5 block text-[11px] font-medium text-[#6E6E73]">
                 Recipient (To)
               </label>
               <input
@@ -753,11 +915,11 @@ export function CaseWorkbench({
                 value={draftTo}
                 onChange={(e) => setDraftTo(e.target.value)}
                 placeholder="recipient@supplier.example"
-                className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 font-mono text-xs text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+                className="w-full rounded-xl border border-transparent bg-[#F5F5F7] px-3.5 py-2 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#6B7280]">
+              <label className="mb-1.5 block text-[11px] font-medium text-[#6E6E73]">
                 Approver
               </label>
               <input
@@ -765,13 +927,13 @@ export function CaseWorkbench({
                 value={actor}
                 onChange={(e) => setActor(e.target.value)}
                 placeholder="Approver name"
-                className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+                className="w-full rounded-xl border border-transparent bg-[#F5F5F7] px-3.5 py-2 text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
               />
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block text-[11px] font-medium text-[#6B7280]">
+            <label className="mb-1.5 block text-[11px] font-medium text-[#6E6E73]">
               Subject
             </label>
             <input
@@ -779,12 +941,12 @@ export function CaseWorkbench({
               value={draftSubject}
               onChange={(e) => setDraftSubject(e.target.value)}
               placeholder="Email subject line"
-              className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+              className="w-full rounded-xl border border-transparent bg-[#F5F5F7] px-3.5 py-2 text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-[11px] font-medium text-[#6B7280]">
+            <label className="mb-1.5 block text-[11px] font-medium text-[#6E6E73]">
               Message Body
             </label>
             <textarea
@@ -793,16 +955,16 @@ export function CaseWorkbench({
               value={draftBody}
               onChange={(e) => setDraftBody(e.target.value)}
               placeholder="Compose or regenerate supplier communication..."
-              className="w-full rounded-md border border-[#D1D5DB] bg-white p-3 text-xs leading-relaxed text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+              className="w-full rounded-2xl border border-transparent bg-[#F5F5F7] p-3.5 text-[13px] leading-relaxed text-[#1D1D1F] placeholder:text-[#86868B] transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
             />
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E7EB] pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.06] pt-3.5">
             <button
               type="button"
               disabled={isBusy || caseDetail.status === "dismissed"}
               onClick={() => handleStatusUpdate("dismissed")}
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-[#6B7280] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827] disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-[#86868B] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F] disabled:cursor-not-allowed disabled:opacity-45"
             >
               {statusUpdating === "dismissed" && (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -815,9 +977,11 @@ export function CaseWorkbench({
                 type="button"
                 disabled={isBusy}
                 onClick={handleRegenerateDraft}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs font-medium text-[#111827] transition-colors hover:bg-[#F3F4F6] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3.5 py-1.5 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:cursor-not-allowed disabled:opacity-45"
               >
-                {regenerating && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {regenerating && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
                 Regenerate
               </button>
 
@@ -825,7 +989,7 @@ export function CaseWorkbench({
                 type="button"
                 disabled={isBusy || !draftBody.trim()}
                 onClick={() => handleApprove(false)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3.5 py-1.5 text-xs font-medium text-[#6E6E73] transition-colors hover:bg-[#EAEAEF] hover:text-[#1D1D1F] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {submittingMode === "log" && (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -837,7 +1001,7 @@ export function CaseWorkbench({
                 type="button"
                 disabled={isBusy || !draftTo.trim() || !draftBody.trim()}
                 onClick={() => handleApprove(true)}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#111827] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1F2937] disabled:cursor-not-allowed disabled:opacity-45"
+                className="apple-pill-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {submittingMode === "send" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -851,23 +1015,23 @@ export function CaseWorkbench({
         </section>
 
         {/* Chronological Email Thread */}
-        <section className="rounded-lg border border-[#E5E7EB] bg-white overflow-hidden">
-          <div className="flex items-center justify-between border-b border-[#E5E7EB] px-5 py-3">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B7280]">
+        <section className="overflow-hidden rounded-2xl border border-black/[0.06] bg-white">
+          <div className="flex items-center justify-between border-b border-black/[0.06] px-5 py-3.5">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.04em] text-[#86868B]">
               Email Thread
             </h2>
-            <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
+            <span className="font-mono text-[11px] tabular-nums text-[#86868B]">
               {sortedThreads.length}{" "}
               {sortedThreads.length === 1 ? "message" : "messages"}
             </span>
           </div>
 
           {sortedThreads.length === 0 ? (
-            <div className="px-5 py-8 text-center text-xs text-[#6B7280]">
+            <div className="px-5 py-8 text-center text-xs text-[#86868B]">
               No outbound or inbound messages logged yet.
             </div>
           ) : (
-            <div className="divide-y divide-[#E5E7EB]">
+            <div className="divide-y divide-black/[0.06]">
               {sortedThreads.map((msg) => {
                 const isInbound =
                   (msg.direction || "").toLowerCase() === "inbound";
@@ -876,37 +1040,37 @@ export function CaseWorkbench({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            isInbound ? "bg-[#2563EB]" : "bg-[#9CA3AF]"
+                          className={`h-2 w-2 rounded-full ${
+                            isInbound ? "bg-[#0071E3]" : "bg-[#AEAEB2]"
                           }`}
                         />
                         <span
-                          className={`font-medium ${
-                            isInbound ? "text-[#2563EB]" : "text-[#4B5563]"
+                          className={`font-semibold ${
+                            isInbound ? "text-[#0071E3]" : "text-[#6E6E73]"
                           }`}
                         >
                           {isInbound ? "Inbound reply" : "Outbound"}
                         </span>
-                        <span className="font-mono text-[11px] text-[#111827]">
+                        <span className="font-mono text-[11px] text-[#1D1D1F]">
                           {msg.from_email}
                         </span>
-                        <span className="text-[#6B7280]">→</span>
-                        <span className="font-mono text-[11px] text-[#6B7280]">
+                        <span className="text-[#86868B]">→</span>
+                        <span className="font-mono text-[11px] text-[#86868B]">
                           {msg.to_email}
                         </span>
                       </div>
 
                       <div className="flex items-center gap-3">
-                        <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
+                        <span className="font-mono text-[11px] tabular-nums text-[#86868B]">
                           {formatTimeAgo(msg.timestamp)}
                         </span>
                         {isInbound && (
                           <button
                             type="button"
                             onClick={() => handleDraftFollowUp(msg)}
-                            className="inline-flex items-center gap-1 rounded-md border border-[#D1D5DB] bg-white px-2 py-1 text-[11px] font-medium text-[#111827] transition-colors hover:bg-[#F3F4F6]"
+                            className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF]"
                           >
-                            <Reply className="h-3 w-3 text-[#6B7280]" />
+                            <Reply className="h-3 w-3 text-[#6E6E73]" />
                             Draft follow-up
                           </button>
                         )}
@@ -914,12 +1078,12 @@ export function CaseWorkbench({
                     </div>
 
                     {msg.subject && (
-                      <div className="mt-2 text-xs font-semibold text-[#111827]">
+                      <div className="mt-2.5 text-[13px] font-semibold text-[#1D1D1F]">
                         {msg.subject}
                       </div>
                     )}
 
-                    <div className="mt-2 text-xs leading-relaxed text-[#4B5563] whitespace-pre-wrap">
+                    <div className="mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-[#6E6E73]">
                       {msg.body}
                     </div>
 
@@ -934,56 +1098,54 @@ export function CaseWorkbench({
         </section>
 
         {/* Collapsed-by-default Audit Log */}
-        <section className="rounded-lg border border-[#E5E7EB] bg-white overflow-hidden">
+        <section className="overflow-hidden rounded-2xl border border-black/[0.06] bg-white">
           <button
             type="button"
             onClick={() => setAuditOpen((prev) => !prev)}
-            className="flex w-full items-center justify-between px-5 py-3 text-left transition-colors hover:bg-[#F8F9FA]"
+            className="flex w-full items-center justify-between px-5 py-3.5 text-left transition-colors hover:bg-[#F5F5F7]"
           >
-            <div className="flex items-center gap-2 text-xs font-medium text-[#4B5563]">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#6E6E73]">
               {auditOpen ? (
-                <ChevronDown className="h-3.5 w-3.5 text-[#6B7280]" />
+                <ChevronDown className="h-3.5 w-3.5 text-[#86868B]" />
               ) : (
-                <ChevronRight className="h-3.5 w-3.5 text-[#6B7280]" />
+                <ChevronRight className="h-3.5 w-3.5 text-[#86868B]" />
               )}
-              <span>
-                {auditOpen ? "Hide audit log" : "Show audit log"}
-              </span>
+              <span>{auditOpen ? "Hide audit log" : "Show audit log"}</span>
             </div>
-            <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
+            <span className="font-mono text-[11px] tabular-nums text-[#86868B]">
               {sortedAudit.length}
             </span>
           </button>
 
           {auditOpen && (
-            <div className="border-t border-[#E5E7EB] divide-y divide-[#E5E7EB]">
+            <div className="divide-y divide-black/[0.06] border-t border-black/[0.06]">
               {sortedAudit.length === 0 ? (
-                <div className="px-5 py-4 text-xs text-[#6B7280]">
+                <div className="px-5 py-4 text-xs text-[#86868B]">
                   No audit entries recorded yet.
                 </div>
               ) : (
                 sortedAudit.map((entry) => (
                   <div
                     key={entry.id}
-                    className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 px-5 py-3 text-xs"
+                    className="flex flex-col justify-between gap-2 px-5 py-3 text-xs sm:flex-row sm:items-start"
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-[#111827]">
+                        <span className="font-medium text-[#1D1D1F]">
                           {entry.actor}
                         </span>
-                        <span className="font-mono text-[11px] text-[#6B7280]">
+                        <span className="font-mono text-[11px] text-[#86868B]">
                           {entry.action}
                         </span>
                       </div>
                       {entry.details &&
                         Object.keys(entry.details).length > 0 && (
-                          <pre className="overflow-x-auto font-mono text-[11px] text-[#6B7280] whitespace-pre-wrap">
+                          <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-[11px] text-[#86868B]">
                             {JSON.stringify(entry.details)}
                           </pre>
                         )}
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#6B7280]">
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#86868B]">
                       {formatTimeAgo(entry.timestamp)}
                     </span>
                   </div>

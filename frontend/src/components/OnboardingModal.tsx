@@ -83,7 +83,7 @@ export function OnboardingModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-md"
       role="dialog"
       aria-modal="true"
       aria-label="Connect Plant Workspace"
@@ -91,14 +91,14 @@ export function OnboardingModal({
         if (e.target === e.currentTarget && !saving) onClose();
       }}
     >
-      <div className="w-full max-w-lg overflow-hidden rounded-lg border border-[#E5E7EB] bg-white shadow-xl">
+      <div className="animate-apple-scale w-full max-w-lg overflow-hidden rounded-[24px] border border-black/[0.08] bg-white/95 shadow-[0_24px_70px_rgba(0,0,0,0.2)] backdrop-blur-2xl">
         {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-[#E5E7EB] px-5 py-4">
+        <div className="flex items-start justify-between border-b border-black/[0.06] px-6 py-5">
           <div>
-            <h2 className="text-sm font-semibold text-[#111827]">
+            <h2 className="text-[17px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
               Connect Plant Workspace
             </h2>
-            <p className="mt-0.5 text-xs text-[#6B7280]">
+            <p className="mt-0.5 text-[13px] text-[#6E6E73]">
               Configure supplier portal connection and authorized sender address.
             </p>
           </div>
@@ -108,21 +108,21 @@ export function OnboardingModal({
             disabled={saving}
             onClick={onClose}
             aria-label="Close onboarding modal"
-            className="rounded-md p-1 text-[#6B7280] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827] disabled:opacity-50"
+            className="rounded-full bg-[#F5F5F7] p-1.5 text-[#424245] transition-colors hover:bg-[#EAEAEF] hover:text-[#1D1D1F] disabled:opacity-50"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 p-5">
+        <form onSubmit={handleSubmit} className="space-y-4 p-6">
           {workspace?.configured && (
-            <div className="flex items-center justify-between rounded-md border border-[#E5E7EB] bg-[#F8F9FA] px-3 py-2 text-xs text-[#111827]">
+            <div className="flex items-center justify-between rounded-2xl bg-[#F5F5F7] px-3.5 py-2.5 text-xs text-[#1D1D1F]">
               <span className="inline-flex items-center gap-2 font-medium">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" />
+                <span className="h-2 w-2 rounded-full bg-[#34C759]" />
                 Workspace connected
               </span>
               {workspace.has_portal_token && workspace.portal_token && (
-                <span className="font-mono text-[11px] text-[#6B7280]">
+                <span className="font-mono text-[11px] text-[#6E6E73]">
                   Token: {workspace.portal_token}
                 </span>
               )}
@@ -132,9 +132,9 @@ export function OnboardingModal({
           <div className="space-y-1.5">
             <label
               htmlFor="onboard-company"
-              className="block text-xs font-medium text-[#111827]"
+              className="block text-xs font-medium text-[#1D1D1F]"
             >
-              Company / Plant Name <span className="text-[#DC2626]">*</span>
+              Company / Plant Name <span className="text-[#D70015]">*</span>
             </label>
             <input
               id="onboard-company"
@@ -143,14 +143,14 @@ export function OnboardingModal({
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
               placeholder="e.g. Precision Hydraulics GmbH"
-              className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-2 text-xs text-[#111827] placeholder-[#6B7280] focus:border-[#111827] focus:outline-none"
+              className="w-full rounded-xl border border-black/[0.06] bg-[#F5F5F7] px-3.5 py-2.5 text-[13px] text-[#1D1D1F] placeholder-[#6E6E73]/80 transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
             />
           </div>
 
           <div className="space-y-1.5">
             <label
               htmlFor="onboard-portal-url"
-              className="block text-xs font-medium text-[#111827]"
+              className="block text-xs font-medium text-[#1D1D1F]"
             >
               Supplier Portal / ERP Drop URL
             </label>
@@ -160,7 +160,7 @@ export function OnboardingModal({
               value={portalUrl}
               onChange={(e) => setPortalUrl(e.target.value)}
               placeholder="https://portal.manufacturer.example"
-              className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-2 font-mono text-xs text-[#111827] placeholder-[#6B7280] focus:border-[#111827] focus:outline-none"
+              className="w-full rounded-xl border border-black/[0.06] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-xs text-[#1D1D1F] placeholder-[#6E6E73]/80 transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
             />
           </div>
 
@@ -168,12 +168,12 @@ export function OnboardingModal({
             <div className="flex items-center justify-between">
               <label
                 htmlFor="onboard-portal-token"
-                className="block text-xs font-medium text-[#111827]"
+                className="block text-xs font-medium text-[#1D1D1F]"
               >
                 Portal Bearer Token
               </label>
               {workspace?.has_portal_token && workspace.portal_token && (
-                <span className="font-mono text-[11px] text-[#6B7280]">
+                <span className="font-mono text-[11px] text-[#6E6E73]">
                   Current: {workspace.portal_token}
                 </span>
               )}
@@ -189,13 +189,13 @@ export function OnboardingModal({
                     ? "Leave blank to keep existing token"
                     : "Paste bearer token"
                 }
-                className="w-full rounded-md border border-[#D1D5DB] bg-white py-2 pl-3 pr-9 font-mono text-xs text-[#111827] placeholder-[#6B7280] focus:border-[#111827] focus:outline-none"
+                className="w-full rounded-xl border border-black/[0.06] bg-[#F5F5F7] py-2.5 pl-3.5 pr-10 font-mono text-xs text-[#1D1D1F] placeholder-[#6E6E73]/80 transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
               />
               <button
                 type="button"
                 onClick={() => setShowToken((prev) => !prev)}
                 aria-label={showToken ? "Hide token" : "Show token"}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6B7280] hover:text-[#111827]"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-[#6E6E73] hover:text-[#1D1D1F]"
               >
                 {showToken ? (
                   <EyeOff className="h-4 w-4" />
@@ -209,7 +209,7 @@ export function OnboardingModal({
           <div className="space-y-1.5">
             <label
               htmlFor="onboard-mail-address"
-              className="block text-xs font-medium text-[#111827]"
+              className="block text-xs font-medium text-[#1D1D1F]"
             >
               Registered Sender Email
             </label>
@@ -219,19 +219,19 @@ export function OnboardingModal({
               value={mailAddress}
               onChange={(e) => setMailAddress(e.target.value)}
               placeholder="procurement@plant.example"
-              className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-2 font-mono text-xs text-[#111827] placeholder-[#6B7280] focus:border-[#111827] focus:outline-none"
+              className="w-full rounded-xl border border-black/[0.06] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-xs text-[#1D1D1F] placeholder-[#6E6E73]/80 transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
             />
-            <p className="text-[11px] text-[#6B7280]">
+            <p className="text-[11px] text-[#6E6E73]">
               Must match an authorized sender in Portal Settings → Mail Senders.
             </p>
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2.5 rounded-md border border-[#E5E7EB] bg-[#F8F9FA] px-3 py-2.5 text-xs text-[#4B5563]">
+          <label className="flex cursor-pointer items-center gap-3 rounded-2xl border border-black/[0.04] bg-[#F5F5F7] px-3.5 py-3 text-xs text-[#424245]">
             <input
               type="checkbox"
               checked={triggerSync}
               onChange={(e) => setTriggerSync(e.target.checked)}
-              className="h-4 w-4 rounded border-[#D1D5DB] text-[#111827] focus:ring-[#111827]"
+              className="h-4 w-4 rounded border-black/20 text-[#0071E3] focus:ring-[#0071E3]"
             />
             <span>
               Run checksum-gated portal sync &amp; extraction after saving
@@ -239,24 +239,24 @@ export function OnboardingModal({
           </label>
 
           {error && (
-            <div className="rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#DC2626]">
+            <div className="rounded-xl border border-[#FF3B30]/20 bg-[#FF3B30]/[0.06] px-3.5 py-2 text-xs text-[#D70015]">
               {error}
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 border-t border-[#E5E7EB] pt-4">
+          <div className="flex items-center justify-end gap-2 border-t border-black/[0.06] pt-4">
             <button
               type="button"
               disabled={saving}
               onClick={onClose}
-              className="rounded-md border border-[#D1D5DB] bg-white px-3.5 py-2 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827] disabled:opacity-50"
+              className="rounded-full bg-[#F5F5F7] px-4 py-2 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-2 rounded-md bg-[#111827] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#1F2937] disabled:cursor-not-allowed disabled:opacity-50"
+              className="apple-pill-primary inline-flex items-center gap-2 px-5 py-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
             >
               {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               <span>{saving ? "Connecting..." : "Save & Connect"}</span>

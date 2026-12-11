@@ -47,6 +47,7 @@ export default function TaktCommandCenter() {
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
   const [caseDetail, setCaseDetail] = useState<CaseDetail | null>(null);
   const [brief, setBrief] = useState<ExecutiveBrief | null>(null);
+  const [briefError, setBriefError] = useState<string | null>(null);
   const [policies, setPolicies] = useState<PolicyItem[]>([]);
   const [workspace, setWorkspace] = useState<WorkspaceConfig | null>(null);
 
@@ -67,17 +68,23 @@ export default function TaktCommandCenter() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const selectedCaseIdRef = useRef<string | null>(null);
+  const briefAttemptedRef = useRef<boolean>(false);
+  const toastIdRef = useRef<number>(0);
+
   useEffect(() => {
     selectedCaseIdRef.current = selectedCaseId;
   }, [selectedCaseId]);
 
   const notify = useCallback(
     (kind: "success" | "error" | "info", message: string) => {
-      const id = Date.now() + Math.floor(Math.random() * 1000);
-      setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
+      const id = ++toastIdRef.current;
+      setToasts((prev) => {
+        const deduped = prev.filter((t) => t.message !== message);
+        return [...deduped.slice(-2), { id, kind, message }];
+      });
       setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 5000);
+      }, 4500);
     },
     []
   );
@@ -132,15 +139,21 @@ export default function TaktCommandCenter() {
 
   const loadBrief = useCallback(
     async (refresh = false) => {
+      briefAttemptedRef.current = true;
       setBriefLoading(true);
+      setBriefError(null);
       try {
         const res = await fetchBrief(refresh);
         setBrief(res);
       } catch (err) {
-        notify(
-          "error",
-          err instanceof Error ? err.message : "Failed to load executive brief"
-        );
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Executive brief generation requires an active Gemini key in .env.";
+        setBriefError(msg);
+        if (refresh) {
+          notify("info", "Brief unavailable until Gemini API key is configured");
+        }
       } finally {
         setBriefLoading(false);
       }
@@ -161,7 +174,12 @@ export default function TaktCommandCenter() {
   }, [selectedCaseId, loadCaseDetail]);
 
   useEffect(() => {
-    if (activeTab === "brief" && !brief && !briefLoading) {
+    if (
+      activeTab === "brief" &&
+      !brief &&
+      !briefLoading &&
+      !briefAttemptedRef.current
+    ) {
       loadBrief(false);
     }
   }, [activeTab, brief, briefLoading, loadBrief]);
@@ -199,6 +217,9 @@ export default function TaktCommandCenter() {
             "case_draft_generated",
           ].includes(evt.type)
         ) {
+          if (evt.type === "sync_completed") {
+            briefAttemptedRef.current = false;
+          }
           loadCoreData();
           const evtCid = evt.payload?.case_id;
           if (
@@ -229,6 +250,7 @@ export default function TaktCommandCenter() {
     try {
       const res = await triggerSync(true, false);
       const count = (res as { cases_count?: number }).cases_count;
+      briefAttemptedRef.current = false;
       notify(
         "success",
         `Portal synced & reconciled (${count ?? cases.length} active cases)`
@@ -314,8 +336,10 @@ export default function TaktCommandCenter() {
     setActiveTab("inbox");
   };
 
+  const hasAtRisk = Boolean(dashboard?.at_risk_parts && dashboard.at_risk_parts > 0);
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F8F9FA] text-[#111827]">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F5F5F7] text-[#1D1D1F]">
       <TopBar
         activeTab={activeTab}
         onTabChange={setActiveTab}
@@ -333,57 +357,72 @@ export default function TaktCommandCenter() {
         onOpenOnboard={() => setOnboardOpen(true)}
       />
 
-      <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
+      <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
         {activeTab === "inbox" && (
-          <>
-            {/* Editorial 4-Column Hairline KPI Strip */}
-            <div className="shrink-0 border-b border-[#E5E7EB] bg-white">
-              <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E5E7EB]">
-                <div className="px-4 py-2.5 flex items-baseline justify-between gap-2">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-[#6B7280]">
-                    Line-Stop Risks
-                  </span>
-                  <span
-                    className={`font-mono text-sm font-semibold tabular-nums ${
-                      dashboard?.at_risk_parts && dashboard.at_risk_parts > 0
-                        ? "text-[#DC2626]"
-                        : "text-[#111827]"
+          <div className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col">
+            {/* Apple Bento 4-Card KPI Strip */}
+            <div className="shrink-0 px-5 pt-4 pb-3">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-2xl border border-black/[0.05] bg-white px-5 py-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_4px_14px_rgba(0,0,0,0.025)]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-medium tracking-[-0.005em] text-[#6E6E73]">
+                      Line-Stop Risks
+                    </span>
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        hasAtRisk ? "bg-[#FF3B30]" : "bg-[#34C759]"
+                      }`}
+                    />
+                  </div>
+                  <div
+                    className={`mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums ${
+                      hasAtRisk ? "text-[#D70015]" : "text-[#1D1D1F]"
                     }`}
                   >
                     {dashboard?.at_risk_parts ?? "—"}
-                  </span>
+                  </div>
                 </div>
 
-                <div className="px-4 py-2.5 flex items-baseline justify-between gap-2">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-[#6B7280]">
-                    Hard Recoverable
-                  </span>
-                  <span className="font-mono text-sm font-semibold tabular-nums text-[#059669]">
+                <div className="rounded-2xl border border-black/[0.05] bg-white px-5 py-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_4px_14px_rgba(0,0,0,0.025)]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-medium tracking-[-0.005em] text-[#6E6E73]">
+                      Hard Recoverable
+                    </span>
+                    <span className="h-2 w-2 rounded-full bg-[#34C759]" />
+                  </div>
+                  <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D8348]">
                     {formatEur(dashboard?.recoverable_eur)}
-                  </span>
+                  </div>
                 </div>
 
-                <div className="px-4 py-2.5 flex items-baseline justify-between gap-2">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-[#6B7280]">
-                    Spend at Risk
-                  </span>
-                  <span className="font-mono text-sm font-semibold tabular-nums text-[#111827]">
+                <div className="rounded-2xl border border-black/[0.05] bg-white px-5 py-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_4px_14px_rgba(0,0,0,0.025)]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-medium tracking-[-0.005em] text-[#6E6E73]">
+                      Spend at Risk
+                    </span>
+                    <span className="h-2 w-2 rounded-full bg-[#FF9500]" />
+                  </div>
+                  <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D1D1F]">
                     {formatEur(dashboard?.spend_at_risk_eur)}
-                  </span>
+                  </div>
                 </div>
 
-                <div className="px-4 py-2.5 flex items-baseline justify-between gap-2">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-[#6B7280]">
-                    Active Threads
-                  </span>
-                  <span className="font-mono text-sm font-semibold tabular-nums text-[#111827]">
+                <div className="rounded-2xl border border-black/[0.05] bg-white px-5 py-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_4px_14px_rgba(0,0,0,0.025)]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-medium tracking-[-0.005em] text-[#6E6E73]">
+                      Active Threads
+                    </span>
+                    <span className="h-2 w-2 rounded-full bg-[#0071E3]" />
+                  </div>
+                  <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D1D1F]">
                     {dashboard?.active_threads ?? "—"}
-                  </span>
+                  </div>
                 </div>
               </div>
             </div>
 
-            <div className="flex flex-1 min-h-0 w-full overflow-hidden">
+            {/* Floating Rounded Split-Pane Workspace */}
+            <div className="flex flex-1 min-h-0 w-full gap-4 overflow-hidden px-5 pb-5">
               <PriorityQueue
                 cases={cases}
                 selectedCaseId={selectedCaseId}
@@ -404,8 +443,18 @@ export default function TaktCommandCenter() {
                   await Promise.all([loadCoreData(), loadCaseDetail(cid)]);
                 }}
                 onNotify={notify}
+                totalCases={cases.length}
+                busyAction={busyAction}
+                onOpenOnboard={() => setOnboardOpen(true)}
+                onSync={handleSync}
+                onOpenBrief={() => setActiveTab("brief")}
+                onOpenSearch={() => {
+                  setSearchInitialQuery("");
+                  setSearchOpen(true);
+                }}
+                onOpenPolicies={() => setActiveTab("policies")}
               />
-              {evidenceOpen && (
+              {evidenceOpen && cases.length > 0 && (
                 <EvidenceViewer
                   caseDetail={caseDetail}
                   onClose={() => setEvidenceOpen(false)}
@@ -416,7 +465,7 @@ export default function TaktCommandCenter() {
                 />
               )}
             </div>
-          </>
+          </div>
         )}
 
         {activeTab === "brief" && (
@@ -425,6 +474,7 @@ export default function TaktCommandCenter() {
               brief={brief}
               dashboard={dashboard}
               loading={briefLoading}
+              briefError={briefError}
               onRefreshBrief={() => loadBrief(true)}
               onJumpToCase={handleJumpToCase}
             />
@@ -452,6 +502,7 @@ export default function TaktCommandCenter() {
         workspace={workspace}
         onClose={() => setOnboardOpen(false)}
         onSaved={async (didSync) => {
+          briefAttemptedRef.current = false;
           await loadCoreData();
           if (selectedCaseId) await loadCaseDetail(selectedCaseId);
           notify(
@@ -463,24 +514,24 @@ export default function TaktCommandCenter() {
         }}
       />
 
-      {/* Live Toast Stack */}
+      {/* Apple Notification Banners */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm">
+        <div className="fixed bottom-5 right-5 z-50 flex max-w-sm flex-col gap-2">
           {toasts.map((t) => (
             <div
               key={t.id}
-              className="flex items-start gap-2.5 rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2.5 text-xs text-[#111827] shadow-lg"
+              className="animate-apple-fade flex items-start gap-2.5 rounded-2xl border border-black/[0.08] bg-white/92 px-4 py-3 text-xs text-[#1D1D1F] shadow-[0_12px_36px_rgba(0,0,0,0.12)] backdrop-blur-2xl"
             >
               <span
-                className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
                   t.kind === "success"
-                    ? "bg-[#059669]"
+                    ? "bg-[#34C759]"
                     : t.kind === "error"
-                    ? "bg-[#DC2626]"
-                    : "bg-[#2563EB]"
+                    ? "bg-[#FF3B30]"
+                    : "bg-[#0071E3]"
                 }`}
               />
-              <span className="flex-1 leading-relaxed text-[#111827]">
+              <span className="flex-1 leading-relaxed text-[#1D1D1F]">
                 {t.message}
               </span>
               <button
@@ -489,7 +540,7 @@ export default function TaktCommandCenter() {
                   setToasts((prev) => prev.filter((item) => item.id !== t.id))
                 }
                 aria-label="Dismiss notification"
-                className="text-[#6B7280] hover:text-[#111827]"
+                className="rounded-full p-0.5 text-[#6E6E73] hover:bg-black/[0.06] hover:text-[#1D1D1F]"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
