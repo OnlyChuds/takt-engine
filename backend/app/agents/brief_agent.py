@@ -1,0 +1,274 @@
+"""Maren's 1-Page Executive Brief agent combining deterministic SQL metrics with LLM synthesis."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from backend.app.extract.gemini_client import GeminiClient
+from backend.app.store.db import TaktDB, utc_now_iso
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BRIEF_CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "brief_cache.json"
+
+
+def _safe_json_loads(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
+
+
+def _compute_deterministic_brief_context(db: TaktDB) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Compute exact SQL aggregates and prioritized case lists for the executive brief."""
+    snap_row = db.conn.execute("SELECT MAX(snapshot_date) AS as_of_date FROM stock_batches").fetchone()
+    as_of_date = (snap_row["as_of_date"] if snap_row and snap_row["as_of_date"] else utc_now_iso()[:10])
+
+    agg_row = db.conn.execute(
+        "SELECT COUNT(*) AS total_cases, COALESCE(MAX(updated_at), '') AS latest_updated_at FROM cases"
+    ).fetchone()
+    total_cases = int(agg_row["total_cases"]) if agg_row else 0
+    latest_updated_at = str(agg_row["latest_updated_at"]) if agg_row else ""
+
+    by_type = {
+        r["case_type"]: int(r["cnt"])
+        for r in db.conn.execute("SELECT case_type, COUNT(*) AS cnt FROM cases GROUP BY case_type").fetchall()
+    }
+    by_severity = {
+        r["severity"]: int(r["cnt"])
+        for r in db.conn.execute("SELECT severity, COUNT(*) AS cnt FROM cases GROUP BY severity").fetchall()
+    }
+
+    active_threads_row = db.conn.execute(
+        "SELECT COUNT(*) AS cnt FROM cases WHERE status IN ('agent_sent', 'reply_received')"
+    ).fetchone()
+    email_threads_row = db.conn.execute("SELECT COUNT(*) AS cnt FROM email_threads").fetchone()
+    active_threads = int(active_threads_row["cnt"]) if active_threads_row else 0
+    total_thread_messages = int(email_threads_row["cnt"]) if email_threads_row else 0
+
+    recoverable_row = db.conn.execute(
+        """
+        SELECT COALESCE(SUM(impact_eur), 0.0) AS total
+        FROM cases
+        WHERE case_id LIKE 'price_drift:%'
+           OR case_id LIKE 'ld_claim:%'
+           OR case_id LIKE 'scan_mismatch:%'
+           OR case_id LIKE 'aql_stock:%'
+        """
+    ).fetchone()
+    recoverable_eur = round(float(recoverable_row["total"] if recoverable_row else 0.0), 2)
+
+    spend_at_risk_row = db.conn.execute(
+        """
+        SELECT COALESCE(SUM(impact_eur), 0.0) AS total
+        FROM cases
+        WHERE case_id LIKE 'contract_cliff:%'
+           OR case_id LIKE 'governance_block:%'
+        """
+    ).fetchone()
+    spend_at_risk_eur = round(float(spend_at_risk_row["total"] if spend_at_risk_row else 0.0), 2)
+
+    line_stop_row = db.conn.execute(
+        "SELECT COALESCE(SUM(impact_eur), 0.0) AS total FROM cases WHERE case_type = 'line_stop_risk'"
+    ).fetchone()
+    line_stop_exposure_eur = round(float(line_stop_row["total"] if line_stop_row else 0.0), 2)
+
+    line_stop_rows = db.conn.execute(
+        """
+        SELECT case_id, title, summary, supplier_id, material_id, po_number,
+               severity, impact_eur, impact_label, days_of_cover_erp, days_of_cover_true,
+               owner_name, recommended_action, options_json, status
+        FROM cases
+        WHERE case_type = 'line_stop_risk'
+        ORDER BY
+          CASE LOWER(severity) WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC,
+          COALESCE(days_of_cover_true, 9999.0) ASC,
+          COALESCE(impact_eur, 0.0) DESC
+        """
+    ).fetchall()
+
+    line_stop_cases: list[dict[str, Any]] = []
+    for r in line_stop_rows:
+        line_stop_cases.append(
+            {
+                "case_id": r["case_id"],
+                "title": r["title"],
+                "summary": r["summary"],
+                "supplier_id": r["supplier_id"],
+                "material_id": r["material_id"],
+                "po_number": r["po_number"],
+                "severity": r["severity"],
+                "impact_eur": round(float(r["impact_eur"] or 0.0), 2),
+                "impact_label": r["impact_label"],
+                "days_of_cover_erp": r["days_of_cover_erp"],
+                "days_of_cover_true": r["days_of_cover_true"],
+                "owner_name": r["owner_name"],
+                "recommended_action": r["recommended_action"],
+                "options": _safe_json_loads(r["options_json"], []),
+                "status": r["status"],
+            }
+        )
+
+    commercial_rows = db.conn.execute(
+        """
+        SELECT case_id, case_type, severity, title, summary, supplier_id, material_id,
+               po_number, impact_eur, impact_label, owner_name, recommended_action, status
+        FROM cases
+        WHERE case_type IN ('commercial_leakage', 'erp_governance')
+        ORDER BY COALESCE(impact_eur, 0.0) DESC,
+          CASE LOWER(severity) WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC
+        LIMIT 12
+        """
+    ).fetchall()
+
+    commercial_cases = [
+        {
+            "case_id": r["case_id"],
+            "case_type": r["case_type"],
+            "severity": r["severity"],
+            "title": r["title"],
+            "summary": r["summary"],
+            "supplier_id": r["supplier_id"],
+            "material_id": r["material_id"],
+            "po_number": r["po_number"],
+            "impact_eur": round(float(r["impact_eur"] or 0.0), 2),
+            "impact_label": r["impact_label"],
+            "owner_name": r["owner_name"],
+            "recommended_action": r["recommended_action"],
+            "status": r["status"],
+        }
+        for r in commercial_rows
+    ]
+
+    metrics = {
+        "as_of_date": as_of_date,
+        "total_cases": total_cases,
+        "by_type": by_type,
+        "by_severity": by_severity,
+        "at_risk_parts": by_type.get("line_stop_risk", 0),
+        "active_threads": active_threads,
+        "total_thread_messages": total_thread_messages,
+        "recoverable_eur": recoverable_eur,
+        "spend_at_risk_eur": spend_at_risk_eur,
+        "line_stop_exposure_eur": line_stop_exposure_eur,
+    }
+    return metrics, line_stop_cases, commercial_cases, latest_updated_at
+
+
+async def generate_executive_brief(
+    db: TaktDB,
+    gemini: GeminiClient,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Generate (or return cached) 1-Page Executive Brief with Line-Down Risk first."""
+    metrics, line_stop_cases, commercial_cases, latest_updated_at = _compute_deterministic_brief_context(db)
+    cache_key = {
+        "db_path": str(db.db_path),
+        "total_cases": metrics["total_cases"],
+        "latest_updated_at": latest_updated_at,
+    }
+
+    if not force_refresh and DEFAULT_BRIEF_CACHE_PATH.exists():
+        try:
+            cached_payload = json.loads(DEFAULT_BRIEF_CACHE_PATH.read_text(encoding="utf-8"))
+            if cached_payload.get("_cache_key") == cache_key and isinstance(cached_payload.get("brief"), dict):
+                result = dict(cached_payload["brief"])
+                result["metrics"] = metrics
+                result["cached"] = True
+                return result
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Ignoring unreadable brief cache %s: %s", DEFAULT_BRIEF_CACHE_PATH, exc)
+
+    prompt = f"""You are Takt's Executive Chief of Staff preparing a 1-Page Executive Brief for the Head of Procurement / Operations.
+
+Follow this strict prioritization rule:
+1. **Line-Down Risk First**: Highlight assembly/production continuity threats with true vs. ERP days of cover, concrete decision options, trade-offs, and a clear recommendation.
+2. **Top Decisions Needed**: Surface the highest-impact decisions requiring executive or owner sign-off (line-down escalations, expiring contracts, commercial claims, ERP governance blocks).
+3. **Commercial Recovery & Valuation Summary**: Summarize recoverable EUR across commercial leakage and ERP/QM governance gaps with exact breakdown categories and actions.
+
+Strict grounding rules:
+- Use ONLY exact `case_id`s, numbers, days of cover, owner names, and EUR totals from the deterministic data below.
+- Do not fabricate any figures or case IDs.
+
+Deterministic Portfolio Metrics:
+{json.dumps(metrics, ensure_ascii=False, indent=2)}
+
+Line-Stop Risk Cases (ordered by urgency):
+{json.dumps(line_stop_cases, ensure_ascii=False, indent=2)}
+
+Top Commercial Leakage & ERP Governance Cases (ordered by EUR impact):
+{json.dumps(commercial_cases, ensure_ascii=False, indent=2)}
+
+Return strictly valid JSON with this exact structure:
+{{
+  "headline": "concise 1-line status headline",
+  "executive_summary": "2-3 sentence summary grounded in exact numbers",
+  "line_down_priorities": [
+    {{
+      "case_id": "...",
+      "part_or_shipment": "...",
+      "true_cover_days": float or null,
+      "erp_cover_days": float or null,
+      "recommended_option": "...",
+      "trade_off": "...",
+      "urgency": "immediate|this_week"
+    }}
+  ],
+  "top_decisions": [
+    {{
+      "case_id": "...",
+      "decision_title": "...",
+      "owner": "...",
+      "impact_eur": float,
+      "recommendation": "..."
+    }}
+  ],
+  "commercial_recovery_summary": {{
+    "total_recoverable_eur": {metrics["recoverable_eur"]},
+    "breakdown": [
+      {{"category": "...", "amount_eur": float, "action": "..."}}
+    ]
+  }}
+}}
+"""
+
+    parsed, model_used = await gemini.generate_json(prompt, reasoning=True, temperature=0.1)
+
+    commercial_summary = parsed.get("commercial_recovery_summary")
+    if not isinstance(commercial_summary, dict):
+        commercial_summary = {}
+    commercial_summary.setdefault("total_recoverable_eur", metrics["recoverable_eur"])
+    if not isinstance(commercial_summary.get("breakdown"), list):
+        commercial_summary["breakdown"] = []
+
+    brief: dict[str, Any] = {
+        "headline": str(parsed.get("headline") or f"Supply & Commercial Brief ({metrics['as_of_date']})").strip(),
+        "executive_summary": str(parsed.get("executive_summary") or "").strip(),
+        "line_down_priorities": parsed.get("line_down_priorities")
+        if isinstance(parsed.get("line_down_priorities"), list)
+        else [],
+        "top_decisions": parsed.get("top_decisions")
+        if isinstance(parsed.get("top_decisions"), list)
+        else [],
+        "commercial_recovery_summary": commercial_summary,
+        "metrics": metrics,
+        "generated_at": utc_now_iso(),
+        "model_used": model_used,
+        "cached": False,
+    }
+
+    try:
+        DEFAULT_BRIEF_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DEFAULT_BRIEF_CACHE_PATH.write_text(
+            json.dumps({"_cache_key": cache_key, "brief": brief}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        logger.warning("Failed to write brief cache %s: %s", DEFAULT_BRIEF_CACHE_PATH, exc)
+
+    return brief

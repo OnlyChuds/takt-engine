@@ -1,0 +1,775 @@
+"""Unified multilingual outbound/inbound email-loop action agent."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from backend.app.comms.mail_client import MailClient, load_env
+from backend.app.detect.detector import run_detectors
+from backend.app.extract.gemini_client import GeminiClient
+from backend.app.store.db import TaktDB, utc_now_iso
+from backend.app.store.events import event_bus
+
+logger = logging.getLogger(__name__)
+
+LANGUAGE_NAMES: dict[str, str] = {
+    "zh": "Simplified Chinese",
+    "pl": "Polish",
+    "ko": "Korean",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "it": "Italian",
+    "ja": "Japanese",
+    "nl": "Dutch",
+    "pt": "Portuguese",
+}
+
+_REF_TAG_RE = re.compile(r"\[Ref:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_TOKEN_RE = re.compile(r"\b([A-Z0-9-]{6,16})\b", flags=re.IGNORECASE)
+
+
+def _safe_json_loads(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
+
+
+def _language_label(lang_code: str | None) -> str | None:
+    code = (lang_code or "").strip().lower()
+    if not code or code == "en" or code.startswith(("en-", "en_")):
+        return None
+    short = code.split("-", 1)[0].split("_", 1)[0]
+    return LANGUAGE_NAMES.get(short, code.upper())
+
+
+def _extract_header_tokens(header_val: str | None) -> list[str]:
+    if not header_val:
+        return []
+    return [tok.strip() for tok in header_val.split() if tok.strip()]
+
+
+def _load_ignored_message_ids(db: TaktDB, data_dir: str | Path) -> set[str]:
+    ignored: set[str] = set()
+    disc_path = Path(data_dir) / "discovery_replies.json"
+    if disc_path.exists():
+        try:
+            payload = json.loads(disc_path.read_text(encoding="utf-8"))
+            items = payload if isinstance(payload, list) else payload.get("items", [])
+            for item in items:
+                if isinstance(item, dict):
+                    mid = (item.get("message_id") or "").strip()
+                    if mid:
+                        ignored.add(mid)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to parse discovery_replies.json at %s: %s", disc_path, exc)
+
+    rows = db.conn.execute(
+        "SELECT message_id FROM email_threads WHERE COALESCE(message_id, '') != ''"
+    ).fetchall()
+    for r in rows:
+        mid = (r["message_id"] or "").strip()
+        if mid:
+            ignored.add(mid)
+    return ignored
+
+
+def _match_case_for_message(db: TaktDB, msg: dict[str, Any]) -> sqlite3.Row | None:
+    """Match an inbound email to a case_id using header -> [Ref:] -> PO -> supplier email."""
+    from_email = (msg.get("from_email") or "").strip().lower()
+    subject = msg.get("subject") or ""
+    body = msg.get("body") or ""
+    combined_text = f"{subject}\n{body}"
+
+    # 1. Exact In-Reply-To or References token matching outbound email_threads.message_id
+    thread_tokens = _extract_header_tokens(msg.get("in_reply_to")) + _extract_header_tokens(
+        msg.get("references")
+    )
+    seen_tokens: set[str] = set()
+    for token in thread_tokens:
+        if token in seen_tokens:
+            continue
+        seen_tokens.add(token)
+        row = db.conn.execute(
+            """
+            SELECT c.*
+            FROM email_threads t
+            JOIN cases c ON c.case_id = t.case_id
+            WHERE t.direction = 'outbound' AND t.message_id = ?
+            ORDER BY t.id DESC
+            LIMIT 1
+            """,
+            (token,),
+        ).fetchone()
+        if row is not None:
+            return row
+
+    # Skip unsolicited internal contact emails unless they explicitly replied on an outbound case thread
+    internal_emails = {
+        str(r["email"]).strip().lower()
+        for r in db.conn.execute("SELECT email FROM contacts WHERE COALESCE(email, '') != ''").fetchall()
+    }
+    supplier_emails = {
+        str(r["contact_email"]).strip().lower()
+        for r in db.conn.execute("SELECT contact_email FROM suppliers WHERE COALESCE(contact_email, '') != ''").fetchall()
+    }
+    if from_email in internal_emails and from_email not in supplier_emails:
+        return None
+
+    # 2. Explicit [Ref: <case_id>] tag in subject or body
+    ref_match = _REF_TAG_RE.search(combined_text)
+    if ref_match:
+        candidate_id = ref_match.group(1).strip()
+        row = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (candidate_id,)).fetchone()
+        if row is not None:
+            return row
+
+    # 3. PO number matching any known purchase_orders.po_number in DB
+    known_pos = {
+        str(r["po_number"]).strip()
+        for r in db.conn.execute("SELECT DISTINCT po_number FROM purchase_orders WHERE COALESCE(po_number, '') != ''").fetchall()
+    }
+    po_numbers = [tok for tok in dict.fromkeys(_TOKEN_RE.findall(combined_text)) if tok in known_pos]
+    for po in po_numbers:
+        row = db.conn.execute(
+            """
+            SELECT *
+            FROM cases
+            WHERE po_number = ?
+              AND status IN ('agent_sent', 'reply_received', 'open')
+            ORDER BY
+              CASE status WHEN 'agent_sent' THEN 0 WHEN 'reply_received' THEN 1 ELSE 2 END,
+              updated_at DESC
+            LIMIT 1
+            """,
+            (po,),
+        ).fetchone()
+        if row is not None:
+            return row
+
+        row = db.conn.execute(
+            """
+            SELECT *
+            FROM cases
+            WHERE (summary LIKE ? OR draft_body LIKE ?)
+              AND status IN ('agent_sent', 'reply_received', 'open')
+            ORDER BY
+              CASE status WHEN 'agent_sent' THEN 0 WHEN 'reply_received' THEN 1 ELSE 2 END,
+              updated_at DESC
+            LIMIT 1
+            """,
+            (f"%{po}%", f"%{po}%"),
+        ).fetchone()
+        if row is not None:
+            return row
+
+    # 4. Sender email matching suppliers.contact_email
+    if from_email:
+        sup = db.conn.execute(
+            "SELECT supplier_id FROM suppliers WHERE LOWER(contact_email) = LOWER(?) LIMIT 1",
+            (from_email,),
+        ).fetchone()
+        if sup is not None:
+            row = db.conn.execute(
+                """
+                SELECT *
+                FROM cases
+                WHERE supplier_id = ?
+                ORDER BY
+                  CASE status
+                    WHEN 'agent_sent' THEN 0
+                    WHEN 'reply_received' THEN 1
+                    WHEN 'open' THEN 2
+                    ELSE 3
+                  END,
+                  updated_at DESC
+                LIMIT 1
+                """,
+                (sup["supplier_id"],),
+            ).fetchone()
+            if row is not None:
+                return row
+
+    return None
+
+
+async def generate_case_draft(
+    db: TaktDB,
+    gemini: GeminiClient,
+    case_id: str,
+    instruction: str | None = None,
+) -> dict[str, Any]:
+    """Generate a grounded, optionally bilingual email draft for a case and persist it."""
+    case = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+    if case is None:
+        raise ValueError(f"Case not found: {case_id}")
+
+    supplier = None
+    contract = None
+    if case["supplier_id"]:
+        supplier = db.conn.execute(
+            "SELECT * FROM suppliers WHERE supplier_id = ?", (case["supplier_id"],)
+        ).fetchone()
+        contract = db.conn.execute(
+            "SELECT * FROM contract_terms WHERE supplier_id = ?", (case["supplier_id"],)
+        ).fetchone()
+
+    policy = db.conn.execute(
+        "SELECT * FROM policies WHERE policy_key = ?", (case["autonomy_policy_key"],)
+    ).fetchone()
+
+    search_terms = " ".join(
+        str(x)
+        for x in (
+            case["title"],
+            case["po_number"],
+            case["material_id"],
+            case["summary"],
+            instruction or "",
+        )
+        if x
+    )
+    rag_chunks = db.hybrid_search(
+        query=search_terms,
+        supplier_id=case["supplier_id"],
+        top_k=5,
+    )
+    if not rag_chunks and case["supplier_id"]:
+        rag_chunks = db.hybrid_search(query=search_terms, top_k=5)
+
+    draft_to = (case["draft_to"] or "").strip()
+    supplier_email = (supplier["contact_email"] or "").strip() if supplier else ""
+    target_lang_label = None
+    if supplier and draft_to and supplier_email and draft_to.lower() == supplier_email.lower():
+        target_lang_label = _language_label(supplier["preferred_language"])
+
+    evidence_items = _safe_json_loads(case["evidence_json"], [])
+    options_items = _safe_json_loads(case["options_json"], [])
+    contract_context = (
+        {
+            "contract_no": contract["contract_no"],
+            "effective_date": contract["effective_date"],
+            "expiry_date": contract["expiry_date"],
+            "renewal_deadline": contract["renewal_deadline"],
+            "incoterm": contract["incoterm"],
+            "payment_terms": contract["payment_terms"],
+            "price_change_rule": contract["price_change_rule"],
+            "price_notice_days": contract["price_notice_days"],
+            "price_fixed_calendar_year": contract["price_fixed_calendar_year"],
+            "price_requires_written_agreement": contract["price_requires_written_agreement"],
+            "ld_rate_per_week": contract["ld_rate_per_week"],
+            "ld_cap": contract["ld_cap"],
+            "ack_days": contract["ack_days"],
+            "conditional_release_date": contract["conditional_release_date"],
+            "rush_order_clause": contract["rush_order_clause"],
+            "shutdown_notice_deadline": contract["shutdown_notice_deadline"],
+            "verbatim_clauses": _safe_json_loads(contract["verbatim_clauses_json"], []),
+        }
+        if contract
+        else None
+    )
+
+    if target_lang_label:
+        language_instruction = (
+            f"The recipient is an external supplier whose preferred language is {target_lang_label}. "
+            f"Write a crisp BILINGUAL email body: clean, professional English first, followed by a clear separator "
+            f"and an accurate, polite {target_lang_label} translation preserving every PO number, quantity, date, "
+            f"and contract citation."
+        )
+    else:
+        language_instruction = (
+            "Write a clean, concise, professional email in English tailored to the recipient role."
+        )
+
+    prompt = f"""You are Takt's procurement & supply-chain action agent drafting an operational/commercial email.
+
+{language_instruction}
+
+Strict rules:
+1. Ground every fact in the case evidence, contract terms, and RAG excerpts below. Cite exact PO numbers, part IDs, quantities, dates, and contract sections/clauses when present. Never invent numbers or clauses.
+2. Keep the message crisp, specific, and actionable with clear requested next steps and response deadline.
+3. End the body with the subtle tracking tag: [Ref: {case_id}]
+4. Sign off appropriately on behalf of the case owner ({case["owner_name"] or "Procurement Team"}).
+{f"5. Additional user instruction: {instruction}" if instruction else ""}
+
+Case Details:
+{json.dumps({
+    "case_id": case["case_id"],
+    "case_type": case["case_type"],
+    "severity": case["severity"],
+    "title": case["title"],
+    "summary": case["summary"],
+    "supplier_id": case["supplier_id"],
+    "material_id": case["material_id"],
+    "po_number": case["po_number"],
+    "impact_eur": case["impact_eur"],
+    "impact_label": case["impact_label"],
+    "recommended_action": case["recommended_action"],
+    "owner_name": case["owner_name"],
+    "draft_to": draft_to,
+    "existing_draft_subject": case["draft_subject"],
+}, ensure_ascii=False, indent=2)}
+
+Supplier Profile:
+{json.dumps(dict(supplier) if supplier else None, ensure_ascii=False, indent=2)}
+
+Autonomy Policy:
+{json.dumps(dict(policy) if policy else None, ensure_ascii=False, indent=2)}
+
+Contract Terms:
+{json.dumps(contract_context, ensure_ascii=False, indent=2)}
+
+Grounded Evidence:
+{json.dumps(evidence_items, ensure_ascii=False, indent=2)}
+
+Decision Options:
+{json.dumps(options_items, ensure_ascii=False, indent=2)}
+
+Relevant Document Chunks (Hybrid RAG):
+{json.dumps(rag_chunks, ensure_ascii=False, indent=2)}
+
+Return strictly valid JSON with keys:
+{{
+  "subject": "concise email subject line",
+  "body": "full email body ending with [Ref: {case_id}]",
+  "language_note": "short note describing language(s) used, e.g. 'English + Simplified Chinese' or 'English'"
+}}
+"""
+
+    parsed, model_used = await gemini.generate_json(prompt, reasoning=True, temperature=0.1)
+
+    subject = str(parsed.get("subject") or case["draft_subject"] or case["title"]).strip()
+    body = str(parsed.get("body") or case["draft_body"] or "").strip()
+    language_note = str(
+        parsed.get("language_note") or (f"English + {target_lang_label}" if target_lang_label else "English")
+    ).strip()
+
+    ref_tag = f"[Ref: {case_id}]"
+    if ref_tag.lower() not in body.lower():
+        body = f"{body}\n\n{ref_tag}".strip()
+
+    now = utc_now_iso()
+    with db.conn:
+        db.conn.execute(
+            "UPDATE cases SET draft_subject = ?, draft_body = ?, updated_at = ? WHERE case_id = ?",
+            (subject, body, now, case_id),
+        )
+
+    db.log_audit(
+        case_id=case_id,
+        actor="Takt Agent",
+        action="draft_generated",
+        details={
+            "language_note": language_note,
+            "model_used": model_used,
+            "instruction": instruction,
+        },
+    )
+    event_bus.publish("case_draft_generated", {"case_id": case_id})
+
+    updated = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+    result = dict(updated) if updated else {"case_id": case_id}
+    result["language_note"] = language_note
+    result["model_used"] = model_used
+    return result
+
+
+async def approve_and_send_case(
+    db: TaktDB,
+    mail: MailClient,
+    gemini: GeminiClient,
+    case_id: str,
+    actor: str | None = None,
+    draft_to: str | None = None,
+    draft_subject: str | None = None,
+    draft_body: str | None = None,
+    use_llm_draft: bool = False,
+    send_email: bool = True,
+) -> dict[str, Any]:
+    """Approve a case and optionally send the email via SMTP while tracking thread headers."""
+    case = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+    if case is None:
+        raise ValueError(f"Case not found: {case_id}")
+    if not actor:
+        lead_row = db.conn.execute(
+            "SELECT name FROM contacts WHERE LOWER(role) LIKE '%head of procurement%' LIMIT 1"
+        ).fetchone()
+        actor = (lead_row["name"] if lead_row else None) or case["owner_name"] or "Procurement Approver"
+
+    if use_llm_draft or not (draft_body or case["draft_body"]):
+        await generate_case_draft(db, gemini, case_id)
+        case = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+        assert case is not None
+
+    to_addr = (draft_to or case["draft_to"] or "").strip()
+    subject = (draft_subject or case["draft_subject"] or case["title"]).strip()
+    body = (draft_body or case["draft_body"] or "").strip()
+
+    now = utc_now_iso()
+    with db.conn:
+        db.conn.execute(
+            "UPDATE cases SET draft_to = ?, draft_subject = ?, draft_body = ?, updated_at = ? WHERE case_id = ?",
+            (to_addr, subject, body, now, case_id),
+        )
+
+    thread_rows = db.conn.execute(
+        """
+        SELECT message_id
+        FROM email_threads
+        WHERE case_id = ? AND COALESCE(message_id, '') != ''
+        ORDER BY id ASC
+        """,
+        (case_id,),
+    ).fetchall()
+    in_reply_to = thread_rows[-1]["message_id"] if thread_rows else None
+    references = " ".join(r["message_id"] for r in thread_rows) if thread_rows else None
+
+    if send_email:
+        if not to_addr:
+            raise ValueError(f"Recipient email (draft_to) is required to send case {case_id}")
+        sent_info = await asyncio.to_thread(
+            mail.send_email,
+            to=to_addr,
+            subject=subject,
+            body=body,
+            in_reply_to=in_reply_to,
+            references=references,
+        )
+        sent_at = utc_now_iso()
+        with db.conn:
+            db.conn.execute(
+                """
+                INSERT INTO email_threads
+                (case_id, direction, message_id, in_reply_to, from_email, to_email, subject, body, parsed_update_json, timestamp)
+                VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    case_id,
+                    sent_info.get("message_id", ""),
+                    in_reply_to or "",
+                    mail.address,
+                    to_addr,
+                    subject,
+                    body,
+                    "{}",
+                    sent_at,
+                ),
+            )
+            db.conn.execute(
+                "UPDATE cases SET status = 'agent_sent', updated_at = ? WHERE case_id = ?",
+                (sent_at, case_id),
+            )
+
+        db.log_audit(
+            case_id=case_id,
+            actor=actor,
+            action="approved_and_sent",
+            details={
+                "to": to_addr,
+                "subject": subject,
+                "message_id": sent_info.get("message_id", ""),
+            },
+        )
+        event_bus.publish("email_sent", {"case_id": case_id, "to": to_addr, "actor": actor})
+        return {"case_id": case_id, "status": "agent_sent", "sent": sent_info}
+
+    with db.conn:
+        db.conn.execute(
+            "UPDATE cases SET status = 'approved', updated_at = ? WHERE case_id = ?",
+            (now, case_id),
+        )
+    db.log_audit(
+        case_id=case_id,
+        actor=actor,
+        action="approved_without_send",
+        details={"to": to_addr, "subject": subject},
+    )
+    event_bus.publish(
+        "case_status_changed",
+        {"case_id": case_id, "status": "approved", "actor": actor},
+    )
+    return {"case_id": case_id, "status": "approved", "sent": None}
+
+
+async def run_autonomous_chases(
+    db: TaktDB,
+    mail: MailClient,
+    gemini: GeminiClient,
+    dry_run: bool = False,
+    limit: int = 3,
+) -> dict[str, Any]:
+    """Autonomously generate and (unless dry_run) send policy-eligible external supplier chases."""
+    eligible_rows = db.conn.execute(
+        """
+        SELECT c.*
+        FROM cases c
+        JOIN policies p ON p.policy_key = c.autonomy_policy_key
+        WHERE p.enabled = 1
+          AND p.autonomy_mode = 'auto_act'
+          AND c.status IN ('open', 'awaiting_approval')
+          AND EXISTS (
+              SELECT 1 FROM suppliers s
+              WHERE LOWER(s.contact_email) = LOWER(c.draft_to)
+                AND COALESCE(s.contact_email, '') != ''
+                AND LOWER(COALESCE(s.status, 'active')) NOT IN ('inactive', 'blocked', 'suspended')
+          )
+        ORDER BY
+          CASE LOWER(c.severity)
+            WHEN 'critical' THEN 0
+            WHEN 'high' THEN 1
+            WHEN 'medium' THEN 2
+            ELSE 3
+          END ASC,
+          COALESCE(c.impact_eur, 0) DESC
+        """
+    ).fetchall()
+
+    selected = eligible_rows[:limit] if limit > 0 else []
+    processed: list[dict[str, Any]] = []
+
+    for row in selected:
+        cid = row["case_id"]
+        draft = await generate_case_draft(db, gemini, cid)
+        if dry_run:
+            processed.append(
+                {
+                    "case_id": cid,
+                    "to": row["draft_to"],
+                    "subject": draft["draft_subject"],
+                    "language_note": draft.get("language_note", ""),
+                    "status": row["status"],
+                    "dry_run": True,
+                }
+            )
+            continue
+
+        res = await approve_and_send_case(
+            db=db,
+            mail=mail,
+            gemini=gemini,
+            case_id=cid,
+            actor="Takt Autopilot",
+            draft_to=row["draft_to"],
+            draft_subject=draft["draft_subject"],
+            draft_body=draft["draft_body"],
+            use_llm_draft=False,
+            send_email=True,
+        )
+        processed.append(
+            {
+                "case_id": cid,
+                "to": row["draft_to"],
+                "subject": draft["draft_subject"],
+                "language_note": draft.get("language_note", ""),
+                "status": res["status"],
+                "sent": res["sent"],
+                "dry_run": False,
+            }
+        )
+
+    return {
+        "eligible": len(eligible_rows),
+        "processed": processed,
+        "dry_run": dry_run,
+    }
+
+
+async def poll_and_process_replies(
+    db: TaktDB,
+    mail: MailClient,
+    gemini: GeminiClient,
+    data_dir: str | Path = "acme-data",
+) -> dict[str, Any]:
+    """Poll IMAP inbox for unseen supplier replies, parse them, and update cases + live DB state."""
+    load_env()
+    inbound_filter = (os.getenv("MAIL_INBOUND_FILTER") or "").strip() or None
+    ignored_ids = _load_ignored_message_ids(db, data_dir)
+    messages = await asyncio.to_thread(
+        mail.fetch_messages,
+        from_filter=inbound_filter,
+        limit=50,
+    )
+
+    processed_list: list[dict[str, Any]] = []
+    skipped = 0
+
+    for msg in messages:
+        msg_id = (msg.get("message_id") or "").strip()
+        if msg_id and msg_id in ignored_ids:
+            skipped += 1
+            continue
+
+        case = _match_case_for_message(db, msg)
+        if case is None:
+            skipped += 1
+            logger.info(
+                "Skipped unmatched/ignored inbound email uid=%s from=%s subject=%r",
+                msg.get("uid"),
+                msg.get("from_email"),
+                msg.get("subject"),
+            )
+            continue
+
+        case_id = case["case_id"]
+        prompt = f"""You are Takt's inbound supplier communication parser.
+Analyze this incoming reply (which may be in English, Simplified Chinese, Polish, Korean, German, or bilingual) and extract structured operational updates.
+
+Matched Case:
+{json.dumps({
+    "case_id": case_id,
+    "case_type": case["case_type"],
+    "title": case["title"],
+    "summary": case["summary"],
+    "po_number": case["po_number"],
+    "material_id": case["material_id"],
+    "status": case["status"],
+    "recommended_action": case["recommended_action"],
+}, ensure_ascii=False, indent=2)}
+
+Inbound Email:
+From: {msg.get("from_raw") or msg.get("from_email")}
+Date: {msg.get("date")}
+Subject: {msg.get("subject")}
+Body:
+{msg.get("body")}
+
+Return strictly valid JSON matching this schema:
+{{
+  "summary_en": "concise 1-2 sentence English summary of the reply including dates/quantities/commitments",
+  "sentiment": "cooperative|delayed|pushback|resolved",
+  "commitment_made": true or false,
+  "new_promised_date": "YYYY-MM-DD" or null,
+  "confirmed_qty": number or null,
+  "shutdown_dates": "string describing shutdown/holiday dates" or null,
+  "dispute_response": "string summarizing supplier response to commercial/quality dispute" or null,
+  "next_recommended_action": "concrete next step for buyer/system",
+  "resolves_case": true or false
+}}
+"""
+        parsed_raw, _ = await gemini.generate_json(prompt, reasoning=False, temperature=0.0)
+        parsed: dict[str, Any] = {
+            "summary_en": str(parsed_raw.get("summary_en") or msg.get("subject") or "Reply received").strip(),
+            "sentiment": str(parsed_raw.get("sentiment") or "cooperative").strip(),
+            "commitment_made": bool(parsed_raw.get("commitment_made", False)),
+            "new_promised_date": parsed_raw.get("new_promised_date"),
+            "confirmed_qty": parsed_raw.get("confirmed_qty"),
+            "shutdown_dates": parsed_raw.get("shutdown_dates"),
+            "dispute_response": parsed_raw.get("dispute_response"),
+            "next_recommended_action": str(
+                parsed_raw.get("next_recommended_action") or case["recommended_action"] or ""
+            ).strip(),
+            "resolves_case": bool(parsed_raw.get("resolves_case", False)),
+        }
+
+        existing_evidence = _safe_json_loads(case["evidence_json"], [])
+        if not isinstance(existing_evidence, list):
+            existing_evidence = []
+
+        new_evidence = {
+            "source_file": f"email:{msg_id or msg.get('uid', 'unknown')}",
+            "locator": f"Reply from {msg.get('from_email', '')} ({msg.get('date', '')})",
+            "label": "Supplier Email Reply",
+            "erp_value": case["status"],
+            "doc_value": parsed["summary_en"],
+            "verbatim_quote": (msg.get("body") or "")[:600],
+            "confidence": 0.98,
+        }
+        updated_evidence = [new_evidence, *existing_evidence]
+
+        new_status = "resolved" if parsed["resolves_case"] else "reply_received"
+        next_action = parsed["next_recommended_action"] or case["recommended_action"]
+        now = utc_now_iso()
+
+        with db.conn:
+            db.conn.execute(
+                """
+                INSERT INTO email_threads
+                (case_id, direction, message_id, in_reply_to, from_email, to_email, subject, body, parsed_update_json, timestamp)
+                VALUES (?, 'inbound', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    case_id,
+                    msg_id,
+                    msg.get("in_reply_to", ""),
+                    msg.get("from_email", ""),
+                    mail.address,
+                    msg.get("subject", ""),
+                    msg.get("body", ""),
+                    json.dumps(parsed, ensure_ascii=False),
+                    now,
+                ),
+            )
+            db.conn.execute(
+                """
+                UPDATE cases
+                SET status = ?,
+                    recommended_action = ?,
+                    evidence_json = ?,
+                    updated_at = ?
+                WHERE case_id = ?
+                """,
+                (
+                    new_status,
+                    next_action,
+                    json.dumps(updated_evidence, ensure_ascii=False),
+                    now,
+                    case_id,
+                ),
+            )
+            if case["po_number"] and parsed.get("new_promised_date"):
+                db.conn.execute(
+                    """
+                    UPDATE purchase_orders
+                    SET promised_date = ?,
+                        note = TRIM(COALESCE(note, '') || ' | Reply confirmed: ' || ?)
+                    WHERE po_number = ? AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
+                    """,
+                    (str(parsed["new_promised_date"]), parsed["summary_en"][:140], case["po_number"]),
+                )
+
+        if msg_id:
+            ignored_ids.add(msg_id)
+
+        db.log_audit(
+            case_id=case_id,
+            actor=msg.get("from_email") or "supplier",
+            action="reply_ingested",
+            details=parsed,
+        )
+        event_bus.publish(
+            "email_reply_received",
+            {
+                "case_id": case_id,
+                "from": msg.get("from_email", ""),
+                "summary": parsed["summary_en"],
+            },
+        )
+        processed_list.append(
+            {
+                "case_id": case_id,
+                "message_id": msg_id,
+                "from": msg.get("from_email", ""),
+                "status": new_status,
+                "parsed": parsed,
+            }
+        )
+
+    if processed_list:
+        run_detectors(db)
+
+    return {
+        "fetched": len(messages),
+        "processed": len(processed_list),
+        "skipped": skipped,
+        "items": processed_list,
+    }

@@ -1,0 +1,229 @@
+{
+    "openapi": "3.1.0",
+    "info": {
+        "title": "Acme Supplier Portal API",
+        "version": "1.0",
+        "description": "Everything in the portal is also an endpoint.\n\nThe raw spec lives at [`/api/v1/openapi.json`](/api/v1/openapi.json). Load it into Postman, generate a client, or hand it to your agent as tool definitions.\n\n## Authentication\n\nEvery request needs `Authorization: Bearer <team token>`. Your token is on the Settings page and is already filled in on this page, so **Test Request** works right away. There is no hard rate limit; so cache what you download.\n\n## Staying up to date\n\nAcme's systems keep running during the hack. Every few hours a sync adds records and changes fields of existing ones, for example an order that was approved or a shipment that moved. A file that changed is replaced as a whole and keeps its layout; new documents appear next to it. Every file in the list carries a SHA-256, so you can tell what is new. You do not need to react to each sync: build something that works on the data as it is when your product runs.\n\n## Conventions\n\n- Column names, delimiters, encodings and date formats differ between files. That is intentional. A file keeps its layout when a sync replaces it.\n- Timestamps are ISO 8601 with offset. Times in the portal are Europe/Berlin.\n- Paths: one folder per supplier under `suppliers/<ID>_<Name>/`, Acme's own data under `acme/`.\n- IDs: suppliers `SUP-####`, components `CMP-XXX-###`, products `FG-*`; sites are listed in `master/sites.csv`. Suppliers use their own numbering in their documents."
+    },
+    "servers": [
+        {
+            "url": "https://start-hack-portal-cxh3crbdaef2f8gt.westeurope-01.azurewebsites.net"
+        }
+    ],
+    "security": [
+        {
+            "bearerAuth": []
+        }
+    ],
+    "tags": [
+        {
+            "name": "Files",
+            "description": "Acme's shared drive as it is right now: a folder per supplier (profile, components, contracts, order confirmations, notices) and Acme's own master data, ERP exports, receiving scans, logistics and context."
+        }
+    ],
+    "paths": {
+        "/api/v1/files": {
+            "get": {
+                "tags": [
+                    "Files"
+                ],
+                "summary": "List all files",
+                "operationId": "listFiles",
+                "description": "Every file currently available, sorted by path, with size, SHA-256 and download URL.",
+                "responses": {
+                    "200": {
+                        "description": "Current files.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "count": {
+                                            "type": "integer"
+                                        },
+                                        "files": {
+                                            "type": "array",
+                                            "items": {
+                                                "$ref": "#/components/schemas/DataFile"
+                                            }
+                                        }
+                                    }
+                                },
+                                "example": {
+                                    "count": 1,
+                                    "files": [
+                                        {
+                                            "path": "acme/master/products.csv",
+                                            "bytes": 402,
+                                            "sha256": "6c01543d9b0e45b28533709568c37cb6382d2d1edc9737faf217414d58d65096",
+                                            "url": "https://start-hack-portal-cxh3crbdaef2f8gt.westeurope-01.azurewebsites.net/api/v1/files/acme/master/products.csv"
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthorized"
+                    }
+                }
+            }
+        },
+        "/api/v1/files/{path}": {
+            "get": {
+                "tags": [
+                    "Files"
+                ],
+                "summary": "Download one file",
+                "operationId": "getFile",
+                "description": "The raw file (CSV, JSON, PDF, XLSX, DOCX, image \u2026) with the matching content type. Use the `path` from the file list; it may contain slashes.",
+                "parameters": [
+                    {
+                        "name": "path",
+                        "in": "path",
+                        "required": true,
+                        "description": "File path.",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "example": "acme/master/products.csv"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "The file.",
+                        "content": {
+                            "text/csv": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "application/pdf": {
+                                "schema": {
+                                    "type": "string",
+                                    "format": "binary"
+                                }
+                            },
+                            "application/octet-stream": {
+                                "schema": {
+                                    "type": "string",
+                                    "format": "binary"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthorized"
+                    },
+                    "404": {
+                        "$ref": "#/components/responses/NotFound"
+                    }
+                }
+            }
+        },
+        "/api/v1/archive.zip": {
+            "get": {
+                "tags": [
+                    "Files"
+                ],
+                "summary": "Download everything as zip",
+                "operationId": "getArchive",
+                "description": "All current files as one zip, under `acme-data/`.",
+                "responses": {
+                    "200": {
+                        "description": "Zip archive.",
+                        "content": {
+                            "application/zip": {
+                                "schema": {
+                                    "type": "string",
+                                    "format": "binary"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthorized"
+                    }
+                }
+            }
+        }
+    },
+    "components": {
+        "securitySchemes": {
+            "bearerAuth": {
+                "type": "http",
+                "scheme": "bearer",
+                "description": "Team token from Settings, e.g. `pear_3f\u2026`."
+            }
+        },
+        "responses": {
+            "Unauthorized": {
+                "description": "Missing or unknown token.",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "$ref": "#/components/schemas/Error"
+                        },
+                        "example": {
+                            "error": "unauthorized",
+                            "hint": "Send 'Authorization: Bearer <team token>' (see portal \u2192 Settings)."
+                        }
+                    }
+                }
+            },
+            "NotFound": {
+                "description": "No such file.",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "$ref": "#/components/schemas/Error"
+                        },
+                        "example": {
+                            "error": "not found"
+                        }
+                    }
+                }
+            }
+        },
+        "schemas": {
+            "Error": {
+                "type": "object",
+                "properties": {
+                    "error": {
+                        "type": "string"
+                    },
+                    "hint": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "error"
+                ]
+            },
+            "DataFile": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    },
+                    "bytes": {
+                        "type": "integer"
+                    },
+                    "sha256": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    }
+                },
+                "required": [
+                    "path",
+                    "bytes",
+                    "sha256",
+                    "url"
+                ]
+            }
+        }
+    }
+}

@@ -1,0 +1,415 @@
+"""Offline unit & integration tests for unseen portal syncs, checksum gating, and edge-case resilience."""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import openpyxl
+
+from backend.app.detect.detector import DEFAULT_FX_TO_EUR, _to_eur, run_detectors
+from backend.app.extract.doc_extractor import _select_priority_files, extract_priority_documents
+from backend.app.store.db import TaktDB
+from backend.app.sync.portal_sync import classify_file, sync_from_portal
+
+
+def _write_csv(path: Path, content: str, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content.encode(encoding))
+
+
+def _write_tracker_xlsx(path: Path, rows: list[list[Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Shipments"
+    ws.append(["Shipment", "Carrier", "Mode", "Container/AWB", "Supplier", "POs", "ETD", "ETA", "Status", "Comment"])
+    for r in rows:
+        ws.append(r)
+    wb.save(path)
+    wb.close()
+
+
+class _FakeGeminiClient:
+    """Offline mock matching GeminiClient's async generate_json / embed_text interface."""
+
+    def __init__(self, payload: dict[str, Any] | None = None) -> None:
+        self.payload = payload or {
+            "notice_kind": "downtime",
+            "language": "en",
+            "effective_date": "2026-12-12",
+            "start_datetime": "2026-12-14",
+            "end_datetime": "2026-12-16",
+            "cutoff_datetime": "2026-12-11 16:00",
+            "affected_lines": ["Line-A"],
+            "available_capacity": "0%",
+            "price_changes": [],
+            "summary": "Scheduled maintenance shutdown",
+            "verbatim_quotes": [{"locator": "p.1", "quote": "Factory closed Dec 14-16"}],
+            "confidence": 0.96,
+        }
+        self.calls: list[str] = []
+
+    async def generate_json(
+        self,
+        prompt: str,
+        files: list[str | Path] | None = None,
+        reasoning: bool = False,
+        max_output_tokens: int = 4096,
+        temperature: float = 0.0,
+    ) -> tuple[dict[str, Any], str]:
+        self.calls.append(prompt)
+        return dict(self.payload), "mock-gemini"
+
+    async def embed_text(self, text: str) -> list[float]:
+        return [0.1, 0.2, 0.3, 0.4]
+
+
+class TestUnseenSyncAndResilience(unittest.TestCase):
+    def _seed_minimal_portal(self, root: Path) -> None:
+        _write_csv(
+            root / "acme/master/products.csv",
+            "product_id,name,plan_weekly_units,assembly_line,std_cost_eur\n"
+            "FG-001,Drive Unit,500,Line-1,120.0\n",
+        )
+        _write_csv(
+            root / "acme/master/components.csv",
+            "component_id,description,category,uom,abc_class,critical,drawing_rev\n"
+            "CMP-001,Housing Cast,Castings,pcs,A,Y,RevA\n",
+        )
+        _write_csv(
+            root / "acme/master/bom.csv",
+            "parent_id,child_id,qty_per,valid_from,valid_to\n"
+            "FG-001,CMP-001,2,2026-01-01,9999-12-31\n",
+        )
+        _write_csv(
+            root / "acme/context/contacts.csv",
+            "name,role,email,department,site,note\n"
+            "Anna Weber,Head of Procurement,anna@acme.example,Procurement,HQ,\n"
+            "Max Klein,Plant Manager,max@acme.example,Operations,PLT-1,\n",
+        )
+        _write_csv(
+            root / "acme/erp/stock_snapshot.csv",
+            "snapshot_date,site,material_id,batch,quantity,uom,safety_stock,days_of_cover,last_count\n"
+            "2026-12-11,PLT-1,CMP-001,GR-1001,5000,pcs,1000,25,2026-12-01\n",
+        )
+        _write_csv(
+            root / "acme/erp/purchase_orders_erp.csv",
+            "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+            "4500099001,1,SUP-0099,CMP-001,PLT-1,1000,12.50,EUR,2026-12-01,2026-12-20,,,open,Anna Weber,DAP,\n",
+        )
+        _write_csv(
+            root / "acme/erp/goods_receipts.csv",
+            "gr_number,gr_date,po_number,po_line,supplier_id,material_id,plant,qty_ordered,qty_received,delivery_note,inspector,remark\n"
+            "5000413001,2026-11-15,4500099000,1,SUP-0099,CMP-001,PLT-1,500,500,DN-1001,Max Klein,\n",
+        )
+        _write_csv(
+            root / "acme/erp/open_shipments.csv",
+            "shipment_id,carrier_id,mode,reference,supplier_id,po_numbers,material_ids,route_id,origin,destination,dest_site,etd,eta,status,updated_at,note\n"
+            "SHP-9001,DHL,sea,CONT-9001,SUP-0099,4500099001,CMP-001,R1,Hamburg,Plant1,PLT-1,2026-12-02,2026-12-15,in_transit,2026-12-11,\n",
+        )
+        _write_tracker_xlsx(
+            root / "acme/logistics/open_shipments_tracker_v37.xlsx",
+            [["SHP-9001", "DHL", "sea", "CONT-9001", "Acme New", "4500099001", "2026-12-02", "2026-12-15", "In Transit", "On schedule"]],
+        )
+        _write_csv(
+            root / "suppliers/SUP-0099_Acme_New/profile.csv",
+            "supplier_id,name,category,country,city,currency,payment_terms,incoterm,status,qualification_status,contact_name,contact_email,preferred_language\n"
+            "SUP-0099,Acme New GmbH,Castings,DE,Hamburg,EUR,NET30,DAP,active,qualified,Hans,hans@acmenew.example,de\n",
+        )
+        _write_csv(
+            root / "suppliers/SUP-0099_Acme_New/components.csv",
+            "supplier_id,component_id,description,share,unit_price,currency,lead_time_days,moq,is_primary\n"
+            "SUP-0099,CMP-001,Housing Cast,1.0,12.50,EUR,14,100,Y\n",
+        )
+
+    def test_idempotent_resync_no_duplicate_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                res1 = asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                res2 = asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                self.assertEqual(res1["tables"], res2["tables"])
+                self.assertEqual(res1["files_seen"], res2["files_seen"])
+
+                for tbl in (
+                    "stock_batches",
+                    "purchase_orders",
+                    "goods_receipts",
+                    "shipments",
+                    "logistics_tracker",
+                    "suppliers",
+                    "products",
+                    "bom",
+                    "components",
+                    "supplier_components",
+                    "contacts",
+                ):
+                    cnt = db.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                    self.assertEqual(cnt, res1["tables"][tbl], f"Mismatch for {tbl}")
+                    self.assertEqual(cnt, 1 if tbl != "contacts" else 2)
+
+                # Replace tracker v37 with v38 and ensure no stale tracker rows remain
+                (portal_dir / "acme/logistics/open_shipments_tracker_v37.xlsx").unlink()
+                _write_tracker_xlsx(
+                    portal_dir / "acme/logistics/open_shipments_tracker_v38.xlsx",
+                    [["SHP-9002", "Maersk", "sea", "CONT-9002", "Acme New", "4500099001", "2026-12-03", "2026-12-18", "In Transit", "Updated v38"]],
+                )
+                res3 = asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                self.assertEqual(res3["tables"]["logistics_tracker"], 1)
+                row = db.conn.execute("SELECT shipment_id, source_file FROM logistics_tracker").fetchone()
+                self.assertEqual(row["shipment_id"], "SHP-9002")
+                self.assertIn("v38", row["source_file"])
+            finally:
+                db.close()
+
+    def test_unseen_file_variants_and_german_sap_csv(self) -> None:
+        self.assertEqual(classify_file("acme/context/weekly_plan_2026-W52.xlsx"), ("weekly_plan", None))
+        self.assertEqual(classify_file("acme/logistics/open_shipments_tracker_v38.xlsx"), ("logistics_tracker", None))
+        self.assertEqual(classify_file("acme/receiving/PLT-HAM/inspection_report_5000413999.pdf"), ("inspection_report", None))
+        self.assertEqual(classify_file("suppliers/SUP-0099_Acme_New/notices/shutdown.pdf"), ("notice", "SUP-0099"))
+        self.assertEqual(classify_file("suppliers/sup-0099_lowercase/profile.csv"), ("supplier_profile", "SUP-0099"))
+        self.assertEqual(classify_file("suppliers/VEND-01_Test/notices/update.xlsx"), ("notice", "VEND-01"))
+        self.assertEqual(classify_file("suppliers/VEND-01_Test/profile.csv"), ("supplier_profile", "VEND-01"))
+        self.assertEqual(classify_file("suppliers/NewVendor/contracts/msa.pdf"), ("contract", "NewVendor"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+
+            # German SAP legacy CSV: semicolon delimiter, BOM, comma decimals, MM/DD/YYYY + DD.MM.YYYY, EBELP 00010, ZZSTAT GL/LO
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_legacy_de.csv",
+                "EBELN;EBELP;LIFNR;MATNR;WERKS;MENGE;NETPR;WAERS;BEDAT;EINDT;ZZCONF;WEDAT;ZZSTAT;ERNAM;INCO1\n"
+                "4500099010;00010;99;CMP-001;PLT-HAM;1.200,5;3,3300;EUR;11/05/2026;11/20/2026;11/25/2026;28.11.2026;GL;K. Meyer;DAP\n"
+                "4500099011;00020;99;CMP-001;PLT-HAM;500;4,5000;CHF;12/01/2026;12/20/2026;;;LO;K. Meyer;EXW\n",
+                encoding="utf-8-sig",
+            )
+            # Also add unseen folder files
+            (portal_dir / "acme/receiving/PLT-HAM").mkdir(parents=True, exist_ok=True)
+            (portal_dir / "acme/receiving/PLT-HAM/inspection_report_5000413999.pdf").write_bytes(b"%PDF-1.4 test")
+            (portal_dir / "suppliers/SUP-0099_Acme_New/notices").mkdir(parents=True, exist_ok=True)
+            (portal_dir / "suppliers/SUP-0099_Acme_New/notices/holiday.pdf").write_bytes(b"%PDF-1.4 notice")
+            _write_tracker_xlsx(portal_dir / "acme/context/weekly_plan_2026-W52.xlsx", [])
+
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                res = asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                self.assertEqual(res["tables"]["purchase_orders"], 3)
+
+                po1 = db.conn.execute(
+                    "SELECT * FROM purchase_orders WHERE po_number = '4500099010'"
+                ).fetchone()
+                self.assertEqual(po1["po_line"], "1")
+                self.assertEqual(po1["supplier_id"], "SUP-0099")
+                self.assertAlmostEqual(po1["quantity"], 1200.5)
+                self.assertAlmostEqual(po1["unit_price"], 3.33)
+                self.assertEqual(po1["order_date"], "2026-11-05")
+                self.assertEqual(po1["actual_delivery_date"], "2026-11-28")
+                self.assertEqual(po1["status"], "delivered")
+
+                po2 = db.conn.execute(
+                    "SELECT * FROM purchase_orders WHERE po_number = '4500099011'"
+                ).fetchone()
+                self.assertEqual(po2["po_line"], "2")
+                self.assertEqual(po2["status"], "cancelled")
+                self.assertEqual(po2["currency"], "CHF")
+            finally:
+                db.close()
+
+    def test_checksum_gated_incremental_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                # Seed 82 already-'done' priority files on disk and in synced_files
+                notices_dir = portal_dir / "suppliers/SUP-0099_Acme_New/notices"
+                notices_dir.mkdir(parents=True, exist_ok=True)
+                for i in range(82):
+                    (notices_dir / f"notice_{i:03d}.pdf").write_bytes(f"%PDF-1.4 notice {i}".encode())
+
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        "UPDATE synced_files SET extraction_status = 'done', extracted_at = '2026-12-11T10:00:00+01:00' "
+                        "WHERE file_role = 'notice'"
+                    )
+
+                sel0, skip0 = _select_priority_files(db)
+                self.assertEqual(len(sel0), 0)
+                self.assertEqual(skip0, 82)
+
+                # Add 1 brand-new OA PDF matching open PO 4500099001
+                oa_dir = portal_dir / "suppliers/SUP-0099_Acme_New/order_confirmations"
+                oa_dir.mkdir(parents=True, exist_ok=True)
+                oa_path = oa_dir / "OA_4500099001.pdf"
+                oa_path.write_bytes(b"%PDF-1.4 OA 4500099001")
+
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                sel1, skip1 = _select_priority_files(db)
+                self.assertEqual(skip1, 82)
+                self.assertEqual(len(sel1), 1)
+                self.assertEqual(sel1[0]["path"], "suppliers/SUP-0099_Acme_New/order_confirmations/OA_4500099001.pdf")
+
+                # Extract the 1 new file using mocked GeminiClient
+                fake_gemini = _FakeGeminiClient(
+                    payload={
+                        "oa_number": "OA-99001",
+                        "po_number": "4500099001",
+                        "order_date": "2026-12-02",
+                        "incoterm": "DAP",
+                        "payment_terms": "NET30",
+                        "lines": [],
+                        "language": "en",
+                        "verbatim_quotes": [{"locator": "p.1", "quote": "Confirmed DAP"}],
+                        "confidence": 0.99,
+                    }
+                )
+                ext_res = asyncio.run(extract_priority_documents(db, fake_gemini, data_dir=portal_dir))
+                self.assertEqual(ext_res["selected"], 1)
+                self.assertEqual(ext_res["skipped_done"], 82)
+                self.assertEqual(ext_res["extracted"], 1)
+                self.assertEqual(len(fake_gemini.calls), 1)
+
+                # Now modify sha256 of 1 existing 'done' notice -> ONLY that 1 resets to pending & gets selected
+                changed_notice = notices_dir / "notice_005.pdf"
+                changed_notice.write_bytes(b"%PDF-1.4 notice 5 UPDATED")
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+
+                sel2, skip2 = _select_priority_files(db)
+                self.assertEqual(skip2, 82)  # 81 remaining notices + 1 OA
+                self.assertEqual(len(sel2), 1)
+                self.assertEqual(sel2[0]["path"], "suppliers/SUP-0099_Acme_New/notices/notice_005.pdf")
+            finally:
+                db.close()
+
+    def test_auto_resolution_of_sent_cases_on_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                cases1 = run_detectors(db)
+                case_ids1 = {c["case_id"] for c in cases1}
+                self.assertIn("missing_oa:SUP-0099:4500099001", case_ids1)
+
+                # Simulate agent sending chases & various preserved statuses
+                with db.conn:
+                    db.conn.execute(
+                        "UPDATE cases SET status = 'agent_sent' WHERE case_id = 'missing_oa:SUP-0099:4500099001'"
+                    )
+                    # Add synthetic awaiting_reply, emailed, and reply_received cases to verify exact status policy
+                    for cid, st in (
+                        ("synthetic:awaiting", "awaiting_reply"),
+                        ("synthetic:emailed", "emailed"),
+                        ("synthetic:replied", "reply_received"),
+                        ("synthetic:approved", "approved"),
+                        ("synthetic:dismissed", "dismissed"),
+                    ):
+                        db.conn.execute(
+                            """
+                            INSERT INTO cases (
+                                case_id, case_type, severity, title, summary,
+                                options_json, evidence_json, autonomy_policy_key, status,
+                                created_at, updated_at
+                            ) VALUES (?, 'execution_gap', 'medium', ?, 'sum', '[]', '[]', 'routine_oa_chase', ?, '2026-12-10', '2026-12-10')
+                            """,
+                            (cid, cid, st),
+                        )
+
+                # Subsequent portal sync delivers the missing OA PDF for PO 4500099001
+                oa_dir = portal_dir / "suppliers/SUP-0099_Acme_New/order_confirmations"
+                oa_dir.mkdir(parents=True, exist_ok=True)
+                (oa_dir / "OA_4500099001.pdf").write_bytes(b"%PDF-1.4 OA 4500099001")
+
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                cases2 = run_detectors(db)
+                self.assertNotIn("missing_oa:SUP-0099:4500099001", {c["case_id"] for c in cases2})
+
+                statuses = {
+                    r["case_id"]: r["status"]
+                    for r in db.conn.execute("SELECT case_id, status FROM cases").fetchall()
+                }
+                self.assertEqual(statuses["missing_oa:SUP-0099:4500099001"], "resolved")
+                self.assertEqual(statuses["synthetic:awaiting"], "resolved")
+                self.assertEqual(statuses["synthetic:emailed"], "resolved")
+                self.assertEqual(statuses["synthetic:replied"], "reply_received")
+                self.assertEqual(statuses["synthetic:approved"], "approved")
+                self.assertEqual(statuses["synthetic:dismissed"], "dismissed")
+
+                audit_rows = db.conn.execute(
+                    "SELECT case_id, actor, action, details_json FROM audit_log WHERE action = 'resolved_by_erp_sync'"
+                ).fetchall()
+                resolved_audit_ids = {r["case_id"] for r in audit_rows}
+                self.assertEqual(
+                    resolved_audit_ids,
+                    {"missing_oa:SUP-0099:4500099001", "synthetic:awaiting", "synthetic:emailed"},
+                )
+                for r in audit_rows:
+                    self.assertEqual(r["actor"], "Takt Sync")
+                    self.assertIn("no longer flagged", r["details_json"])
+            finally:
+                db.close()
+
+    def test_unknown_currency_and_blank_fields_resilience(self) -> None:
+        self.assertAlmostEqual(_to_eur(100.0, "GBP", DEFAULT_FX_TO_EUR), 118.0)
+        self.assertAlmostEqual(_to_eur(100.0, "CHF", DEFAULT_FX_TO_EUR), 107.0)
+        self.assertAlmostEqual(_to_eur(1000.0, "JPY", DEFAULT_FX_TO_EUR), 6.2)
+        self.assertAlmostEqual(_to_eur(100.0, "ZZZ", DEFAULT_FX_TO_EUR), 100.0)
+        self.assertAlmostEqual(_to_eur(None, "ZZZ", DEFAULT_FX_TO_EUR), 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+
+            # Overwrite POs and shipments with unseen currencies and blank optional fields
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099001,1,SUP-0099,CMP-001,PLT-1,1000,12.50,GBP,2026-12-01,,,,open,,,\n"
+                "4500099002,1,SUP-0099,CMP-001,PLT-1,,,ZZZ,,2026-12-20,2026-12-30,,open,,,\n"
+                "4500099003,1,SUP-0099,CMP-001,PLT-1,500,1500,JPY,2026-11-01,2026-11-10,2026-11-10,2026-11-25,delivered,,,\n",
+            )
+            _write_csv(
+                portal_dir / "acme/erp/open_shipments.csv",
+                "shipment_id,carrier_id,mode,reference,supplier_id,po_numbers,material_ids,route_id,origin,destination,dest_site,etd,eta,status,updated_at,note\n"
+                "SHP-9001,DHL,,CONT-9001,SUP-0099,4500099001,CMP-001,,,Hamburg,PLT-1,,,arrived_port,,\n",
+            )
+            _write_csv(
+                portal_dir / "acme/erp/stock_snapshot.csv",
+                "snapshot_date,site,material_id,batch,quantity,uom,safety_stock,days_of_cover,last_count\n"
+                "2026-12-11,PLT-1,CMP-001,GR-1001,500,pcs,,,\n",
+            )
+            _write_tracker_xlsx(
+                portal_dir / "acme/logistics/open_shipments_tracker_v38.xlsx",
+                [["SHP-9001", "", "", "CONT-9001", "", "4500099001", "", "", "In Transit", ""]],
+            )
+
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                cases = run_detectors(db)
+                self.assertGreaterEqual(len(cases), 2)
+                case_map = {c["case_id"]: c for c in cases}
+                self.assertIn("missing_oa:SUP-0099:4500099001", case_map)
+                # 1000 * 12.50 * 1.18 (GBP) = 14750.0 EUR
+                self.assertAlmostEqual(case_map["missing_oa:SUP-0099:4500099001"]["impact_eur"], 14750.0)
+                self.assertIn("tracker_stale:SHP-9001", case_map)
+            finally:
+                db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

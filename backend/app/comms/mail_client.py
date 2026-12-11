@@ -1,0 +1,255 @@
+"""Reusable SMTP/IMAP email client for discovery and autonomous agent loops."""
+
+from __future__ import annotations
+
+import email
+import imaplib
+import os
+import re
+import smtplib
+import ssl
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.header import decode_header
+from email.message import EmailMessage as StdEmailMessage
+from email.utils import format_datetime, formataddr, make_msgid, parseaddr
+from html import unescape
+from pathlib import Path
+from typing import Any
+
+
+def load_env(env_path: str | Path | None = None) -> dict[str, str]:
+    """Load key=value pairs from a .env file into os.environ (without overwriting existing vars)."""
+    path = Path(env_path) if env_path else Path(__file__).resolve().parents[3] / ".env"
+    loaded: dict[str, str] = {}
+    if not path.exists():
+        return loaded
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        loaded[key] = value
+        os.environ.setdefault(key, value)
+    return loaded
+
+
+def _decode_mime_header(raw_value: str | None) -> str:
+    if not raw_value:
+        return ""
+    parts: list[str] = []
+    for chunk, charset in decode_header(raw_value):
+        if isinstance(chunk, bytes):
+            parts.append(chunk.decode(charset or "utf-8", errors="replace"))
+        else:
+            parts.append(chunk)
+    return "".join(parts)
+
+
+def _strip_html(html_text: str) -> str:
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", "", html_text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|li|tr|h\d)>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = unescape(text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _extract_body(msg: email.message.Message) -> str:
+    if msg.is_multipart():
+        plain_parts: list[str] = []
+        html_parts: list[str] = []
+        for part in msg.walk():
+            disposition = (part.get("Content-Disposition") or "").lower()
+            if "attachment" in disposition:
+                continue
+            ctype = part.get_content_type()
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            decoded = payload.decode(charset, errors="replace")
+            if ctype == "text/plain":
+                plain_parts.append(decoded)
+            elif ctype == "text/html":
+                html_parts.append(decoded)
+        if plain_parts:
+            return "\n".join(plain_parts).strip()
+        if html_parts:
+            return _strip_html("\n".join(html_parts))
+        return ""
+
+    payload = msg.get_payload(decode=True)
+    if payload is None:
+        return ""
+    charset = msg.get_content_charset() or "utf-8"
+    decoded = payload.decode(charset, errors="replace")
+    if msg.get_content_type() == "text/html":
+        return _strip_html(decoded)
+    return decoded.strip()
+
+
+@dataclass(slots=True)
+class EmailMessage:
+    """Normalized inbound or outbound email record."""
+
+    uid: str
+    message_id: str
+    in_reply_to: str
+    references: str
+    from_raw: str
+    from_email: str
+    subject: str
+    date: str
+    body: str
+
+
+class MailClient:
+    """SMTP_SSL + IMAP4_SSL client configured via environment variables."""
+
+    def __init__(
+        self,
+        address: str | None = None,
+        app_password: str | None = None,
+        sender_name: str | None = None,
+        smtp_host: str | None = None,
+        smtp_port: int | None = None,
+        imap_host: str | None = None,
+        imap_port: int | None = None,
+    ) -> None:
+        load_env()
+        self.address = (address if address is not None else os.getenv("MAIL_ADDRESS", "")).strip()
+        self.app_password = (
+            app_password if app_password is not None else os.getenv("MAIL_APP_PASSWORD", "")
+        ).replace(" ", "")
+        self.sender_name = (
+            sender_name if sender_name is not None else os.getenv("MAIL_SENDER_NAME", "")
+        ).strip()
+        self.smtp_host = smtp_host or os.getenv("SMTP_HOST", "smtp.gmail.com")
+        self.smtp_port = int(smtp_port or os.getenv("SMTP_PORT", "465"))
+        self.imap_host = imap_host or os.getenv("IMAP_HOST", "imap.gmail.com")
+        self.imap_port = int(imap_port or os.getenv("IMAP_PORT", "993"))
+
+    def _require_credentials(self) -> None:
+        if not self.address:
+            raise ValueError("MAIL_ADDRESS is empty. Set it in .env before connecting.")
+        if not self.app_password:
+            raise ValueError("MAIL_APP_PASSWORD is empty. Set it in .env before connecting.")
+
+    def verify_login(self) -> dict[str, Any]:
+        """Test both SMTP_SSL and IMAP4_SSL authentication."""
+        self._require_credentials()
+        context = ssl.create_default_context()
+        with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port, context=context) as smtp:
+            smtp.login(self.address, self.app_password)
+        with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=context) as imap:
+            imap.login(self.address, self.app_password)
+            imap.select("INBOX", readonly=True)
+        return {
+            "address": self.address,
+            "smtp": f"{self.smtp_host}:{self.smtp_port} OK",
+            "imap": f"{self.imap_host}:{self.imap_port} OK",
+        }
+
+    def send_email(
+        self,
+        to: str,
+        subject: str,
+        body: str,
+        in_reply_to: str | None = None,
+        references: str | None = None,
+    ) -> dict[str, str]:
+        """Send a plain-text email over SMTP_SSL with proper threading headers."""
+        self._require_credentials()
+        domain = self.address.split("@", 1)[1] if "@" in self.address else "localhost"
+        msg_id = make_msgid(domain=domain)
+        now = datetime.now(timezone.utc).astimezone()
+
+        msg = StdEmailMessage()
+        msg["From"] = formataddr((self.sender_name, self.address)) if self.sender_name else self.address
+        msg["To"] = to
+        msg["Subject"] = subject
+        msg["Date"] = format_datetime(now)
+        msg["Message-ID"] = msg_id
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+        if references:
+            msg["References"] = references
+        elif in_reply_to:
+            msg["References"] = in_reply_to
+        msg.set_content(body)
+
+        context = ssl.create_default_context()
+        with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port, context=context) as smtp:
+            smtp.login(self.address, self.app_password)
+            smtp.send_message(msg)
+
+        return {
+            "message_id": msg_id,
+            "to": to,
+            "subject": subject,
+            "sent_at": now.isoformat(),
+        }
+
+    def fetch_messages(
+        self,
+        from_filter: str | None = "suppliers.juliansibbing.de",
+        limit: int = 50,
+    ) -> list[dict[str, str]]:
+        """Fetch matching emails from INBOX over IMAP4_SSL, newest last."""
+        self._require_credentials()
+        context = ssl.create_default_context()
+        results: list[dict[str, str]] = []
+        with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=context) as imap:
+            imap.login(self.address, self.app_password)
+            imap.select("INBOX", readonly=True)
+            criteria = f'(FROM "{from_filter}")' if from_filter else "ALL"
+            status, data = imap.uid("search", None, criteria)
+            if status != "OK" or not data or not data[0]:
+                return results
+
+            uids = data[0].split()
+            if limit > 0:
+                uids = uids[-limit:]
+
+            for uid_bytes in uids:
+                uid_str = uid_bytes.decode("ascii", errors="replace")
+                f_status, msg_data = imap.uid("fetch", uid_bytes, "(RFC822)")
+                if f_status != "OK" or not msg_data:
+                    continue
+                raw_bytes = next(
+                    (item[1] for item in msg_data if isinstance(item, tuple) and len(item) >= 2),
+                    None,
+                )
+                if not raw_bytes:
+                    continue
+                parsed = email.message_from_bytes(raw_bytes)
+                from_raw = _decode_mime_header(parsed.get("From"))
+                _, from_addr = parseaddr(from_raw)
+                record = EmailMessage(
+                    uid=uid_str,
+                    message_id=(parsed.get("Message-ID") or "").strip(),
+                    in_reply_to=(parsed.get("In-Reply-To") or "").strip(),
+                    references=(parsed.get("References") or "").strip(),
+                    from_raw=from_raw,
+                    from_email=from_addr.lower(),
+                    subject=_decode_mime_header(parsed.get("Subject")),
+                    date=(parsed.get("Date") or "").strip(),
+                    body=_extract_body(parsed),
+                )
+                results.append(
+                    {
+                        "uid": record.uid,
+                        "message_id": record.message_id,
+                        "in_reply_to": record.in_reply_to,
+                        "references": record.references,
+                        "from_raw": record.from_raw,
+                        "from_email": record.from_email,
+                        "subject": record.subject,
+                        "date": record.date,
+                        "body": record.body,
+                    }
+                )
+        return results
