@@ -84,16 +84,17 @@ Takt closes the gap between **what the ERP thinks** and **what physical & contra
 │           ├── api.ts                  # Typed REST & SSE client for FastAPI backend
 │           └── types.ts                # TypeScript contracts matching FastAPI responses
 ├── docs/
-│   └── architecture.svg                # Publication-grade 4-stage vector system diagram
+│   ├── architecture.svg                # Publication-grade 4-stage vector system diagram
+│   ├── CHALLENGE.md                    # Hackathon scope & constraints
+│   ├── INSIGHTS.md                     # Verified pilot data anomalies & stakeholder interview notes
+│   ├── PLAN.md                         # Milestone execution log
+│   └── openapi.json                    # Supplier Portal API OpenAPI 3.1 specification
 ├── scripts/
 │   ├── generate_architecture_svg.py    # Deterministic SVG generator + geometry critic
 │   ├── run_pipeline.py                 # End-to-end CLI: sync -> extract -> detect
 │   └── discovery_mail.py               # SMTP/IMAP verification & customer discovery mail utility
-├── openapi.json                        # Supplier Portal API OpenAPI 3.1 specification
-├── CHALLENGE.md                        # Hackathon scope & constraints
-├── GEMINI.md                           # Engineering & zero-hardcoding guardrails
-├── INSIGHTS.md                         # Verified pilot data anomalies & stakeholder interview notes
-└── PLAN.md                             # Milestone execution log
+├── .env.example                        # Environment variable template (copy to .env)
+└── GEMINI.md                           # Engineering & zero-hardcoding guardrails
 ```
 
 ---
@@ -102,29 +103,10 @@ Takt closes the gap between **what the ERP thinks** and **what physical & contra
 
 ### 1. Environment Variables (`.env`)
 
-Create `.env` in the repository root with the required portal, Gemini, and email credentials:
+Copy `.env.example` to `.env` in the repository root and fill in your portal, Gemini, and email credentials:
 
-```env
-# Supplier Portal API
-PORTAL_BASE_URL=https://...
-PORTAL_TOKEN=...
-
-# Gemini API
-GEMINI_API_KEY=...
-# Optional model overrides (defaults shown):
-GEMINI_FAST_MODEL=gemini-3.1-flash-lite
-GEMINI_REASONING_MODEL=gemini-3-flash-preview
-GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite
-GEMINI_EMBED_MODEL=gemini-embedding-001
-
-# Live Email Loop (SMTP_SSL / IMAP4_SSL)
-MAIL_ADDRESS=...
-MAIL_APP_PASSWORD=...
-MAIL_SENDER_NAME=Takt Supply Desk
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=465
-IMAP_HOST=imap.gmail.com
-IMAP_PORT=993
+```bash
+cp .env.example .env
 ```
 
 ### 2. Python Backend Setup (`uv`)

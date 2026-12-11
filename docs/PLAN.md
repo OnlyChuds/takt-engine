@@ -7,7 +7,7 @@
 ## Milestone 0 — Setup, Recon & Customer Discovery (`DONE`)
 - [x] `T0.1` Distilled challenge constraints, portal API, personas, and judging pillars in [CHALLENGE.md](CHALLENGE.md).
 - [x] `T0.2` Pulled full portal snapshot (`400` files, `46.7 MB`) into `acme-data/`, saved [openapi.json](openapi.json), documented all 14 verified operational fires in [INSIGHTS.md](INSIGHTS.md).
-- [x] `T0.3` Established repo rules & architecture guardrails in [GEMINI.md](GEMINI.md).
+- [x] `T0.3` Established repo rules & architecture guardrails in [GEMINI.md](../GEMINI.md).
 - [x] `T0.4` Built reusable Gmail SMTP/IMAP client (`backend/app/comms/mail_client.py`) + discovery CLI (`scripts/discovery_mail.py`), interviewed all 5 Acme staff, and logged replies in [INSIGHTS.md](INSIGHTS.md).
 - [x] `T0.5` Verified live Gemini API models on key (`gemini-3.1-flash-lite`, `gemini-3-flash-preview`, `gemini-3.5-flash-lite`, `gemini-embedding-001`) and installed `.venv` via `uv`.
 

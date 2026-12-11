@@ -1,11 +1,12 @@
 # GEMINI.md — Repo Guide & Agent Operating Rules
 
-Read this file and [INSIGHTS.md](INSIGHTS.md) before designing, coding, or making product decisions.
+Read this file and [docs/INSIGHTS.md](docs/INSIGHTS.md) before designing, coding, or making product decisions.
 
 ## 1. Context & Key Reference Files
-- `CHALLENGE.md` — Hackathon rules, constraints, portal API, Acme team personas, deliverables, and judging criteria.
-- `INSIGHTS.md` — Verified data anomalies, contract terms, financial bleed, and customer/supplier interview findings. **Keep this updated whenever new interview replies or data discoveries arrive.**
-- `openapi.json` — Raw OpenAPI 3.1 spec for the Acme Supplier Portal API.
+- `docs/CHALLENGE.md` — Hackathon rules, constraints, portal API, Acme team personas, deliverables, and judging criteria.
+- `docs/INSIGHTS.md` — Verified data anomalies, contract terms, financial bleed, and customer/supplier interview findings. **Keep this updated whenever new interview replies or data discoveries arrive.**
+- `docs/PLAN.md` — Living milestone & implementation roadmap.
+- `docs/openapi.json` — Raw OpenAPI 3.1 spec for the Acme Supplier Portal API.
 - `acme-data/` — Local extracted snapshot of the portal data (`files_manifest.json` tracks SHA-256 checksums). **Treat `acme-data/` as read-only raw input; never edit files inside it.**
 
 ## 2. Hard Hackathon Constraints (Never Violate)
@@ -18,12 +19,17 @@ Read this file and [INSIGHTS.md](INSIGHTS.md) before designing, coding, or makin
 ## 3. Target Repository Layout (Grow Into This Cleanly)
 ```text
 .
-├── CHALLENGE.md          # Challenge spec & judging criteria
-├── INSIGHTS.md           # Verified data audit + customer discovery log
 ├── GEMINI.md             # This agent operating guide
-├── openapi.json          # Portal API OpenAPI spec
+├── README.md             # Project overview, architecture & quickstart
+├── .env.example          # Template for required credentials
 ├── .env                  # PORTAL_BASE_URL, PORTAL_TOKEN, LLM/email keys (gitignored)
 ├── acme-data/            # Immutable raw portal mirror (gitignored)
+├── docs/                 # Architecture diagram, specs, insights, plans
+│   ├── architecture.svg
+│   ├── CHALLENGE.md
+│   ├── INSIGHTS.md
+│   ├── PLAN.md
+│   └── openapi.json
 ├── backend/              # FastAPI API, sync worker, extraction, canonical DB, agents
 │   ├── app/
 │   │   ├── sync/         # Checksum-gated portal sync + schema mapper
