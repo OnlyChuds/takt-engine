@@ -205,6 +205,7 @@ def _import_brief_agent() -> Any:
 
 class DraftRequest(BaseModel):
     instruction: str | None = None
+    draft_to: str | None = None
 
 
 class ApproveRequest(BaseModel):
@@ -472,7 +473,13 @@ async def generate_draft(
     try:
         async with db_lock:
             await _maybe_await(
-                agent.generate_case_draft(db, gemini, case_id, instruction=payload.instruction)
+                agent.generate_case_draft(
+                    db,
+                    gemini,
+                    case_id,
+                    instruction=payload.instruction,
+                    draft_to=payload.draft_to,
+                )
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

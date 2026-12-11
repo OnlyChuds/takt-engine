@@ -258,7 +258,7 @@ def _build_prompt(role: str, rel_path: str, supplier_id: str | None, extra_text:
             '  "ack_days": int|null,\n'
             '  "conditional_release_date": "YYYY-MM-DD"|null,\n'
             '  "conditional_days_limit": int|null,\n'
-            '  "rush_order_clause": string|null,\n'
+            '  "rush_order_clause": "verbatim summary including exact covered/excluded product categories"|null,\n'
             '  "shutdown_notice_deadline": "MM-DD" or "YYYY-MM-DD"|null,\n'
             '  "force_majeure_notes": string|null,\n'
             '  "annex_prices": [{"material_id": string|null, "supplier_part_no": string|null, "description": string|null, "unit_price": float|null, "currency": string|null, "moq": int|null, "lead_time_days": int|null}],\n'

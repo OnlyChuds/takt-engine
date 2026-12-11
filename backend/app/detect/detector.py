@@ -179,6 +179,86 @@ def _incoterm_code(val: str | None) -> str:
     return tokens[0] if tokens else val.strip().upper()
 
 
+_GENERIC_SCOPE_WORDS = {
+    "part", "parts", "item", "items", "unit", "units", "piece", "pieces",
+    "component", "components", "material", "materials", "product", "products",
+    "good", "goods", "order", "orders", "supply", "all", "any", "for", "and", "the",
+}
+
+
+def _stem_word(word: str) -> str:
+    w = word.lower().strip()
+    if len(w) > 4 and w.endswith("ies"):
+        return w[:-3] + "y"
+    if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        return w[:-1]
+    return w
+
+
+def _rush_clause_applies_to_material(rush_clause: str, material_desc: str) -> bool:
+    """Return False if rush_clause restricts applicability to specific product categories that exclude material_desc."""
+    clause = (rush_clause or "").strip()
+    desc = (material_desc or "").strip()
+    if not clause or not desc:
+        return True
+
+    desc_tokens = {_stem_word(t) for t in re.findall(r"[A-Za-z]{3,}", desc)}
+    if not desc_tokens:
+        return True
+
+    # Explicit exclusion phrases ("excludes cartons", "not valid for housings")
+    excl_match = re.findall(
+        r"(?:exclud(?:e|es|ing)|not\s+(?:for|valid\s+for|applicable\s+to|cover(?:ing)?))\s+([A-Za-z0-9,\s/\-]+)",
+        clause,
+        flags=re.IGNORECASE,
+    )
+    for phrase in excl_match:
+        excl_tokens = {_stem_word(t) for t in re.findall(r"[A-Za-z]{3,}", phrase)} - _GENERIC_SCOPE_WORDS
+        if excl_tokens & desc_tokens:
+            return False
+
+    # Restricted scope list: parenthetical list like "(labels, leaflets)" or "printed parts" / "only for X"
+    scope_tokens: set[str] = set()
+    for grp in re.findall(r"\(([A-Za-z0-9,\s/\-]+)\)", clause):
+        cand = {_stem_word(t) for t in re.findall(r"[A-Za-z]{3,}", grp)} - _GENERIC_SCOPE_WORDS
+        if cand:
+            scope_tokens.update(cand)
+
+    for grp in re.findall(
+        r"(?:only\s+for|limited\s+to|applies\s+to|covers)\s+([A-Za-z0-9,\s/\-]+?)(?:\.|;|within|at|$)",
+        clause,
+        flags=re.IGNORECASE,
+    ):
+        cand = {_stem_word(t) for t in re.findall(r"[A-Za-z]{3,}", grp)} - _GENERIC_SCOPE_WORDS
+        if cand:
+            scope_tokens.update(cand)
+
+    if re.search(r"\bprinted\s+(?:part|parts|item|items|material|materials)\b", clause, flags=re.IGNORECASE):
+        scope_tokens.add("printed")
+
+    if not scope_tokens:
+        return True
+    return bool(scope_tokens & desc_tokens)
+
+
+def _extract_notice_date(doc: dict[str, Any], ej: dict[str, Any]) -> date | None:
+    """Parse notice issue date from source filename first, then notice_date or effective_date."""
+    sf = str(doc.get("source_file") or "")
+    fname = sf.rsplit("/", 1)[-1]
+    iso_m = re.search(r"(\d{4}-\d{2}-\d{2})", fname)
+    if iso_m:
+        parsed = _parse_date(iso_m.group(1))
+        if parsed:
+            return parsed
+    compact_m = re.search(r"(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", fname)
+    if compact_m:
+        try:
+            return date(int(compact_m.group(1)), int(compact_m.group(2)), int(compact_m.group(3)))
+        except ValueError:
+            pass
+    return _parse_date(_pick(ej, "notice_date", "issued_date", "effective_date") or doc.get("effective_date"))
+
+
 def _extract_quote(raw_json: str | None, keywords: tuple[str, ...] = ()) -> tuple[str, str]:
     """Return (locator, quote) from verbatim_quotes_json or verbatim_clauses_json."""
     parsed = _loads_json(raw_json, None)
@@ -815,7 +895,9 @@ def _detect_line_stop_risk(
 
         # Build ranked options dynamically
         options: list[dict[str, Any]] = []
-        rush_clause = (contract.get("rush_order_clause") or "").strip()
+        raw_rush_clause = (contract.get("rush_order_clause") or "").strip()
+        rush_applies = bool(raw_rush_clause) and _rush_clause_applies_to_material(raw_rush_clause, comp_desc)
+        rush_clause = raw_rush_clause if rush_applies else ""
         if rush_clause:
             options.append(
                 {
@@ -858,6 +940,22 @@ def _detect_line_stop_risk(
                     "label": f"Split emergency allocation to secondary supplier {alt_name}",
                     "cost_or_impact": f"€{alt_eur:.2f}/pc, lead time {alt.get('lead_time_days') or '?'}d",
                     "trade_off": "Higher unit cost / lead time unless air-shipped.",
+                    "recommended": len(options) == 0,
+                }
+            )
+        if sup_downtimes and not rush_clause:
+            dt0 = sup_downtimes[0]
+            resume_d = dt0["end"] or dt0["start"]
+            options.append(
+                {
+                    "id": "post_shutdown_priority_slot",
+                    "label": f"Lock immediate post-shutdown production slot ({resume_d}) & pull forward nearest open PO from {sup_name}",
+                    "cost_or_impact": f"Secures replenishment after downtime (€{daily_line_eur:,.0f}/day line exposure)",
+                    "trade_off": (
+                        f"Contract rush clause excludes {comp_desc}; monitor buffer until post-shutdown arrival."
+                        if raw_rush_clause
+                        else "Requires supplier line allocation confirmation."
+                    ),
                     "recommended": len(options) == 0,
                 }
             )
@@ -1697,7 +1795,7 @@ def _detect_commercial_leakage(
             }
         )
 
-    # 2. Unauthorized / Unchecked Price Drift
+    # 2. Unauthorized / Unchecked Price Drift & Premature Upcoming Price Notices
     for sid, ct in sorted(ctx.contracts.items()):
         annex_prices = _parse_annex_prices(ct.get("annex_prices_json"))
         sc_fallback = {
@@ -1743,28 +1841,178 @@ def _detect_commercial_leakage(
             overpay_eur += diff_eur
             drifted_lines.append({**dict(r), "base_price": base_price, "diff_native": diff_native, "diff_eur": diff_eur})
 
-        if overpay_eur <= 100.0 or not drifted_lines:
+        fixed_year = bool(ct.get("price_fixed_calendar_year"))
+        req_written = bool(ct.get("price_requires_written_agreement"))
+        notice_days = int(ct.get("price_notice_days") or 0)
+        unauthorized = fixed_year or req_written
+
+        # Inspect price_list notices for this supplier
+        price_notices_meta: list[dict[str, Any]] = []
+        for d in ctx.extracted_docs:
+            if d.get("supplier_id") != sid:
+                continue
+            ej = _loads_json(d.get("extracted_json"), {})
+            if not isinstance(ej, dict):
+                ej = {}
+            doc_t = (d.get("doc_type") or "").lower()
+            n_kind = str(ej.get("notice_kind") or "").lower()
+            if doc_t == "price_list" or n_kind == "price_list" or (doc_t == "notice" and "price" in (d.get("source_file") or "").lower()):
+                n_date = _extract_notice_date(d, ej)
+                eff_d = _parse_date(_pick(ej, "effective_date") or d.get("effective_date")) or n_date
+                price_changes = ej.get("price_changes") if isinstance(ej.get("price_changes"), list) else []
+                price_notices_meta.append(
+                    {
+                        "doc": d,
+                        "ej": ej,
+                        "notice_date": n_date,
+                        "effective_date": eff_d,
+                        "price_changes": price_changes,
+                    }
+                )
+        price_notices_meta.sort(key=lambda x: (x["notice_date"] or date.min, x["effective_date"] or date.min))
+
+        # Identify premature upcoming price notices (effective_date in future vs as_of_date)
+        premature_upcoming: list[dict[str, Any]] = []
+        for pm in price_notices_meta:
+            n_d = pm["notice_date"]
+            e_d = pm["effective_date"]
+            if not e_d or e_d <= ctx.as_of_date:
+                continue
+            given_days = (e_d - n_d).days if n_d else 0
+            if (notice_days > 0 and given_days < notice_days) or req_written or fixed_year:
+                earliest_d = (n_d + timedelta(days=notice_days)) if (n_d and notice_days > 0) else None
+                premature_upcoming.append(
+                    {
+                        **pm,
+                        "given_days": given_days,
+                        "earliest_valid_date": earliest_d,
+                    }
+                )
+
+        if (overpay_eur <= 100.0 or not drifted_lines) and not premature_upcoming:
             continue
 
         sup_name = ctx.suppliers.get(sid, {}).get("name") or sid
         owner_name, owner_email = owners.resolve_for_supplier(sid, prefer_buyer=False, escalate_on_vacancy=True)
         sup_contact, sup_email = owners.supplier_email(sid)
 
-        fixed_year = bool(ct.get("price_fixed_calendar_year"))
-        req_written = bool(ct.get("price_requires_written_agreement"))
-        notice_days = int(ct.get("price_notice_days") or 0)
-
-        # Inspect price_list notices for this supplier
-        price_notices = [
-            d for d in ctx.extracted_docs
-            if d.get("supplier_id") == sid
-            and (
-                (d.get("doc_type") or "").lower() in ("price_list", "notice")
-                and ("price" in (d.get("source_file") or "").lower() or "price" in (d.get("doc_type") or "").lower())
+        # Standalone case if only a premature upcoming price notice exists (no historical PO drift yet)
+        if (overpay_eur <= 100.0 or not drifted_lines) and premature_upcoming:
+            pu = premature_upcoming[0]
+            p_loc, p_quote = _extract_quote(pu["doc"].get("verbatim_quotes_json"), ("price", "effective", "%", "increase"))
+            earliest_str = pu["earliest_valid_date"].isoformat() if pu["earliest_valid_date"] else "written agreement"
+            evidence = [
+                _make_evidence(
+                    pu["doc"]["source_file"],
+                    p_loc,
+                    f"Premature Upcoming Price Notice ({pu['notice_date']} -> {pu['effective_date']})",
+                    f"Proposed effective {pu['effective_date']} ({pu['given_days']}d notice)",
+                    f"Contract requires {notice_days}d notice (earliest {earliest_str})",
+                    p_quote,
+                    float(pu["doc"].get("confidence") or 0.95),
+                )
+            ]
+            options = [
+                {
+                    "id": "reject_premature_price_notice",
+                    "label": f"Reject premature price adjustment from {sup_name} & enforce contract notice/written-agreement terms",
+                    "cost_or_impact": f"Blocks uncompliant price increase before {pu['effective_date']}",
+                    "trade_off": "Requires formal written notice to supplier.",
+                    "recommended": True,
+                }
+            ]
+            cases.append(
+                {
+                    "case_id": f"price_notice:{sid}",
+                    "case_type": "commercial_leakage",
+                    "severity": "high",
+                    "title": f"Non-Compliant Upcoming Price Notice: {sup_name} ({pu['given_days']}d vs {notice_days}d required)",
+                    "summary": (
+                        f"{sup_name} issued {pu['doc']['source_file']} on {pu['notice_date']} proposing price increases effective "
+                        f"{pu['effective_date']} ({pu['given_days']}d notice), violating {ct.get('contract_no') or 'contract'} "
+                        f"({ct.get('price_change_rule') or 'pricing terms'})."
+                    ),
+                    "supplier_id": sid,
+                    "material_id": None,
+                    "po_number": None,
+                    "impact_eur": 0.0,
+                    "impact_label": f"Upcoming {pu['effective_date']} hike blocked",
+                    "days_of_cover_erp": None,
+                    "days_of_cover_true": None,
+                    "owner_name": owner_name,
+                    "owner_email": owner_email,
+                    "recommended_action": options[0]["label"],
+                    "options_json": json.dumps(options, ensure_ascii=False),
+                    "evidence_json": json.dumps(evidence, ensure_ascii=False),
+                    "autonomy_policy_key": "price_dispute",
+                    "draft_to": sup_email or owner_email,
+                    "draft_subject": f"Notice of Rejection: Uncompliant Price Adjustment ({ct.get('contract_no') or sup_name})",
+                    "draft_body": (
+                        f"Dear {sup_contact},\n\n"
+                        f"We reject your price notice ({pu['doc']['source_file']}) proposing new prices effective {pu['effective_date']}, "
+                        f"as it fails to satisfy {ct.get('contract_no') or 'our contract'} ({ct.get('price_change_rule') or 'pricing terms'}).\n\n"
+                        f"Sincerely,\n{owner_name}"
+                    ),
+                }
             )
-        ]
-        unauthorized = fixed_year or req_written
-        classification = "Unauthorized mid-year / unapproved price drift" if unauthorized else "Price increase pending notice-period audit"
+            continue
+
+        # For unilateral-notice contracts (e.g. 60d written notice without written agreement),
+        # separate strictly enforceable in-window overcharges from post-window Annex A variance.
+        window_breach_native = 0.0
+        window_breach_eur = 0.0
+        window_breach_lines: list[dict[str, Any]] = []
+        active_windows: list[tuple[date, date, dict[str, float], str]] = []
+        if not unauthorized and notice_days > 0 and price_notices_meta:
+            for pm in price_notices_meta:
+                n_d = pm["notice_date"]
+                e_d = pm["effective_date"]
+                if not n_d or not e_d or e_d > ctx.as_of_date:
+                    continue
+                if (e_d - n_d).days >= notice_days:
+                    continue
+                win_end = n_d + timedelta(days=notice_days)
+                old_map: dict[str, float] = {}
+                for ch in pm["price_changes"]:
+                    if not isinstance(ch, dict):
+                        continue
+                    part = str(ch.get("part_code") or "").strip()
+                    old_p = _as_float(ch.get("old_price"))
+                    if part and old_p is not None and old_p > 0:
+                        old_map[part] = old_p
+                active_windows.append((n_d, win_end, old_map, pm["doc"]["source_file"]))
+
+            if active_windows:
+                for dl in drifted_lines:
+                    od = _parse_date(dl.get("order_date"))
+                    if not od:
+                        continue
+                    mat = str(dl.get("material_id") or "")
+                    po_p = float(dl.get("unit_price") or 0.0)
+                    qty = float(dl.get("quantity") or 0.0)
+                    for n_d, win_end, old_map, _ in active_windows:
+                        if n_d <= od < win_end:
+                            prior_p = old_map.get(mat, float(dl["base_price"]))
+                            if po_p > prior_p + 1e-4:
+                                w_nat = (po_p - prior_p) * qty
+                                w_eur = _to_eur(w_nat, dl.get("currency") or currency, ctx.fx_to_eur)
+                                window_breach_native += w_nat
+                                window_breach_eur += w_eur
+                                window_breach_lines.append({**dl, "window_prior_price": prior_p, "window_eur": w_eur})
+                            break
+
+        full_money_lbl = _fmt_money(overpay_native, currency, overpay_eur)
+        has_window_split = (not unauthorized) and window_breach_eur > 100.0
+        enforceable_native = window_breach_native if has_window_split else overpay_native
+        enforceable_eur = window_breach_eur if has_window_split else overpay_eur
+        money_lbl = _fmt_money(enforceable_native, currency, enforceable_eur)
+
+        if unauthorized:
+            classification = "Unauthorized mid-year / unapproved price drift"
+        elif has_window_split:
+            classification = f"{notice_days}d notice-window price breach"
+        else:
+            classification = "Price increase pending notice-period audit"
 
         loc, quote = _extract_quote(ct.get("verbatim_clauses_json"), ("price", "fixed", "written", "notice", "calendar"))
         drifted_lines.sort(key=lambda x: x["diff_eur"], reverse=True)
@@ -1785,30 +2033,67 @@ def _detect_commercial_leakage(
                 f"Sample overbilled PO across {len(drifted_lines)} PO lines",
                 f"{top_po['unit_price']} {currency}/pc",
                 f"{top_po['base_price']} {currency}/pc",
-                f"Total drift across {len(drifted_lines)} PO lines: {_fmt_money(overpay_native, currency, overpay_eur)}.",
+                f"Total Annex A drift across {len(drifted_lines)} PO lines: {full_money_lbl}.",
                 1.0,
             ),
         ]
-        for pn in price_notices[:2]:
+        if has_window_split:
+            win_desc = ", ".join(f"{w[0]}..{w[1]}" for w in active_windows)
+            evidence.append(
+                _make_evidence(
+                    active_windows[0][3],
+                    f"{len(window_breach_lines)} PO lines inside {notice_days}d window",
+                    f"Strictly Enforceable {notice_days}d Notice-Window Breach",
+                    f"Applied immediately on notice date ({win_desc})",
+                    f"{money_lbl} enforceable (of {full_money_lbl} total over Annex A)",
+                    (
+                        f"{len(window_breach_lines)} PO lines were ordered inside the mandatory {notice_days}-day notice period "
+                        f"for {money_lbl} enforceable recovery; remaining { _fmt_money(overpay_native - window_breach_native, currency, overpay_eur - window_breach_eur) } "
+                        f"depends on supplier proving prior written notice."
+                    ),
+                    1.0,
+                )
+            )
+        for pu in premature_upcoming:
+            p_loc, p_quote = _extract_quote(pu["doc"].get("verbatim_quotes_json"), ("price", "effective", "%", "increase"))
+            earliest_str = pu["earliest_valid_date"].isoformat() if pu["earliest_valid_date"] else "written agreement"
+            evidence.append(
+                _make_evidence(
+                    pu["doc"]["source_file"],
+                    p_loc,
+                    f"Premature Upcoming Price Notice ({pu['notice_date']} -> {pu['effective_date']})",
+                    f"Proposed effective {pu['effective_date']} ({pu['given_days']}d notice)",
+                    f"Violates {notice_days}d notice / written agreement (earliest {earliest_str})",
+                    p_quote,
+                    float(pu["doc"].get("confidence") or 0.95),
+                )
+            )
+        for pm in price_notices_meta[:2]:
+            if any(pm["doc"]["source_file"] == pu["doc"]["source_file"] for pu in premature_upcoming):
+                continue
+            pn = pm["doc"]
             p_loc, p_quote = _extract_quote(pn.get("verbatim_quotes_json"), ("price", "effective", "%", "increase"))
             evidence.append(
                 _make_evidence(
                     pn["source_file"],
                     p_loc,
                     f"Supplier price notice ({pn.get('effective_date') or 'undated'})",
-                    f"Applied immediately in SAP",
+                    "Applied immediately in SAP",
                     f"Requires {notice_days}d notice" if notice_days else (ct.get("price_change_rule") or "See contract"),
                     p_quote,
                     float(pn.get("confidence") or 0.95),
                 )
             )
 
-        money_lbl = _fmt_money(overpay_native, currency, overpay_eur)
         options = [
             {
                 "id": "issue_clawback_credit_note",
                 "label": f"Issue formal price-dispute notice & credit-note demand for {money_lbl}",
-                "cost_or_impact": f"Recovers {money_lbl} & resets open PO unit prices to Annex A",
+                "cost_or_impact": (
+                    f"Enforceable {notice_days}d-window clawback: {money_lbl} (total Annex A variance {full_money_lbl})"
+                    if has_window_split
+                    else f"Recovers {money_lbl} & resets open PO unit prices to Annex A"
+                ),
                 "trade_off": "Requires Category/Head of Procurement sign-off before sending.",
                 "recommended": True,
             },
@@ -1821,21 +2106,30 @@ def _detect_commercial_leakage(
             },
         ]
 
+        title_money = f"{money_lbl} in-window / {full_money_lbl} total" if has_window_split else f"{money_lbl} over Annex A"
+        impact_label = f"{money_lbl} notice breach ({full_money_lbl} total)" if has_window_split else money_lbl
+        summary_txt = (
+            f"{len(window_breach_lines)} PO lines with {sup_name} were billed inside the mandatory {notice_days}-day notice window "
+            f"for {money_lbl} strictly enforceable overcharge (out of {full_money_lbl} total over Annex A across {len(drifted_lines)} lines)."
+            if has_window_split
+            else f"{len(drifted_lines)} non-cancelled PO lines with {sup_name} exceed Contract {ct.get('contract_no') or ''} Annex A by {money_lbl}. Contract rule: {ct.get('price_change_rule') or 'see agreement'}."
+        )
+        if premature_upcoming:
+            pu0 = premature_upcoming[0]
+            summary_txt += f" Also flagged premature {pu0['notice_date']} notice proposing hikes on {pu0['effective_date']} ({pu0['given_days']}d vs {notice_days}d required)."
+
         cases.append(
             {
                 "case_id": f"price_drift:{sid}",
                 "case_type": "commercial_leakage",
-                "severity": "critical" if overpay_eur >= 100000 else ("high" if overpay_eur >= 10000 else "medium"),
-                "title": f"{classification}: {sup_name} ({money_lbl} over Annex A)",
-                "summary": (
-                    f"{len(drifted_lines)} non-cancelled PO lines with {sup_name} exceed Contract {ct.get('contract_no') or ''} Annex A "
-                    f"by {money_lbl}. Contract rule: {ct.get('price_change_rule') or 'see agreement'}."
-                ),
+                "severity": "critical" if enforceable_eur >= 100000 else ("high" if enforceable_eur >= 10000 else "medium"),
+                "title": f"{classification}: {sup_name} ({title_money})",
+                "summary": summary_txt,
                 "supplier_id": sid,
                 "material_id": top_po.get("material_id"),
                 "po_number": top_po.get("po_number"),
-                "impact_eur": round(overpay_eur, 2),
-                "impact_label": money_lbl,
+                "impact_eur": round(enforceable_eur, 2),
+                "impact_label": impact_label,
                 "days_of_cover_erp": None,
                 "days_of_cover_true": None,
                 "owner_name": owner_name,
@@ -1848,9 +2142,13 @@ def _detect_commercial_leakage(
                 "draft_subject": f"Formal Commercial Notice: Unauthorized Price Variance ({ct.get('contract_no') or sup_name}) — {money_lbl}",
                 "draft_body": (
                     f"Dear {sup_contact},\n\n"
-                    f"A commercial audit against {ct.get('contract_no') or 'our supply agreement'} identified {len(drifted_lines)} PO line(s) "
-                    f"billed above contracted Annex A unit prices, totaling {money_lbl}.\n\n"
-                    f"Under our contract ({ct.get('price_change_rule') or 'pricing terms'}), these increases were not validly executed. "
+                    f"A commercial audit against {ct.get('contract_no') or 'our supply agreement'} identified "
+                    + (
+                        f"{len(window_breach_lines)} PO line(s) billed inside the mandatory {notice_days}-day notice window ({money_lbl} enforceable clawback, within {full_money_lbl} total over Annex A).\n\n"
+                        if has_window_split
+                        else f"{len(drifted_lines)} PO line(s) billed above contracted Annex A unit prices, totaling {money_lbl}.\n\n"
+                    )
+                    + f"Under our contract ({ct.get('price_change_rule') or 'pricing terms'}), these increases were not validly executed. "
                     f"Please issue a credit note for {money_lbl} and confirm immediate reversion of open POs to contracted pricing.\n\n"
                     f"Sincerely,\n{owner_name}"
                 ),
@@ -1935,7 +2233,7 @@ def _detect_commercial_leakage(
                 "draft_body": (
                     f"Dear {sup_contact},\n\n"
                     f"Pursuant to our supply agreement ({ct.get('contract_no') or ''}, {ld['rate']*100:.1f}%/week capped at {ld['cap']*100:.0f}%), "
-                    f"we attach a schedule of {ld['count']} late deliveries over the past {ld['window_months']} months "
+                    f"below is the verified summary of {ld['count']} late deliveries over the past {ld['window_months']} months "
                     f"(average delay +{ld['avg_delay']:.1f} days, max +{ld['max_delay']} days).\n\n"
                     f"Total claimable liquidated damages amount to {money_lbl}. Please confirm credit-note issuance or invoice offset within 10 business days.\n\n"
                     f"Sincerely,\n{owner_name}"

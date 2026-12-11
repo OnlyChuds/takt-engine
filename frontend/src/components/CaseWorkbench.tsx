@@ -163,6 +163,48 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
           </div>
         )}
       </dl>
+
+      {update.po_updates && update.po_updates.length > 0 && (
+        <div className="border-t border-[#E5E7EB] pt-2">
+          <div className="mb-1.5 text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            Projected PO Schedule Updates ({update.po_updates.length})
+          </div>
+          <div className="overflow-x-auto rounded border border-[#E5E7EB] bg-white">
+            <table className="w-full text-left text-[11px]">
+              <thead className="border-b border-[#E5E7EB] bg-[#F8F9FA] text-[10px] uppercase tracking-wider text-[#6B7280]">
+                <tr>
+                  <th className="px-2.5 py-1.5">PO</th>
+                  <th className="px-2.5 py-1.5">Material</th>
+                  <th className="px-2.5 py-1.5">Date</th>
+                  <th className="px-2.5 py-1.5 text-right">Qty</th>
+                  <th className="px-2.5 py-1.5">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E5E7EB]">
+                {update.po_updates.map((po, idx) => (
+                  <tr key={`${po.po_number}-${po.material_id || idx}`}>
+                    <td className="px-2.5 py-1 font-mono font-medium text-[#111827]">
+                      {po.po_number}
+                    </td>
+                    <td className="px-2.5 py-1 font-mono text-[#4B5563]">
+                      {po.material_id || "—"}
+                    </td>
+                    <td className="px-2.5 py-1 font-mono tabular-nums text-[#111827]">
+                      {po.confirmed_date || "—"}
+                    </td>
+                    <td className="px-2.5 py-1 text-right font-mono tabular-nums text-[#4B5563]">
+                      {po.qty != null ? formatNumber(po.qty) : "—"}
+                    </td>
+                    <td className="px-2.5 py-1 text-[#4B5563] capitalize">
+                      {po.delivery_status || "confirmed"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -349,7 +391,8 @@ export function CaseWorkbench({
     try {
       const updated = await generateDraft(
         caseDetail.case_id,
-        customInstruction.trim() || undefined
+        customInstruction.trim() || undefined,
+        draftTo.trim() || undefined
       );
       setDraftTo(
         updated.draft_to ?? updated.supplier?.contact_email ?? draftTo

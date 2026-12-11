@@ -391,6 +391,49 @@ export function ExecutiveBriefView({
                           <div className="text-xs text-[#4B5563]">
                             {decision.recommendation}
                           </div>
+                          {(decision.supplier_ask ||
+                            decision.our_give ||
+                            decision.validation_owner ||
+                            decision.prerequisite) && (
+                            <dl className="mt-1.5 grid grid-cols-1 gap-1 rounded border border-[#E5E7EB] bg-[#F8F9FA] px-2.5 py-2 text-[11px]">
+                              {decision.supplier_ask && (
+                                <div>
+                                  <span className="font-medium text-[#6B7280]">
+                                    Supplier Ask:{" "}
+                                  </span>
+                                  <span className="text-[#111827]">
+                                    {decision.supplier_ask}
+                                  </span>
+                                </div>
+                              )}
+                              {decision.our_give && (
+                                <div>
+                                  <span className="font-medium text-[#6B7280]">
+                                    Our Give:{" "}
+                                  </span>
+                                  <span className="text-[#059669]">
+                                    {decision.our_give}
+                                  </span>
+                                </div>
+                              )}
+                              {(decision.validation_owner ||
+                                decision.prerequisite) && (
+                                <div>
+                                  <span className="font-medium text-[#6B7280]">
+                                    Pre-check:{" "}
+                                  </span>
+                                  <span className="text-[#4B5563]">
+                                    {[
+                                      decision.validation_owner,
+                                      decision.prerequisite,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" — ")}
+                                  </span>
+                                </div>
+                              )}
+                            </dl>
+                          )}
                           <div className="text-[11px] text-[#6B7280]">
                             Owner: {decision.owner || "Unassigned"} ·{" "}
                             <span className="font-mono">{decision.case_id}</span>

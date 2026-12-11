@@ -63,12 +63,21 @@ export interface CaseSummary {
   updated_at: string;
 }
 
+export interface ParsedPoUpdate {
+  po_number: string;
+  material_id?: string | null;
+  confirmed_date?: string | null;
+  qty?: number | null;
+  delivery_status?: string | null;
+}
+
 export interface ParsedReplyUpdate {
   summary_en?: string;
   sentiment?: string;
   commitment_made?: boolean;
   new_promised_date?: string | null;
   confirmed_qty?: number | null;
+  po_updates?: ParsedPoUpdate[];
   shutdown_dates?: string | null;
   dispute_response?: string | null;
   next_recommended_action?: string;
@@ -180,6 +189,10 @@ export interface BriefDecisionItem {
   owner: string;
   impact_eur: number;
   recommendation: string;
+  supplier_ask?: string | null;
+  our_give?: string | null;
+  validation_owner?: string | null;
+  prerequisite?: string | null;
 }
 
 export interface BriefRecoveryBreakdown {

@@ -57,6 +57,16 @@ def _strip_html(html_text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def _decode_bytes(payload: bytes, charset: str | None) -> str:
+    enc = (charset or "utf-8").strip() or "utf-8"
+    if enc.lower() in {"binary", "7bit", "8bit", "unknown-8bit", "x-unknown"}:
+        enc = "utf-8"
+    try:
+        return payload.decode(enc, errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
+
+
 def _extract_body(msg: email.message.Message) -> str:
     if msg.is_multipart():
         plain_parts: list[str] = []
@@ -66,11 +76,12 @@ def _extract_body(msg: email.message.Message) -> str:
             if "attachment" in disposition:
                 continue
             ctype = part.get_content_type()
+            if ctype not in ("text/plain", "text/html"):
+                continue
             payload = part.get_payload(decode=True)
             if payload is None:
                 continue
-            charset = part.get_content_charset() or "utf-8"
-            decoded = payload.decode(charset, errors="replace")
+            decoded = _decode_bytes(payload, part.get_content_charset())
             if ctype == "text/plain":
                 plain_parts.append(decoded)
             elif ctype == "text/html":
@@ -84,8 +95,7 @@ def _extract_body(msg: email.message.Message) -> str:
     payload = msg.get_payload(decode=True)
     if payload is None:
         return ""
-    charset = msg.get_content_charset() or "utf-8"
-    decoded = payload.decode(charset, errors="replace")
+    decoded = _decode_bytes(payload, msg.get_content_charset())
     if msg.get_content_type() == "text/html":
         return _strip_html(decoded)
     return decoded.strip()

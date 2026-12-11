@@ -24,8 +24,10 @@ def _safe_json_loads(raw: str | None, default: Any) -> Any:
         return default
 
 
-def _compute_deterministic_brief_context(db: TaktDB) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], str]:
-    """Compute exact SQL aggregates and prioritized case lists for the executive brief."""
+def _compute_deterministic_brief_context(
+    db: TaktDB,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str, str]:
+    """Compute exact SQL aggregates, live reply summaries, and prioritized case lists for the executive brief."""
     snap_row = db.conn.execute("SELECT MAX(snapshot_date) AS as_of_date FROM stock_batches").fetchone()
     as_of_date = (snap_row["as_of_date"] if snap_row and snap_row["as_of_date"] else utc_now_iso()[:10])
 
@@ -34,6 +36,34 @@ def _compute_deterministic_brief_context(db: TaktDB) -> tuple[dict[str, Any], li
     ).fetchone()
     total_cases = int(agg_row["total_cases"]) if agg_row else 0
     latest_updated_at = str(agg_row["latest_updated_at"]) if agg_row else ""
+    thread_ts_row = db.conn.execute("SELECT COALESCE(MAX(timestamp), '') AS latest_ts FROM email_threads").fetchone()
+    latest_thread_ts = str(thread_ts_row["latest_ts"]) if thread_ts_row else ""
+
+    latest_replies: dict[str, dict[str, str]] = {}
+    for tr in db.conn.execute(
+        """
+        SELECT case_id, from_email, parsed_update_json, timestamp
+        FROM email_threads
+        WHERE direction = 'inbound'
+        ORDER BY id DESC
+        """
+    ).fetchall():
+        cid = str(tr["case_id"])
+        if cid in latest_replies:
+            continue
+        parsed_u = _safe_json_loads(tr["parsed_update_json"], {})
+        if not isinstance(parsed_u, dict):
+            parsed_u = {}
+        latest_replies[cid] = {
+            "latest_reply_from": str(tr["from_email"] or ""),
+            "latest_reply_sentiment": str(parsed_u.get("sentiment") or ""),
+            "latest_reply_summary": str(parsed_u.get("summary_en") or ""),
+        }
+
+    contacts = [
+        {"name": str(r["name"]), "role": str(r["role"])}
+        for r in db.conn.execute("SELECT name, role FROM contacts WHERE COALESCE(name, '') != '' ORDER BY name").fetchall()
+    ]
 
     by_type = {
         r["case_type"]: int(r["cnt"])
@@ -94,6 +124,7 @@ def _compute_deterministic_brief_context(db: TaktDB) -> tuple[dict[str, Any], li
 
     line_stop_cases: list[dict[str, Any]] = []
     for r in line_stop_rows:
+        reply_meta = latest_replies.get(r["case_id"], {})
         line_stop_cases.append(
             {
                 "case_id": r["case_id"],
@@ -111,6 +142,7 @@ def _compute_deterministic_brief_context(db: TaktDB) -> tuple[dict[str, Any], li
                 "recommended_action": r["recommended_action"],
                 "options": _safe_json_loads(r["options_json"], []),
                 "status": r["status"],
+                **reply_meta,
             }
         )
 
@@ -141,6 +173,7 @@ def _compute_deterministic_brief_context(db: TaktDB) -> tuple[dict[str, Any], li
             "owner_name": r["owner_name"],
             "recommended_action": r["recommended_action"],
             "status": r["status"],
+            **latest_replies.get(r["case_id"], {}),
         }
         for r in commercial_rows
     ]
@@ -157,7 +190,7 @@ def _compute_deterministic_brief_context(db: TaktDB) -> tuple[dict[str, Any], li
         "spend_at_risk_eur": spend_at_risk_eur,
         "line_stop_exposure_eur": line_stop_exposure_eur,
     }
-    return metrics, line_stop_cases, commercial_cases, latest_updated_at
+    return metrics, line_stop_cases, commercial_cases, contacts, latest_updated_at, latest_thread_ts
 
 
 async def generate_executive_brief(
@@ -166,11 +199,12 @@ async def generate_executive_brief(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Generate (or return cached) 1-Page Executive Brief with Line-Down Risk first."""
-    metrics, line_stop_cases, commercial_cases, latest_updated_at = _compute_deterministic_brief_context(db)
+    metrics, line_stop_cases, commercial_cases, contacts, latest_updated_at, latest_thread_ts = _compute_deterministic_brief_context(db)
     cache_key = {
         "db_path": str(db.db_path),
         "total_cases": metrics["total_cases"],
         "latest_updated_at": latest_updated_at,
+        "latest_thread_ts": latest_thread_ts,
     }
 
     if not force_refresh and DEFAULT_BRIEF_CACHE_PATH.exists():
@@ -204,6 +238,9 @@ Line-Stop Risk Cases (ordered by urgency):
 Top Commercial Leakage & ERP Governance Cases (ordered by EUR impact):
 {json.dumps(commercial_cases, ensure_ascii=False, indent=2)}
 
+Internal Stakeholders Directory:
+{json.dumps(contacts, ensure_ascii=False, indent=2)}
+
 Return strictly valid JSON with this exact structure:
 {{
   "headline": "concise 1-line status headline",
@@ -225,7 +262,11 @@ Return strictly valid JSON with this exact structure:
       "decision_title": "...",
       "owner": "...",
       "impact_eur": float,
-      "recommendation": "..."
+      "recommendation": "...",
+      "supplier_ask": "concise supplier position or renewal ask from case/latest reply, or null",
+      "our_give": "concise leverage, LD offset, or concession we offer, or null",
+      "validation_owner": "named internal role/person from Internal Stakeholders Directory to validate first, or null",
+      "prerequisite": "concrete precondition before sign-off (e.g., commercial check / recovery plan), or null"
     }}
   ],
   "commercial_recovery_summary": {{

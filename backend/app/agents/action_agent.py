@@ -114,7 +114,15 @@ def _match_case_for_message(db: TaktDB, msg: dict[str, Any]) -> sqlite3.Row | No
         if row is not None:
             return row
 
-    # Skip unsolicited internal contact emails unless they explicitly replied on an outbound case thread
+    # 2. Explicit [Ref: <case_id>] tag in subject or body (allows internal stakeholder replies on case threads)
+    ref_match = _REF_TAG_RE.search(combined_text)
+    if ref_match:
+        candidate_id = ref_match.group(1).strip()
+        row = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (candidate_id,)).fetchone()
+        if row is not None:
+            return row
+
+    # Skip unsolicited internal contact emails unless they explicitly matched a thread header or [Ref:]
     internal_emails = {
         str(r["email"]).strip().lower()
         for r in db.conn.execute("SELECT email FROM contacts WHERE COALESCE(email, '') != ''").fetchall()
@@ -125,14 +133,6 @@ def _match_case_for_message(db: TaktDB, msg: dict[str, Any]) -> sqlite3.Row | No
     }
     if from_email in internal_emails and from_email not in supplier_emails:
         return None
-
-    # 2. Explicit [Ref: <case_id>] tag in subject or body
-    ref_match = _REF_TAG_RE.search(combined_text)
-    if ref_match:
-        candidate_id = ref_match.group(1).strip()
-        row = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (candidate_id,)).fetchone()
-        if row is not None:
-            return row
 
     # 3. PO number matching any known purchase_orders.po_number in DB
     known_pos = {
@@ -208,8 +208,9 @@ async def generate_case_draft(
     gemini: GeminiClient,
     case_id: str,
     instruction: str | None = None,
+    draft_to: str | None = None,
 ) -> dict[str, Any]:
-    """Generate a grounded, optionally bilingual email draft for a case and persist it."""
+    """Generate a grounded, thread-aware, optionally bilingual email draft and persist it."""
     case = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (case_id,)).fetchone()
     if case is None:
         raise ValueError(f"Case not found: {case_id}")
@@ -247,11 +248,53 @@ async def generate_case_draft(
     if not rag_chunks and case["supplier_id"]:
         rag_chunks = db.hybrid_search(query=search_terms, top_k=5)
 
-    draft_to = (case["draft_to"] or "").strip()
+    effective_to = (draft_to or case["draft_to"] or "").strip()
     supplier_email = (supplier["contact_email"] or "").strip() if supplier else ""
     target_lang_label = None
-    if supplier and draft_to and supplier_email and draft_to.lower() == supplier_email.lower():
+    if supplier and effective_to and supplier_email and effective_to.lower() == supplier_email.lower():
         target_lang_label = _language_label(supplier["preferred_language"])
+
+    prior_threads_rows = db.conn.execute(
+        """
+        SELECT direction, from_email, to_email, subject, timestamp, body, parsed_update_json
+        FROM email_threads
+        WHERE case_id = ?
+        ORDER BY id ASC
+        """,
+        (case_id,),
+    ).fetchall()
+    conversation_history = [
+        {
+            "direction": r["direction"],
+            "from_email": r["from_email"],
+            "to_email": r["to_email"],
+            "subject": r["subject"],
+            "timestamp": r["timestamp"],
+            "body": (r["body"] or "")[:2000],
+            "parsed_update": _safe_json_loads(r["parsed_update_json"], {}),
+        }
+        for r in prior_threads_rows
+    ]
+    same_recipient_in_thread = any(
+        effective_to
+        and (
+            str(r["from_email"] or "").strip().lower() == effective_to.lower()
+            or str(r["to_email"] or "").strip().lower() == effective_to.lower()
+        )
+        for r in prior_threads_rows
+    )
+
+    internal_contacts = [
+        {
+            "name": r["name"],
+            "role": r["role"],
+            "email": r["email"],
+            "site": r["site"],
+        }
+        for r in db.conn.execute(
+            "SELECT name, role, email, site FROM contacts WHERE COALESCE(email, '') != '' ORDER BY name"
+        ).fetchall()
+    ]
 
     evidence_items = _safe_json_loads(case["evidence_json"], [])
     options_items = _safe_json_loads(case["options_json"], [])
@@ -291,6 +334,23 @@ async def generate_case_draft(
             "Write a clean, concise, professional email in English tailored to the recipient role."
         )
 
+    thread_rule = ""
+    if conversation_history:
+        if same_recipient_in_thread:
+            thread_rule = (
+                "\n7. This is a FOLLOW-UP REPLY in an active thread with the same recipient. "
+                "Directly address every claim, question, or commitment in their latest inbound message, "
+                "quote verbatim contract clauses/evidence when refuting pushback, and use a 'Re: ' subject aligned with the thread."
+            )
+        else:
+            thread_rule = (
+                "\n7. This is an ESCALATION / REDIRECTION to a new recipient on an existing thread. "
+                "Briefly summarize what happened in prior messages (e.g., OOO/pushback/commitments) "
+                "and state the exact decision, sign-off, or action required from this new recipient."
+            )
+    extra_rule_idx = 8 if thread_rule else 7
+    extra_rule = f"\n{extra_rule_idx}. Additional user instruction: {instruction}" if instruction else ""
+
     prompt = f"""You are Takt's procurement & supply-chain action agent drafting an operational/commercial email.
 
 {language_instruction}
@@ -300,7 +360,8 @@ Strict rules:
 2. Keep the message crisp, specific, and actionable with clear requested next steps and response deadline.
 3. End the body with the subtle tracking tag: [Ref: {case_id}]
 4. Sign off appropriately on behalf of the case owner ({case["owner_name"] or "Procurement Team"}).
-{f"5. Additional user instruction: {instruction}" if instruction else ""}
+5. NO-ATTACHMENT GUARDRAIL: Outbound emails are plain text with NO file attachments. Never write "attached", "please find attached", or "enclosed" — instead quote verbatim clauses/figures inline and cite the exact source filename or section.
+6. CLAUSE SCOPE VERIFICATION: Before invoking any contract clause (e.g., rush-order, LD, price-change), verify from the clause wording that it covers the specific material/category in this case and does not exclude it.{thread_rule}{extra_rule}
 
 Case Details:
 {json.dumps({
@@ -316,12 +377,18 @@ Case Details:
     "impact_label": case["impact_label"],
     "recommended_action": case["recommended_action"],
     "owner_name": case["owner_name"],
-    "draft_to": draft_to,
+    "draft_to": effective_to,
     "existing_draft_subject": case["draft_subject"],
 }, ensure_ascii=False, indent=2)}
 
+Conversation History:
+{json.dumps(conversation_history, ensure_ascii=False, indent=2)}
+
 Supplier Profile:
 {json.dumps(dict(supplier) if supplier else None, ensure_ascii=False, indent=2)}
+
+Internal Contacts Directory:
+{json.dumps(internal_contacts, ensure_ascii=False, indent=2)}
 
 Autonomy Policy:
 {json.dumps(dict(policy) if policy else None, ensure_ascii=False, indent=2)}
@@ -361,8 +428,8 @@ Return strictly valid JSON with keys:
     now = utc_now_iso()
     with db.conn:
         db.conn.execute(
-            "UPDATE cases SET draft_subject = ?, draft_body = ?, updated_at = ? WHERE case_id = ?",
-            (subject, body, now, case_id),
+            "UPDATE cases SET draft_to = ?, draft_subject = ?, draft_body = ?, updated_at = ? WHERE case_id = ?",
+            (effective_to, subject, body, now, case_id),
         )
 
     db.log_audit(
@@ -426,10 +493,12 @@ async def approve_and_send_case(
         """
         SELECT message_id
         FROM email_threads
-        WHERE case_id = ? AND COALESCE(message_id, '') != ''
+        WHERE case_id = ?
+          AND COALESCE(message_id, '') != ''
+          AND (LOWER(from_email) = LOWER(?) OR LOWER(to_email) = LOWER(?))
         ORDER BY id ASC
         """,
-        (case_id,),
+        (case_id, to_addr, to_addr),
     ).fetchall()
     in_reply_to = thread_rows[-1]["message_id"] if thread_rows else None
     references = " ".join(r["message_id"] for r in thread_rows) if thread_rows else None
@@ -584,20 +653,154 @@ async def run_autonomous_chases(
     }
 
 
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _normalize_po_updates(raw_updates: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_updates, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_updates:
+        if not isinstance(item, dict):
+            continue
+        po_no = str(item.get("po_number") or "").strip()
+        if not po_no:
+            continue
+        mat_id = str(item.get("material_id") or "").strip() or None
+        conf_date_raw = str(item.get("confirmed_date") or "").strip()
+        conf_date = conf_date_raw if _ISO_DATE_RE.match(conf_date_raw) else None
+        qty_raw = item.get("qty")
+        qty: float | None = None
+        if qty_raw is not None and not isinstance(qty_raw, bool):
+            try:
+                qty = float(qty_raw)
+            except (TypeError, ValueError):
+                qty = None
+        deliv_status = str(item.get("delivery_status") or "").strip().lower() or None
+        cleaned.append(
+            {
+                "po_number": po_no,
+                "material_id": mat_id,
+                "confirmed_date": conf_date,
+                "qty": qty,
+                "delivery_status": deliv_status,
+            }
+        )
+    return cleaned
+
+
+def _project_po_updates(
+    db: TaktDB,
+    case: sqlite3.Row,
+    parsed: dict[str, Any],
+) -> None:
+    """Project one or many PO/material date confirmations from a parsed reply into purchase_orders."""
+    summary_snip = str(parsed.get("summary_en") or "")[:140]
+    po_updates = parsed.get("po_updates") or []
+    if po_updates:
+        for upd in po_updates:
+            po_no = upd["po_number"]
+            mat_id = upd.get("material_id")
+            conf_date = upd.get("confirmed_date")
+            deliv_status = upd.get("delivery_status")
+            if conf_date and deliv_status == "delivered":
+                note_suffix = f" | Supplier reported delivered {conf_date}: {summary_snip}"
+            elif conf_date:
+                note_suffix = f" | Reply confirmed: {summary_snip}"
+            else:
+                continue
+
+            if mat_id:
+                matched = db.conn.execute(
+                    """
+                    SELECT COUNT(*) FROM purchase_orders
+                    WHERE po_number = ? AND material_id = ?
+                      AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
+                    """,
+                    (po_no, mat_id),
+                ).fetchone()[0]
+                if matched:
+                    if deliv_status == "delivered":
+                        db.conn.execute(
+                            """
+                            UPDATE purchase_orders
+                            SET note = TRIM(COALESCE(note, '') || ?)
+                            WHERE po_number = ? AND material_id = ?
+                              AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
+                            """,
+                            (note_suffix, po_no, mat_id),
+                        )
+                    else:
+                        db.conn.execute(
+                            """
+                            UPDATE purchase_orders
+                            SET promised_date = ?,
+                                note = TRIM(COALESCE(note, '') || ?)
+                            WHERE po_number = ? AND material_id = ?
+                              AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
+                            """,
+                            (conf_date, note_suffix, po_no, mat_id),
+                        )
+                    continue
+
+            if deliv_status == "delivered":
+                db.conn.execute(
+                    """
+                    UPDATE purchase_orders
+                    SET note = TRIM(COALESCE(note, '') || ?)
+                    WHERE po_number = ?
+                      AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
+                    """,
+                    (note_suffix, po_no),
+                )
+            else:
+                db.conn.execute(
+                    """
+                    UPDATE purchase_orders
+                    SET promised_date = ?,
+                        note = TRIM(COALESCE(note, '') || ?)
+                    WHERE po_number = ?
+                      AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
+                    """,
+                    (conf_date, note_suffix, po_no),
+                )
+        return
+
+    fallback_date = str(parsed.get("new_promised_date") or "").strip()
+    if case["po_number"] and _ISO_DATE_RE.match(fallback_date):
+        db.conn.execute(
+            """
+            UPDATE purchase_orders
+            SET promised_date = ?,
+                note = TRIM(COALESCE(note, '') || ' | Reply confirmed: ' || ?)
+            WHERE po_number = ? AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
+            """,
+            (fallback_date, summary_snip, case["po_number"]),
+        )
+
+
 async def poll_and_process_replies(
     db: TaktDB,
     mail: MailClient,
     gemini: GeminiClient,
     data_dir: str | Path = "acme-data",
 ) -> dict[str, Any]:
-    """Poll IMAP inbox for unseen supplier replies, parse them, and update cases + live DB state."""
+    """Poll IMAP inbox for unseen supplier/stakeholder replies, parse them, and update cases + live DB state."""
     load_env()
     inbound_filter = (os.getenv("MAIL_INBOUND_FILTER") or "").strip() or None
     ignored_ids = _load_ignored_message_ids(db, data_dir)
+    internal_by_email = {
+        str(r["email"]).strip().lower(): {"name": r["name"], "role": r["role"]}
+        for r in db.conn.execute("SELECT email, name, role FROM contacts WHERE COALESCE(email, '') != ''").fetchall()
+    }
+    supplier_emails = {
+        str(r["contact_email"]).strip().lower()
+        for r in db.conn.execute("SELECT contact_email FROM suppliers WHERE COALESCE(contact_email, '') != ''").fetchall()
+    }
     messages = await asyncio.to_thread(
         mail.fetch_messages,
         from_filter=inbound_filter,
-        limit=50,
+        limit=100,
     )
 
     processed_list: list[dict[str, Any]] = []
@@ -621,8 +824,23 @@ async def poll_and_process_replies(
             continue
 
         case_id = case["case_id"]
-        prompt = f"""You are Takt's inbound supplier communication parser.
+        from_addr = (msg.get("from_email") or "").strip().lower()
+        internal_meta = internal_by_email.get(from_addr)
+        if internal_meta and from_addr not in supplier_emails:
+            sender_role = f"internal_stakeholder ({internal_meta['name']}, {internal_meta['role']})"
+            role_instruction = (
+                f"NOTE: The sender is an INTERNAL colleague ({internal_meta['name']}, {internal_meta['role']}), "
+                f"NOT the external supplier. Refer to them by their name/role in summary_en and dispute_response, never as 'the supplier'."
+            )
+            evidence_label = f"Internal Stakeholder Reply ({internal_meta['role']})"
+        else:
+            sender_role = "external_supplier"
+            role_instruction = "The sender is an external supplier."
+            evidence_label = "Supplier Email Reply"
+
+        prompt = f"""You are Takt's inbound procurement communication parser.
 Analyze this incoming reply (which may be in English, Simplified Chinese, Polish, Korean, German, or bilingual) and extract structured operational updates.
+{role_instruction}
 
 Matched Case:
 {json.dumps({
@@ -637,6 +855,7 @@ Matched Case:
 }, ensure_ascii=False, indent=2)}
 
 Inbound Email:
+Sender Role: {sender_role}
 From: {msg.get("from_raw") or msg.get("from_email")}
 Date: {msg.get("date")}
 Subject: {msg.get("subject")}
@@ -650,19 +869,24 @@ Return strictly valid JSON matching this schema:
   "commitment_made": true or false,
   "new_promised_date": "YYYY-MM-DD" or null,
   "confirmed_qty": number or null,
+  "po_updates": [
+    {{"po_number": "string", "material_id": "string or null", "confirmed_date": "YYYY-MM-DD or null", "qty": number or null, "delivery_status": "confirmed|in_transit|delivered|delayed|null"}}
+  ],
   "shutdown_dates": "string describing shutdown/holiday dates" or null,
-  "dispute_response": "string summarizing supplier response to commercial/quality dispute" or null,
+  "dispute_response": "string summarizing response to commercial/quality/internal escalation" or null,
   "next_recommended_action": "concrete next step for buyer/system",
   "resolves_case": true or false
 }}
 """
         parsed_raw, _ = await gemini.generate_json(prompt, reasoning=False, temperature=0.0)
+        po_updates = _normalize_po_updates(parsed_raw.get("po_updates"))
         parsed: dict[str, Any] = {
             "summary_en": str(parsed_raw.get("summary_en") or msg.get("subject") or "Reply received").strip(),
             "sentiment": str(parsed_raw.get("sentiment") or "cooperative").strip(),
             "commitment_made": bool(parsed_raw.get("commitment_made", False)),
             "new_promised_date": parsed_raw.get("new_promised_date"),
             "confirmed_qty": parsed_raw.get("confirmed_qty"),
+            "po_updates": po_updates,
             "shutdown_dates": parsed_raw.get("shutdown_dates"),
             "dispute_response": parsed_raw.get("dispute_response"),
             "next_recommended_action": str(
@@ -678,7 +902,7 @@ Return strictly valid JSON matching this schema:
         new_evidence = {
             "source_file": f"email:{msg_id or msg.get('uid', 'unknown')}",
             "locator": f"Reply from {msg.get('from_email', '')} ({msg.get('date', '')})",
-            "label": "Supplier Email Reply",
+            "label": evidence_label,
             "erp_value": case["status"],
             "doc_value": parsed["summary_en"],
             "verbatim_quote": (msg.get("body") or "")[:600],
@@ -726,16 +950,7 @@ Return strictly valid JSON matching this schema:
                     case_id,
                 ),
             )
-            if case["po_number"] and parsed.get("new_promised_date"):
-                db.conn.execute(
-                    """
-                    UPDATE purchase_orders
-                    SET promised_date = ?,
-                        note = TRIM(COALESCE(note, '') || ' | Reply confirmed: ' || ?)
-                    WHERE po_number = ? AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
-                    """,
-                    (str(parsed["new_promised_date"]), parsed["summary_en"][:140], case["po_number"]),
-                )
+            _project_po_updates(db, case, parsed)
 
         if msg_id:
             ignored_ids.add(msg_id)

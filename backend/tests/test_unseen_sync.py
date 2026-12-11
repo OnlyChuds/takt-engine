@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +11,14 @@ from typing import Any
 
 import openpyxl
 
-from backend.app.detect.detector import DEFAULT_FX_TO_EUR, _to_eur, run_detectors
+from backend.app.agents.action_agent import poll_and_process_replies
+from backend.app.comms.mail_client import _decode_bytes
+from backend.app.detect.detector import (
+    DEFAULT_FX_TO_EUR,
+    _rush_clause_applies_to_material,
+    _to_eur,
+    run_detectors,
+)
 from backend.app.extract.doc_extractor import _select_priority_files, extract_priority_documents
 from backend.app.store.db import TaktDB
 from backend.app.sync.portal_sync import classify_file, sync_from_portal
@@ -407,6 +415,162 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
                 # 1000 * 12.50 * 1.18 (GBP) = 14750.0 EUR
                 self.assertAlmostEqual(case_map["missing_oa:SUP-0099:4500099001"]["impact_eur"], 14750.0)
                 self.assertIn("tracker_stale:SHP-9001", case_map)
+            finally:
+                db.close()
+
+    def test_rush_clause_material_scope_exclusion(self) -> None:
+        clause = (
+            "On Buyer's written request Supplier produces up to 50,000 printed parts "
+            "(labels, leaflets) within 36 hours at a surcharge of 35%."
+        )
+        self.assertFalse(_rush_clause_applies_to_material(clause, "Shipping Carton with Insert"))
+        self.assertTrue(_rush_clause_applies_to_material(clause, "Type Label (PET, laser-markable)"))
+        self.assertTrue(_rush_clause_applies_to_material(clause, "Installation Leaflet (12 languages)"))
+        self.assertTrue(_rush_clause_applies_to_material("48h air expedite on all orders", "Shipping Carton with Insert"))
+
+    def test_notice_window_price_drift_and_premature_notice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+
+            # Seed two POs: one inside the 60d notice window (2026-10-15) and one after 60d (2026-12-05)
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099010,1,SUP-0099,CMP-001,PLT-1,100,14.50,EUR,2026-10-15,2026-10-30,2026-10-30,2026-10-30,delivered,Anna Weber,EXW,\n"
+                "4500099011,1,SUP-0099,CMP-001,PLT-1,200,14.50,EUR,2026-12-05,2026-12-20,2026-12-20,,open,Anna Weber,EXW,\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        """
+                        INSERT INTO contract_terms (
+                            supplier_id, contract_no, effective_date, incoterm, payment_terms,
+                            price_change_rule, price_notice_days, price_fixed_calendar_year,
+                            price_requires_written_agreement, annex_prices_json, verbatim_clauses_json, source_file
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            "SUP-0099",
+                            "PC-0099-2025",
+                            "2025-01-01",
+                            "EXW",
+                            "NET30",
+                            "60 days written notice",
+                            60,
+                            0,
+                            0,
+                            json.dumps([{"material_id": "CMP-001", "unit_price": 12.5, "currency": "EUR"}]),
+                            json.dumps([{"section": "§ 3", "title": "Price", "quote": "60 days written notice."}]),
+                            "suppliers/SUP-0099_Acme_New/contracts/msa.pdf",
+                        ),
+                    )
+                    # Immediate Oct 1, 2026 price hike notice (0d notice) + premature future notice (21d vs 60d)
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, effective_date, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (?, 'notice', 'SUP-0099', '2026-10-01', ?, '[]', 0.99, '2026-12-11T10:00:00+01:00')
+                        """,
+                        (
+                            "suppliers/SUP-0099_Acme_New/notices/Price_list_20261001.xlsx",
+                            json.dumps({
+                                "notice_kind": "price_list",
+                                "effective_date": "2026-10-01",
+                                "price_changes": [{"part_code": "CMP-001", "old_price": 12.5, "new_price": 14.5, "currency": "EUR"}],
+                            }),
+                        ),
+                    )
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, effective_date, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (?, 'notice', 'SUP-0099', '2027-01-01', ?, '[]', 0.99, '2026-12-11T10:00:00+01:00')
+                        """,
+                        (
+                            "suppliers/SUP-0099_Acme_New/notices/Price_adjustment_notice_2026-12-11.pdf",
+                            json.dumps({
+                                "notice_kind": "price_list",
+                                "effective_date": "2027-01-01",
+                                "price_changes": [{"part_code": "CMP-001", "old_price": 14.5, "new_price": 15.5, "currency": "EUR"}],
+                            }),
+                        ),
+                    )
+
+                cases = run_detectors(db)
+                pd_case = next(c for c in cases if c["case_id"] == "price_drift:SUP-0099")
+                # Only the in-window PO (100 * 2.00 = 200 EUR) is strictly enforceable; full drift is 600 EUR
+                self.assertAlmostEqual(pd_case["impact_eur"], 200.0)
+                self.assertIn("600", pd_case["impact_label"])
+                ev_labels = [e["label"] for e in json.loads(pd_case["evidence_json"])]
+                self.assertTrue(any("Notice-Window Breach" in lbl for lbl in ev_labels))
+                self.assertTrue(any("Premature Upcoming Price Notice" in lbl for lbl in ev_labels))
+            finally:
+                db.close()
+
+    def test_mail_binary_charset_decode_and_po_updates_projection(self) -> None:
+        self.assertEqual(_decode_bytes(b"hello", "binary"), "hello")
+        self.assertEqual(_decode_bytes(b"hello", "x-nonexistent-charset"), "hello")
+
+        class _FakeMailClient:
+            address = "desk@acme.example"
+
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100) -> list[dict[str, str]]:
+                return [
+                    {
+                        "uid": "1",
+                        "message_id": "<msg-multi-po@supplier.example>",
+                        "in_reply_to": "",
+                        "references": "",
+                        "from_raw": "Hans <hans@acmenew.example>",
+                        "from_email": "hans@acmenew.example",
+                        "subject": "Re: Schedule Update [Ref: missing_oa:SUP-0099:4500099001]",
+                        "date": "Fri, 11 Dec 2026 22:00:00 +0100",
+                        "body": "PO 4500099001 confirmed 2026-12-22; PO 4500099002 confirmed 2026-12-29.",
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099001,1,SUP-0099,CMP-001,PLT-1,1000,12.50,EUR,2026-12-01,2026-12-20,,,open,Anna Weber,DAP,\n"
+                "4500099002,1,SUP-0099,CMP-001,PLT-1,500,12.50,EUR,2026-12-02,2026-12-22,,,open,Anna Weber,DAP,\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                run_detectors(db)
+
+                fake_gemini = _FakeGeminiClient(
+                    payload={
+                        "summary_en": "Confirmed PO 4500099001 for 2026-12-22 and PO 4500099002 for 2026-12-29.",
+                        "sentiment": "cooperative",
+                        "commitment_made": True,
+                        "new_promised_date": "2026-12-22",
+                        "confirmed_qty": 1500,
+                        "po_updates": [
+                            {"po_number": "4500099001", "material_id": "CMP-001", "confirmed_date": "2026-12-22", "qty": 1000, "delivery_status": "confirmed"},
+                            {"po_number": "4500099002", "material_id": "CMP-001", "confirmed_date": "2026-12-29", "qty": 500, "delivery_status": "confirmed"},
+                        ],
+                        "shutdown_dates": None,
+                        "dispute_response": None,
+                        "next_recommended_action": "Monitor deliveries",
+                        "resolves_case": False,
+                    }
+                )
+                res = asyncio.run(poll_and_process_replies(db, _FakeMailClient(), fake_gemini, data_dir=portal_dir))
+                self.assertEqual(res["processed"], 1)
+                p1 = db.conn.execute("SELECT promised_date FROM purchase_orders WHERE po_number = '4500099001'").fetchone()
+                p2 = db.conn.execute("SELECT promised_date FROM purchase_orders WHERE po_number = '4500099002'").fetchone()
+                self.assertEqual(p1["promised_date"], "2026-12-22")
+                self.assertEqual(p2["promised_date"], "2026-12-29")
             finally:
                 db.close()
 

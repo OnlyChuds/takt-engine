@@ -64,11 +64,15 @@ export function fetchCaseDetail(caseId: string): Promise<CaseDetail> {
 
 export function generateDraft(
   caseId: string,
-  instruction?: string
+  instruction?: string,
+  draftTo?: string
 ): Promise<CaseDetail> {
   return apiFetch<CaseDetail>(`/api/cases/${encodeURIComponent(caseId)}/draft`, {
     method: "POST",
-    body: JSON.stringify({ instruction: instruction || null }),
+    body: JSON.stringify({
+      instruction: instruction || null,
+      draft_to: draftTo || null,
+    }),
   });
 }
 
