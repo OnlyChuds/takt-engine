@@ -1065,6 +1065,13 @@ async def approve_and_send_case(
                 if not already_sent_schedule:
                     sent_body, attachment = schedule_attachment(case_id, body, table, basis)
                     outbound_metadata["schedule_sha256"] = table_sha
+                else:
+                    if actor == "Takt Autopilot":
+                        raise ValueError("The current ERP schedule was already sent to this recipient.")
+                    sent_body = (
+                        body.replace(table, "Please refer to the previously sent ERP schedule workbook.")
+                        .replace("schedule below", "previously sent schedule")
+                    )
             elif to_addr == case["draft_to"] and decision_brief(db, case) == (subject, body):
                 title = "Renewal decision brief" if case_id.startswith("amendment_trap:") else "Freight decision brief"
                 greeting, summary, _ = body.split("\n\n", 2)
@@ -1590,6 +1597,19 @@ def autopilot_decision(
     # evidence responses and handoffs above have their own recipient-bound checks.
     if (end and state in ("due", "no_outbound") and _outstanding_request(db, cid, case["draft_to"])
             and not _resolution_question(db, case)):
+        return "awaiting_evidence", None
+    if (
+        end
+        and cid.startswith(_CLAIM_TYPES)
+        and not _resolution_question(db, case)
+        and db.conn.execute(
+            """SELECT 1 FROM email_threads WHERE case_id=? AND direction='outbound'
+               AND lower(to_email)=lower(?)
+               AND (json_extract(parsed_update_json,'$.schedule_sha256') IS NOT NULL
+                    OR instr(body, 'ERP schedule (') > 0) LIMIT 1""",
+            (cid, case["draft_to"]),
+        ).fetchone()
+    ):
         return "awaiting_evidence", None
     if state == "due" or (state == "no_outbound" and case["status"] != "agent_sent"):
         return "eligible", None
