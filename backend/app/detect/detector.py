@@ -291,6 +291,92 @@ def _extract_quote(raw_json: str | None, keywords: tuple[str, ...] = ()) -> tupl
     return candidates[0]
 
 
+def _match_market_news(
+    ctx: _ContextData,
+    supplier_id: str | None,
+    material_id: str | None = None,
+    extra_keywords: tuple[str, ...] = (),
+    limit: int = 2,
+) -> list[dict[str, Any]]:
+    """Find market_news items matching a supplier's region and commodity/logistics tags."""
+    sup = ctx.suppliers.get(supplier_id or "", {})
+    sup_country = str(sup.get("country") or "").strip().upper()
+    comp = ctx.components.get(material_id or "", {})
+    ct = ctx.contracts.get(supplier_id or "", {})
+
+    context_parts = [
+        str(sup.get("category") or ""),
+        str(comp.get("description") or ""),
+        str(comp.get("category") or ""),
+        str(ct.get("force_majeure_notes") or ""),
+        str(ct.get("price_change_rule") or ""),
+        " ".join(extra_keywords),
+    ]
+    # Also include all components supplied by this supplier if material_id is unset
+    if supplier_id and not material_id:
+        for sc in ctx.supplier_components:
+            if sc.get("supplier_id") == supplier_id:
+                c = ctx.components.get(sc.get("component_id") or "", {})
+                context_parts.append(str(c.get("description") or ""))
+                context_parts.append(str(c.get("category") or ""))
+
+    context_low = " ".join(context_parts).lower()
+    context_tokens = {_stem_word(t) for t in re.findall(r"[A-Za-z]{3,}", context_low)}
+    if "aluminium" in context_tokens:
+        context_tokens.add("aluminum")
+    if "aluminum" in context_tokens:
+        context_tokens.add("aluminium")
+    if "die" in context_tokens and "cast" in context_tokens:
+        context_tokens.update({"diecast", "casting"})
+
+    matched: list[dict[str, Any]] = []
+    for doc in ctx.extracted_docs:
+        if (doc.get("doc_type") or "").strip().lower() != "market_news":
+            continue
+        ej = _loads_json(doc.get("extracted_json"), {})
+        if not isinstance(ej, dict):
+            continue
+        for idx, item in enumerate(ej.get("items") or [], start=1):
+            if not isinstance(item, dict):
+                continue
+            regions = [str(r).strip().upper() for r in (item.get("regions") or []) if r]
+            region_ok = (not regions) or (sup_country and sup_country in regions) or (
+                bool(extra_keywords) and any(k.lower() in ("port", "shipping", "hamburg") for k in extra_keywords)
+            )
+            if not region_ok:
+                continue
+
+            raw_tags = [str(t) for t in (item.get("tags") or []) if t]
+            headline = str(item.get("headline") or "").strip()
+            summary = str(item.get("summary") or "").strip()
+            tag_tokens = set()
+            for t in raw_tags:
+                for tok in re.findall(r"[A-Za-z]{3,}", t.lower()):
+                    tag_tokens.add(_stem_word(tok))
+            head_tokens = {_stem_word(t) for t in re.findall(r"[A-Za-z]{4,}", headline)}
+            overlap = (tag_tokens | head_tokens) & context_tokens
+            if not overlap:
+                continue
+
+            item_id = str(item.get("id") or f"item #{idx}")
+            src = str(item.get("source") or "Market News").strip()
+            pub = str(item.get("published_at") or "").strip()[:10]
+            matched.append(
+                _make_evidence(
+                    doc["source_file"],
+                    f"{item_id} ({src}, {pub})" if pub else f"{item_id} ({src})",
+                    f"Market Intelligence: {headline[:72]}",
+                    f"Matched on {', '.join(sorted(overlap)[:4])}",
+                    headline,
+                    summary,
+                    0.95,
+                )
+            )
+            if len(matched) >= limit:
+                return matched
+    return matched
+
+
 def _make_evidence(
     source_file: str,
     locator: str,
@@ -892,6 +978,16 @@ def _detect_line_stop_risk(
                     1.0,
                 )
             )
+        ship_modes = tuple(str(s.get("mode") or "") for s in mat_shipments)
+        evidence.extend(
+            _match_market_news(
+                ctx,
+                primary_sid,
+                mat,
+                extra_keywords=ship_modes + ("shipping", "port") if any((s.get("mode") or "").lower() == "sea" for s in mat_shipments) else (),
+                limit=1,
+            )
+        )
 
         # Build ranked options dynamically
         options: list[dict[str, Any]] = []
@@ -1081,6 +1177,15 @@ def _detect_line_stop_risk(
                 1.0,
             ),
         ]
+        evidence.extend(
+            _match_market_news(
+                ctx,
+                sup_id,
+                mat0,
+                extra_keywords=("shipping", "port", str(sh.get("destination") or ""), str(sh.get("mode") or "")),
+                limit=1,
+            )
+        )
 
         options = [
             {
@@ -1795,6 +1900,151 @@ def _detect_commercial_leakage(
             }
         )
 
+    # 1b. Adverse Draft / Redline Contract Amendment Traps
+    for doc in ctx.extracted_docs:
+        if (doc.get("doc_type") or "").strip().lower() != "contract_amendment_draft":
+            continue
+        sid = doc.get("supplier_id")
+        if not sid or sid not in ctx.contracts:
+            continue
+        ct = ctx.contracts[sid]
+        ej = _loads_json(doc.get("extracted_json"), {})
+        if not isinstance(ej, dict):
+            continue
+
+        ld_info = ld_by_sup.get(sid)
+        sup_name = ctx.suppliers.get(sid, {}).get("name") or sid
+        owner_name, owner_email = owners.resolve_for_supplier(sid, prefer_buyer=False, escalate_on_vacancy=True)
+        _, sup_email = owners.supplier_email(sid)
+
+        adverse_findings: list[str] = []
+        waiver_quote = str(ej.get("waiver_clause_quote") or "").strip()
+        waives_claims = bool(ej.get("waives_prior_claims"))
+        clause_texts: list[tuple[str, str]] = []
+        if waiver_quote:
+            clause_texts.append(("Redline waiver clause", waiver_quote))
+        for cl in ej.get("verbatim_clauses") or []:
+            if isinstance(cl, dict) and cl.get("quote"):
+                clause_texts.append((str(cl.get("section") or cl.get("title") or "redline"), str(cl["quote"])))
+        for item in _loads_json(doc.get("verbatim_quotes_json"), []):
+            if isinstance(item, dict) and item.get("quote"):
+                clause_texts.append((str(item.get("locator") or "redline"), str(item["quote"])))
+
+        waiver_loc = "Proposed amendment"
+        for loc_c, txt_c in clause_texts:
+            if re.search(r"\b(waiv|settled\s+and\s+waived|forfeit|extinguish|relinquish)\b", txt_c, re.I) and re.search(
+                r"\b(claim|§\s*7|liquidated|penalt|deliveries\s+made\s+before|prior)\b", txt_c, re.I
+            ):
+                waives_claims = True
+                waiver_loc = loc_c
+                if not waiver_quote:
+                    waiver_quote = txt_c
+                break
+
+        if waives_claims:
+            ld_str = _fmt_money(ld_info["total_native"], ld_info["currency"], ld_info["total_eur"]) if ld_info else "prior § 7 claims"
+            adverse_findings.append(f"Retroactively waives {ld_str} in accrued delay claims upon signature")
+
+        act_ld_rate = _as_float(ct.get("ld_rate_per_week"))
+        dr_ld_rate = _as_float(ej.get("ld_rate_per_week"))
+        act_ld_cap = _as_float(ct.get("ld_cap"))
+        dr_ld_cap = _as_float(ej.get("ld_cap"))
+        if (act_ld_rate and dr_ld_rate is not None and dr_ld_rate < act_ld_rate - 1e-6) or (
+            act_ld_cap and dr_ld_cap is not None and dr_ld_cap < act_ld_cap - 1e-6
+        ):
+            adverse_findings.append(
+                f"Slashes LD terms from {(act_ld_rate or 0)*100:.1f}%/wk (cap {(act_ld_cap or 0)*100:.0f}%) "
+                f"to {(dr_ld_rate or 0)*100:.1f}%/wk (cap {(dr_ld_cap or 0)*100:.0f}%)"
+            )
+
+        act_net_m = re.search(r"NET\s*(\d+)", str(ct.get("payment_terms") or ""), re.I)
+        dr_net_m = re.search(r"NET\s*(\d+)", str(ej.get("payment_terms") or ""), re.I)
+        if act_net_m and dr_net_m and int(dr_net_m.group(1)) < int(act_net_m.group(1)):
+            adverse_findings.append(
+                f"Shortens payment terms from NET{act_net_m.group(1)} to NET{dr_net_m.group(1)}"
+            )
+
+        if not adverse_findings:
+            continue
+
+        waived_eur = round(ld_info["total_eur"], 2) if ld_info else 0.0
+        waived_lbl = _fmt_money(ld_info["total_native"], ld_info["currency"], ld_info["total_eur"]) if ld_info else "Prior LD entitlement"
+        act_loc, act_quote = _extract_quote(ct.get("verbatim_clauses_json"), ("liquidated", "penalty", "§ 7", "cap"))
+
+        evidence = [
+            _make_evidence(
+                doc["source_file"],
+                waiver_loc,
+                "Proposed Redline / Draft Amendment Trap",
+                f"Active {ct.get('contract_no') or ''}: {(act_ld_rate or 0)*100:.1f}%/wk, cap {(act_ld_cap or 0)*100:.0f}%",
+                "; ".join(adverse_findings),
+                waiver_quote or "; ".join(adverse_findings),
+                float(doc.get("confidence") or 0.95),
+            ),
+            _make_evidence(
+                ct.get("source_file") or "contract_terms",
+                act_loc,
+                f"Active Signed Contract Baseline ({ct.get('contract_no') or ''})",
+                f"LD {(act_ld_rate or 0)*100:.1f}%/wk (cap {(act_ld_cap or 0)*100:.0f}%)",
+                f"Accrued entitlement: {waived_lbl}",
+                act_quote or f"Active contract preserves {waived_lbl} across prior late deliveries.",
+                1.0,
+            ),
+        ]
+
+        options = [
+            {
+                "id": "reject_adverse_redline_clauses",
+                "label": f"Strike retroactive claim-waiver & LD-reduction clauses from {sup_name} redline; preserve active § 7 terms",
+                "cost_or_impact": f"Protects {waived_lbl} accrued claim & 4x stronger future delay remedies",
+                "trade_off": "Requires returning redline counter-markup before renewal signature deadline.",
+                "recommended": True,
+            },
+            {
+                "id": "conditional_trade_ld_for_price_lock",
+                "label": f"Trade partial {waived_lbl} waiver ONLY for binding multi-year price freeze + guaranteed capacity allocation",
+                "cost_or_impact": "Converts accrued penalty into guaranteed unit-price & capacity concessions",
+                "trade_off": "Requires explicit Head of Procurement sign-off.",
+                "recommended": False,
+            },
+        ]
+
+        cases.append(
+            {
+                "case_id": f"amendment_trap:{sid}",
+                "case_type": "commercial_leakage",
+                "severity": "critical",
+                "title": f"Redline Amendment Trap: {sup_name} ({ct.get('contract_no') or ''}) waives {waived_lbl}",
+                "summary": (
+                    f"Proposed amendment {doc['source_file']} for {sup_name} contains adverse regressions vs. active contract "
+                    f"{ct.get('contract_no') or ''}: {'; '.join(adverse_findings)}."
+                ),
+                "supplier_id": sid,
+                "material_id": None,
+                "po_number": None,
+                "impact_eur": waived_eur,
+                "impact_label": f"{waived_lbl} waiver trap" if waived_eur > 0 else "Adverse redline regression",
+                "days_of_cover_erp": None,
+                "days_of_cover_true": None,
+                "owner_name": owner_name,
+                "owner_email": owner_email,
+                "recommended_action": options[0]["label"],
+                "options_json": json.dumps(options, ensure_ascii=False),
+                "evidence_json": json.dumps(evidence, ensure_ascii=False),
+                "autonomy_policy_key": "contract_renewal",
+                "draft_to": owner_email or sup_email,
+                "draft_subject": f"ACTION REQUIRED: Adverse Waiver & LD Reduction in {sup_name} Redline ({ct.get('contract_no')})",
+                "draft_body": (
+                    f"Hi {owner_name},\n\n"
+                    f"Takt flagged adverse changes in proposed amendment {doc['source_file']} for {sup_name} vs. signed contract {ct.get('contract_no')}:\n"
+                    + "".join(f"- {f}\n" for f in adverse_findings)
+                    + (f"\nVerbatim redline quote: \"{waiver_quote}\"\n" if waiver_quote else "")
+                    + f"\nRecommended action: strike the retroactive waiver and LD reduction before countersigning, or require binding price/capacity concessions in exchange.\n\n"
+                    f"Regards,\nTakt Commercial Engine"
+                ),
+            }
+        )
+
     # 2. Unauthorized / Unchecked Price Drift & Premature Upcoming Price Notices
     for sid, ct in sorted(ctx.contracts.items()):
         annex_prices = _parse_annex_prices(ct.get("annex_prices_json"))
@@ -1912,6 +2162,7 @@ def _detect_commercial_leakage(
                     float(pu["doc"].get("confidence") or 0.95),
                 )
             ]
+            evidence.extend(_match_market_news(ctx, sid, None, limit=1))
             options = [
                 {
                     "id": "reject_premature_price_notice",
@@ -2084,6 +2335,7 @@ def _detect_commercial_leakage(
                     float(pn.get("confidence") or 0.95),
                 )
             )
+        evidence.extend(_match_market_news(ctx, sid, top_po.get("material_id"), limit=1))
 
         options = [
             {
@@ -2565,6 +2817,10 @@ def _detect_erp_governance(
             continue
         limit_days = int(ct.get("conditional_days_limit") or ctx.conditional_days_limit or 90)
         elapsed_days = (ctx.as_of_date - cond_date).days if cond_date else (limit_days + 1)
+        if qual_status != "conditional" and elapsed_days <= limit_days:
+            continue
+        if qual_status == "qualified" and cond_date and elapsed_days < 0:
+            continue
 
         held_pos = [
             dict(r) for r in db.conn.execute(
@@ -2572,6 +2828,8 @@ def _detect_erp_governance(
                 (sid,),
             ).fetchall()
         ]
+        if qual_status == "qualified" and not held_pos and elapsed_days <= limit_days:
+            continue
         if elapsed_days <= limit_days and not held_pos:
             continue
 

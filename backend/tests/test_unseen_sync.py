@@ -11,7 +11,7 @@ from typing import Any
 
 import openpyxl
 
-from backend.app.agents.action_agent import poll_and_process_replies
+from backend.app.agents.action_agent import _match_case_for_message, poll_and_process_replies
 from backend.app.comms.mail_client import _decode_bytes
 from backend.app.detect.detector import (
     DEFAULT_FX_TO_EUR,
@@ -571,6 +571,224 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
                 p2 = db.conn.execute("SELECT promised_date FROM purchase_orders WHERE po_number = '4500099002'").fetchone()
                 self.assertEqual(p1["promised_date"], "2026-12-22")
                 self.assertEqual(p2["promised_date"], "2026-12-29")
+            finally:
+                db.close()
+
+    def test_redline_amendment_does_not_overwrite_contract_and_flags_trap(self) -> None:
+        class _ContractGeminiClient:
+            async def generate_json(
+                self,
+                prompt: str,
+                files: list[str | Path] | None = None,
+                reasoning: bool = False,
+                max_output_tokens: int = 4096,
+                temperature: float = 0.0,
+            ) -> tuple[dict[str, Any], str]:
+                if "PROPOSED/REDLINE AMENDMENT" in prompt:
+                    return (
+                        {
+                            "contract_no": "PC-0099-2022",
+                            "effective_date": None,
+                            "expiry_date": "2029-12-31",
+                            "renewal_deadline": None,
+                            "incoterm": "DAP Hamburg",
+                            "payment_terms": "NET30",
+                            "price_change_rule": "Tiered pricing upon signature.",
+                            "price_notice_days": None,
+                            "price_fixed_calendar_year": False,
+                            "price_requires_written_agreement": True,
+                            "ld_rate_per_week": 0.005,
+                            "ld_cap": 0.05,
+                            "ld_claim_window_months": 12,
+                            "ack_days": 3,
+                            "conditional_release_date": "2026-12-15",
+                            "conditional_days_limit": None,
+                            "rush_order_clause": None,
+                            "shutdown_notice_deadline": None,
+                            "force_majeure_notes": None,
+                            "is_proposed_amendment": True,
+                            "waives_prior_claims": True,
+                            "waiver_clause_quote": "With signature, all prior claims under § 7 are settled and waived.",
+                            "annex_prices": [{"material_id": "CMP-001", "unit_price": 12.50, "currency": "EUR"}],
+                            "part_xref": {"CMP-001": "CMP-001"},
+                            "verbatim_clauses": [
+                                {"section": "§ 4", "title": "LD", "quote": "0.5% per week capped at 5%; all prior claims under § 7 are settled and waived."}
+                            ],
+                            "language": "en",
+                            "confidence": 0.97,
+                        },
+                        "mock-gemini",
+                    )
+                return (
+                    {
+                        "contract_no": "PC-0099-2022",
+                        "effective_date": "2022-01-01",
+                        "expiry_date": "2026-12-31",
+                        "renewal_deadline": "2026-12-15",
+                        "incoterm": "DAP Hamburg",
+                        "payment_terms": "NET45",
+                        "price_change_rule": "Prices fixed.",
+                        "price_notice_days": None,
+                        "price_fixed_calendar_year": True,
+                        "price_requires_written_agreement": True,
+                        "ld_rate_per_week": 0.02,
+                        "ld_cap": 0.10,
+                        "ld_claim_window_months": 12,
+                        "ack_days": 3,
+                        "conditional_release_date": None,
+                        "conditional_days_limit": None,
+                        "rush_order_clause": None,
+                        "shutdown_notice_deadline": None,
+                        "force_majeure_notes": None,
+                        "annex_prices": [{"material_id": "CMP-001", "unit_price": 12.50, "currency": "EUR"}],
+                        "part_xref": {"CMP-001": "CMP-001"},
+                        "verbatim_clauses": [
+                            {"section": "§ 7", "title": "Liquidated damages", "quote": "2% per week capped at 10%."}
+                        ],
+                        "language": "en",
+                        "confidence": 0.99,
+                    },
+                    "mock-gemini",
+                )
+
+            async def embed_text(self, text: str) -> list[float]:
+                return [0.1, 0.2, 0.3, 0.4]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            (portal_dir / "suppliers/SUP-0099_Acme_New/contracts").mkdir(parents=True, exist_ok=True)
+            (portal_dir / "suppliers/SUP-0099_Acme_New/contracts/SUP-0099_LTA_2022.pdf").write_bytes(b"%PDF-1.4 active")
+            (portal_dir / "suppliers/SUP-0099_Acme_New/contracts/SUP-0099_LTA_Amendment_3_redline.pdf").write_bytes(b"%PDF-1.4 redline")
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099000,1,SUP-0099,CMP-001,PLT-1,1000,12.50,EUR,2026-11-01,2026-11-10,2026-11-10,2026-11-25,delivered,Anna Weber,DAP,\n",
+            )
+
+            self.assertEqual(classify_file("suppliers/SUP-0099_Acme_New/contracts/SUP-0099_LTA_Amendment_3_redline.pdf"), ("contract_amendment_draft", "SUP-0099"))
+
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                asyncio.run(extract_priority_documents(db, _ContractGeminiClient(), data_dir=portal_dir))
+
+                ct = db.conn.execute("SELECT * FROM contract_terms WHERE supplier_id = 'SUP-0099'").fetchone()
+                self.assertIsNotNone(ct)
+                self.assertEqual(ct["source_file"], "suppliers/SUP-0099_Acme_New/contracts/SUP-0099_LTA_2022.pdf")
+                self.assertAlmostEqual(float(ct["ld_rate_per_week"]), 0.02)
+                self.assertEqual(ct["renewal_deadline"], "2026-12-15")
+
+                cases = run_detectors(db)
+                case_by_id = {c["case_id"]: c for c in cases}
+                self.assertIn("contract_cliff:SUP-0099", case_by_id)
+                self.assertIn("amendment_trap:SUP-0099", case_by_id)
+                self.assertEqual(case_by_id["amendment_trap:SUP-0099"]["severity"], "critical")
+                self.assertNotIn("governance_block:SUP-0099", case_by_id)
+            finally:
+                db.close()
+
+    def test_market_news_ingestion_and_evidence_enrichment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/erp/stock_snapshot.csv",
+                "snapshot_date,site,material_id,batch,quantity,uom,safety_stock,days_of_cover,last_count\n"
+                "2026-12-11,PLT-1,CMP-001,GR-1001,600,pcs,1000,3,2026-12-01\n",
+            )
+            news_path = portal_dir / "acme/news/2026-12-12_test.json"
+            news_path.parent.mkdir(parents=True, exist_ok=True)
+            news_path.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "id": "NEWS-TEST-01",
+                                "published_at": "2026-12-12T08:00:00+01:00",
+                                "source": "Foundry Wire",
+                                "headline": "European casting alloy bottleneck tightens housing deliveries",
+                                "summary": "Foundries report 2-week casting delays across Germany.",
+                                "regions": ["DE"],
+                                "tags": ["castings", "housing"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(classify_file("acme/news/2026-12-12_test.json"), ("market_news", None))
+
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                fake = _FakeGeminiClient()
+                ext_res = asyncio.run(extract_priority_documents(db, fake, data_dir=portal_dir))
+                self.assertEqual(ext_res["errors"], [])
+                self.assertEqual(len(fake.calls), 0)
+
+                chunk_row = db.conn.execute(
+                    "SELECT doc_type, content FROM doc_chunks WHERE doc_type = 'market_news'"
+                ).fetchone()
+                self.assertIsNotNone(chunk_row)
+                self.assertIn("Foundry Wire", chunk_row["content"])
+
+                cases = run_detectors(db)
+                ls = next(c for c in cases if c["case_id"] == "line_stop:CMP-001")
+                evidence = json.loads(ls["evidence_json"])
+                self.assertTrue(any(ev["label"].startswith("Market Intelligence:") for ev in evidence))
+            finally:
+                db.close()
+
+    def test_email_subject_routing_for_multi_case_supplier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    for cid, title, subj in [
+                        ("incoterm_clash:SUP-0099", "Incoterm Clash: Acme New", "Incoterm Alignment Required"),
+                        ("price_drift:SUP-0099", "Unauthorized price drift: Acme New", "Formal Commercial Notice: Unauthorized Price Variance"),
+                        ("ld_claim:SUP-0099", "Claimable Liquidated Damages: Acme New", "Notice of Liquidated Damages Claim"),
+                    ]:
+                        db.conn.execute(
+                            """
+                            INSERT INTO cases (
+                                case_id, case_type, severity, title, summary, supplier_id,
+                                options_json, evidence_json,
+                                status, autonomy_policy_key, draft_to, draft_subject, draft_body, created_at, updated_at
+                            ) VALUES (?, 'commercial_leakage', 'high', ?, ?, 'SUP-0099', '[]', '[]', 'open', 'price_dispute', 'hans@acmenew.example', ?, '', '2026-12-12T10:00:00+01:00', '2026-12-12T10:00:00+01:00')
+                            """,
+                            (cid, title, title, subj),
+                        )
+
+                m_price = _match_case_for_message(
+                    db,
+                    {
+                        "from_email": "hans@acmenew.example",
+                        "subject": "Re: Formal Commercial Notice: Unauthorized Price Variance",
+                        "body": "We dispute the Annex A overcharge calculation.",
+                    },
+                )
+                self.assertIsNotNone(m_price)
+                self.assertEqual(m_price["case_id"], "price_drift:SUP-0099")
+
+                m_ld = _match_case_for_message(
+                    db,
+                    {
+                        "from_email": "hans@acmenew.example",
+                        "subject": "Re: Notice of Liquidated Damages Claim",
+                        "body": "We are reviewing the late delivery penalty lines.",
+                    },
+                )
+                self.assertIsNotNone(m_ld)
+                self.assertEqual(m_ld["case_id"], "ld_claim:SUP-0099")
             finally:
                 db.close()
 

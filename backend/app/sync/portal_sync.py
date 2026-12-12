@@ -26,6 +26,10 @@ IGNORED_FILENAMES = {
 
 SUPPLIER_PATH_RE = re.compile(r"(?:^|/)suppliers/([^/]+)/(.*)", re.IGNORECASE)
 SUPPLIER_ID_PREFIX_RE = re.compile(r"^([A-Za-z0-9]+-\d+)(?:_|$)")
+DRAFT_CONTRACT_RE = re.compile(
+    r"(?:^|[_\-\s.])(redline|draft|proposed|markup)(?:$|[_\-\s.])",
+    re.IGNORECASE,
+)
 IMAGE_OR_PDF_EXTS = {".jpg", ".jpeg", ".png", ".pdf"}
 
 
@@ -61,6 +65,8 @@ def classify_file(rel_path: str) -> tuple[str, str | None]:
         if sub_lower == "components.csv":
             return "supplier_components", supplier_id
         if sub_lower.startswith("contracts/"):
+            if DRAFT_CONTRACT_RE.search(Path(sub).stem):
+                return "contract_amendment_draft", supplier_id
             return "contract", supplier_id
         if sub_lower.startswith("order_confirmations/"):
             return "order_confirmation", supplier_id
@@ -71,7 +77,7 @@ def classify_file(rel_path: str) -> tuple[str, str | None]:
     # Strip optional leading "acme/" or tenant root prefix
     parts = norm.split("/")
     sub_path = "/".join(parts[1:]) if len(parts) > 1 and parts[0] not in {
-        "master", "erp", "logistics", "receiving", "context"
+        "master", "erp", "logistics", "receiving", "context", "news"
     } else norm
     low = sub_path.lower()
     fname = Path(norm).name.lower()
@@ -106,6 +112,8 @@ def classify_file(rel_path: str) -> tuple[str, str | None]:
         return "contacts", None
     if low.startswith("context/weekly_plan") and ext == ".xlsx":
         return "weekly_plan", None
+    if low.startswith("news/") and ext == ".json":
+        return "market_news", None
 
     return "other", None
 
@@ -351,8 +359,8 @@ async def _download_remote_files(db: TaktDB, root: Path) -> int:
 
 def _upsert_synced_files(db: TaktDB, root: Path) -> list[tuple[str, str, str | None, Path]]:
     existing = {
-        r["path"]: r["sha256"]
-        for r in db.conn.execute("SELECT path, sha256 FROM synced_files").fetchall()
+        r["path"]: (r["sha256"], r["file_role"])
+        for r in db.conn.execute("SELECT path, sha256, file_role FROM synced_files").fetchall()
     }
     discovered: list[tuple[str, str, str | None, Path]] = []
 
@@ -370,7 +378,7 @@ def _upsert_synced_files(db: TaktDB, root: Path) -> list[tuple[str, str, str | N
             file_role, supplier_id = classify_file(rel_path)
             discovered.append((rel_path, file_role, supplier_id, file_path))
 
-            if rel_path in existing and existing[rel_path] == sha256:
+            if rel_path in existing and existing[rel_path] == (sha256, file_role):
                 db.conn.execute(
                     """
                     UPDATE synced_files

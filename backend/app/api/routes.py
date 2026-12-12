@@ -292,7 +292,7 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         sum(
             float(c.get("impact_eur") or 0.0)
             for c in case_rows
-            if str(c.get("case_id") or "").startswith(("contract_cliff:", "governance_block:"))
+            if str(c.get("case_id") or "").startswith(("contract_cliff:", "governance_block:", "amendment_trap:"))
         ),
         2,
     )

@@ -6,6 +6,7 @@
 # Hackathon pilot data & runtime databases (NEVER commit)
 archive.zip
 acme-data/
+backend/data/
 *.db
 *.db-*
 *.sqlite*
