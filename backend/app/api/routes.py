@@ -225,7 +225,11 @@ class StatusRequest(BaseModel):
 
 class AutopilotRequest(BaseModel):
     dry_run: bool = False
-    limit: int = Field(default=3, ge=1, le=50)
+    limit: int | None = Field(default=None, ge=1)
+
+
+class AutopilotToggleRequest(BaseModel):
+    enabled: bool
 
 
 class SyncRequest(BaseModel):
@@ -331,6 +335,46 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         ad["details"] = _loads_json(ad.get("details_json"), {})
         recent_audit.append(ad)
 
+    last_sync_row = db.conn.execute(
+        "SELECT * FROM audit_log WHERE action = 'portal_sync' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    last_sync_details = _loads_json(last_sync_row["details_json"], {}) if last_sync_row else {}
+    synced_files_count = int(db.conn.execute("SELECT COUNT(*) FROM synced_files").fetchone()[0])
+    extracted_docs_count = int(db.conn.execute("SELECT COUNT(*) FROM extracted_documents").fetchone()[0])
+    contract_terms_count = int(db.conn.execute("SELECT COUNT(*) FROM contract_terms").fetchone()[0])
+    doc_chunks_count = int(db.conn.execute("SELECT COUNT(*) FROM doc_chunks").fetchone()[0])
+    last_sync_tables = last_sync_details.get("tables") if isinstance(last_sync_details.get("tables"), dict) else {}
+    erp_rows_count = sum(
+        int(v) for v in last_sync_tables.values() if isinstance(v, (int, float))
+    )
+    if erp_rows_count == 0:
+        erp_rows_count = sum(
+            int(db.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            for tbl in (
+                "suppliers",
+                "products",
+                "bom",
+                "components",
+                "supplier_components",
+                "purchase_orders",
+                "goods_receipts",
+                "stock_batches",
+                "shipments",
+                "logistics_tracker",
+                "contacts",
+            )
+        )
+    last_sync = {
+        "timestamp": last_sync_row["timestamp"] if last_sync_row else None,
+        "files_seen": int(last_sync_details.get("files_seen") or synced_files_count),
+        "downloaded": int(last_sync_details.get("downloaded") or 0),
+        "tables": last_sync_tables,
+        "erp_rows": erp_rows_count,
+        "extracted_documents": extracted_docs_count,
+        "contract_terms": contract_terms_count,
+        "doc_chunks": doc_chunks_count,
+    }
+
     stock_rows = db.conn.execute(
         """
         SELECT sb.material_id,
@@ -401,6 +445,7 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         "by_severity": by_severity,
         "by_status": by_status,
         "recent_audit": recent_audit,
+        "last_sync": last_sync,
         "stock_summary": stock_summary,
     }
 
@@ -576,8 +621,41 @@ async def get_case(case_id: str, db: TaktDB = Depends(get_db)) -> dict[str, Any]
     return _get_case_detail(db, case_id)
 
 
+@router.get("/agents/autopilot")
+async def get_autopilot_status(
+    request: Request,
+    db_lock: asyncio.Lock = Depends(get_db_lock),
+) -> dict[str, Any]:
+    enabled = getattr(request.app.state, "autopilot_enabled", None)
+    if enabled is None:
+        enabled = os.getenv("AUTOPILOT_CONTINUOUS", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        request.app.state.autopilot_enabled = enabled
+    return {"enabled": bool(enabled), "running": db_lock.locked()}
+
+
+@router.post("/agents/autopilot")
+async def set_autopilot_status(
+    request: Request,
+    payload: AutopilotToggleRequest,
+    db_lock: asyncio.Lock = Depends(get_db_lock),
+) -> dict[str, Any]:
+    request.app.state.autopilot_enabled = bool(payload.enabled)
+    if payload.enabled:
+        wake_event: asyncio.Event | None = getattr(request.app.state, "autopilot_wake", None)
+        if wake_event is not None and not db_lock.locked():
+            wake_event.set()
+    event_bus.publish("autopilot_toggled", {"enabled": bool(payload.enabled)})
+    return {"enabled": bool(payload.enabled), "running": db_lock.locked()}
+
+
 @router.post("/agents/run-autopilot")
 async def run_autopilot(
+    request: Request,
     payload: AutopilotRequest = Body(default_factory=AutopilotRequest),
     db: TaktDB = Depends(get_db),
     db_lock: asyncio.Lock = Depends(get_db_lock),
@@ -585,17 +663,51 @@ async def run_autopilot(
     agent = _import_action_agent()
     mail = get_mail()
     gemini = get_gemini()
-    async with db_lock:
-        result = await _maybe_await(
-            agent.run_autonomous_chases(
-                db,
-                mail,
-                gemini,
-                dry_run=payload.dry_run,
-                limit=payload.limit,
+    if payload.dry_run:
+        async with db_lock:
+            result = await _maybe_await(
+                agent.run_autonomous_chases(
+                    db,
+                    mail,
+                    gemini,
+                    dry_run=True,
+                    limit=payload.limit,
+                )
             )
-        )
-    return result if isinstance(result, dict) else {"result": result}
+        return result if isinstance(result, dict) else {"result": result}
+
+    already_running = db_lock.locked()
+    wake_event: asyncio.Event | None = getattr(request.app.state, "autopilot_wake", None)
+    if wake_event is not None:
+        if not already_running:
+            wake_event.set()
+    elif not already_running:
+        async def _run_once() -> None:
+            async with db_lock:
+                await _maybe_await(
+                    agent.run_autonomous_chases(
+                        db,
+                        mail,
+                        gemini,
+                        dry_run=False,
+                        limit=payload.limit,
+                    )
+                )
+
+        asyncio.create_task(_run_once())
+
+    return {
+        "eligible": 0,
+        "processed": [],
+        "dry_run": False,
+        "queued": True,
+        "already_running": already_running,
+        "message": (
+            "Autopilot cycle is already running — live updates will stream via SSE"
+            if already_running
+            else "Autopilot triggered in background — live updates will stream via SSE"
+        ),
+    }
 
 
 @router.post("/mail/poll")

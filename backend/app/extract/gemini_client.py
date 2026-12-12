@@ -136,7 +136,7 @@ class GeminiClient:
         last_err: Exception | None = None
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             for model in self._model_chain(reasoning):
-                for attempt in range(2):
+                for attempt in range(3):
                     try:
                         data = await self._post_generate(model, payload, client)
                         txt = _strip_json_fences(_extract_candidate_text(data))
@@ -149,7 +149,10 @@ class GeminiClient:
                     except httpx.HTTPStatusError as exc:
                         last_err = exc
                         status = exc.response.status_code
-                        if status in (429, 500, 502, 503, 504):
+                        if status == 429:
+                            await asyncio.sleep(2.5 * (attempt + 1))
+                            continue
+                        if status in (500, 502, 503, 504):
                             await asyncio.sleep(0.8 * (attempt + 1))
                             continue
                         break
@@ -179,7 +182,7 @@ class GeminiClient:
         last_err: Exception | None = None
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             for model in self._model_chain(reasoning):
-                for attempt in range(2):
+                for attempt in range(3):
                     try:
                         data = await self._post_generate(model, payload, client)
                         txt = _extract_candidate_text(data)
@@ -188,7 +191,11 @@ class GeminiClient:
                         return txt, model
                     except httpx.HTTPStatusError as exc:
                         last_err = exc
-                        if exc.response.status_code in (429, 500, 502, 503, 504):
+                        status = exc.response.status_code
+                        if status == 429:
+                            await asyncio.sleep(2.5 * (attempt + 1))
+                            continue
+                        if status in (500, 502, 503, 504):
                             await asyncio.sleep(0.8 * (attempt + 1))
                             continue
                         break

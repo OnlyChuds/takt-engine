@@ -8,6 +8,8 @@ import os
 import re
 import smtplib
 import ssl
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.header import decode_header
@@ -148,11 +150,24 @@ class MailClient:
         if not self.app_password:
             raise ValueError("MAIL_APP_PASSWORD is empty. Set it in .env before connecting.")
 
+    @contextmanager
+    def _smtp_session(self, context: ssl.SSLContext) -> Iterator[smtplib.SMTP]:
+        """Open an authenticated-ready TLS SMTP session (implicit SSL on 465, STARTTLS otherwise)."""
+        if self.smtp_port == 465:
+            with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port, context=context) as smtp:
+                yield smtp
+        else:
+            with smtplib.SMTP(self.smtp_host, self.smtp_port) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=context)
+                smtp.ehlo()
+                yield smtp
+
     def verify_login(self) -> dict[str, Any]:
-        """Test both SMTP_SSL and IMAP4_SSL authentication."""
+        """Test both SMTP and IMAP4_SSL authentication."""
         self._require_credentials()
         context = ssl.create_default_context()
-        with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port, context=context) as smtp:
+        with self._smtp_session(context) as smtp:
             smtp.login(self.address, self.app_password)
         with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=context) as imap:
             imap.login(self.address, self.app_password)
@@ -192,7 +207,7 @@ class MailClient:
         msg.set_content(body)
 
         context = ssl.create_default_context()
-        with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port, context=context) as smtp:
+        with self._smtp_session(context) as smtp:
             smtp.login(self.address, self.app_password)
             smtp.send_message(msg)
 
@@ -203,63 +218,142 @@ class MailClient:
             "sent_at": now.isoformat(),
         }
 
+    @staticmethod
+    def _parse_list_mailbox(raw_line: bytes | str) -> tuple[set[str], str] | None:
+        """Parse an IMAP LIST response line into (lowercase flags, mailbox name)."""
+        line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
+        match = re.match(r'^\(([^)]*)\)\s+(?:"[^"]*"|NIL)\s+(.+)$', line.strip())
+        if not match:
+            return None
+        flags = {tok.strip().lower() for tok in match.group(1).split() if tok.strip()}
+        mailbox = match.group(2).strip()
+        if len(mailbox) >= 2 and mailbox.startswith('"') and mailbox.endswith('"'):
+            mailbox = mailbox[1:-1].replace('\\"', '"')
+        if not mailbox:
+            return None
+        return flags, mailbox
+
+    @classmethod
+    def _discover_poll_folders(
+        cls,
+        imap: imaplib.IMAP4_SSL,
+        include_junk: bool = True,
+    ) -> list[str]:
+        """Return INBOX plus any IMAP \\Junk / Spam folders, deduplicated case-insensitively."""
+        folders: list[str] = ["INBOX"]
+        seen = {"inbox"}
+        if not include_junk:
+            return folders
+        status, boxes = imap.list()
+        if status != "OK" or not boxes:
+            return folders
+        junk_names = {"spam", "junk", "spamverdacht", "junk email", "bulk mail", "[gmail]/spam"}
+        for entry in boxes:
+            if not isinstance(entry, (bytes, str)):
+                continue
+            parsed = cls._parse_list_mailbox(entry)
+            if not parsed:
+                continue
+            flags, mailbox = parsed
+            key = mailbox.lower()
+            if key in seen or "\\noselect" in flags:
+                continue
+            leaf = key.rsplit("/", 1)[-1]
+            if "\\junk" in flags or key in junk_names or leaf in {"spam", "junk", "spamverdacht"}:
+                seen.add(key)
+                folders.append(mailbox)
+        return folders
+
     def fetch_messages(
         self,
         from_filter: str | None = "suppliers.juliansibbing.de",
         limit: int = 50,
+        include_junk: bool = True,
     ) -> list[dict[str, str]]:
-        """Fetch matching emails from INBOX over IMAP4_SSL, newest last."""
+        """Fetch matching emails from INBOX (and Junk/Spam folders) over IMAP4_SSL, deduplicated."""
         self._require_credentials()
         context = ssl.create_default_context()
         results: list[dict[str, str]] = []
+        seen_message_ids: set[str] = set()
+        seen_fallback_keys: set[tuple[str, str, str]] = set()
+        criteria = f'(FROM "{from_filter}")' if from_filter else "ALL"
+
         with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=context) as imap:
             imap.login(self.address, self.app_password)
-            imap.select("INBOX", readonly=True)
-            criteria = f'(FROM "{from_filter}")' if from_filter else "ALL"
-            status, data = imap.uid("search", None, criteria)
-            if status != "OK" or not data or not data[0]:
-                return results
-
-            uids = data[0].split()
-            if limit > 0:
-                uids = uids[-limit:]
-
-            for uid_bytes in uids:
-                uid_str = uid_bytes.decode("ascii", errors="replace")
-                f_status, msg_data = imap.uid("fetch", uid_bytes, "(RFC822)")
-                if f_status != "OK" or not msg_data:
+            folders = self._discover_poll_folders(imap, include_junk=include_junk)
+            for folder in folders:
+                try:
+                    s_status, _ = imap.select(f'"{folder}"', readonly=True)
+                    if s_status != "OK":
+                        s_status, _ = imap.select(folder, readonly=True)
+                except imaplib.IMAP4.error:
                     continue
-                raw_bytes = next(
-                    (item[1] for item in msg_data if isinstance(item, tuple) and len(item) >= 2),
-                    None,
-                )
-                if not raw_bytes:
+                if s_status != "OK":
                     continue
-                parsed = email.message_from_bytes(raw_bytes)
-                from_raw = _decode_mime_header(parsed.get("From"))
-                _, from_addr = parseaddr(from_raw)
-                record = EmailMessage(
-                    uid=uid_str,
-                    message_id=(parsed.get("Message-ID") or "").strip(),
-                    in_reply_to=(parsed.get("In-Reply-To") or "").strip(),
-                    references=(parsed.get("References") or "").strip(),
-                    from_raw=from_raw,
-                    from_email=from_addr.lower(),
-                    subject=_decode_mime_header(parsed.get("Subject")),
-                    date=(parsed.get("Date") or "").strip(),
-                    body=_extract_body(parsed),
-                )
-                results.append(
-                    {
-                        "uid": record.uid,
-                        "message_id": record.message_id,
-                        "in_reply_to": record.in_reply_to,
-                        "references": record.references,
-                        "from_raw": record.from_raw,
-                        "from_email": record.from_email,
-                        "subject": record.subject,
-                        "date": record.date,
-                        "body": record.body,
-                    }
-                )
+
+                status, data = imap.uid("search", None, criteria)
+                if status != "OK" or not data or not data[0]:
+                    continue
+
+                uids = data[0].split()
+                if limit > 0:
+                    uids = uids[-limit:]
+
+                for uid_bytes in uids:
+                    uid_str = uid_bytes.decode("ascii", errors="replace")
+                    f_status, msg_data = imap.uid("fetch", uid_bytes, "(RFC822)")
+                    if f_status != "OK" or not msg_data:
+                        continue
+                    raw_bytes = next(
+                        (item[1] for item in msg_data if isinstance(item, tuple) and len(item) >= 2),
+                        None,
+                    )
+                    if not raw_bytes:
+                        continue
+                    parsed = email.message_from_bytes(raw_bytes)
+                    from_raw = _decode_mime_header(parsed.get("From"))
+                    _, from_addr = parseaddr(from_raw)
+                    msg_id = (parsed.get("Message-ID") or "").strip()
+                    from_email = from_addr.lower()
+                    subject = _decode_mime_header(parsed.get("Subject"))
+                    date_str = (parsed.get("Date") or "").strip()
+
+                    if msg_id:
+                        msg_id_key = msg_id.lower()
+                        if msg_id_key in seen_message_ids:
+                            continue
+                        seen_message_ids.add(msg_id_key)
+                    else:
+                        fb_key = (from_email, subject, date_str)
+                        if fb_key in seen_fallback_keys:
+                            continue
+                        seen_fallback_keys.add(fb_key)
+
+                    record = EmailMessage(
+                        uid=uid_str,
+                        message_id=msg_id,
+                        in_reply_to=(parsed.get("In-Reply-To") or "").strip(),
+                        references=(parsed.get("References") or "").strip(),
+                        from_raw=from_raw,
+                        from_email=from_email,
+                        subject=subject,
+                        date=date_str,
+                        body=_extract_body(parsed),
+                    )
+                    results.append(
+                        {
+                            "uid": record.uid,
+                            "folder": folder,
+                            "message_id": record.message_id,
+                            "in_reply_to": record.in_reply_to,
+                            "references": record.references,
+                            "from_raw": record.from_raw,
+                            "from_email": record.from_email,
+                            "subject": record.subject,
+                            "date": record.date,
+                            "body": record.body,
+                        }
+                    )
+        if limit > 0 and len(results) > limit:
+            results = results[-limit:]
         return results
