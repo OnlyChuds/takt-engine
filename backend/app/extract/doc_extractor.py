@@ -12,6 +12,7 @@ import openpyxl
 
 from backend.app.extract.gemini_client import GeminiClient
 from backend.app.store.db import TaktDB, utc_now_iso
+from backend.app.store.events import event_bus
 
 MULTIMODAL_EXTS = {".pdf", ".jpg", ".jpeg", ".png"}
 
@@ -717,6 +718,14 @@ async def extract_priority_documents(
             "extracted": extracted,
             "chunks_indexed": chunks_indexed,
             "errors": errors,
+        },
+    )
+    event_bus.publish(
+        "extract_completed",
+        {
+            "selected": len(selected),
+            "extracted": extracted,
+            "chunks_indexed": chunks_indexed,
         },
     )
 
