@@ -750,8 +750,6 @@ def _stale_or_blocked_escalation(db: TaktDB, case: sqlite3.Row) -> Iterator[Revi
                  OR subject LIKE 'Plant count coordination |%')""",
         (cid,),
     ).fetchone()
-    if esc_count >= 2:
-        return
     last = db.conn.execute(
         """SELECT id,direction,in_reply_to,from_email,to_email,subject,body,parsed_update_json,timestamp
            FROM email_threads WHERE case_id=? ORDER BY id DESC LIMIT 1""",

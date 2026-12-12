@@ -1608,6 +1608,46 @@ class TestAgentControls(unittest.TestCase):
             self.assertNotIn("ERP schedule (", second_body)
             self.assertIn("previously sent ERP schedule workbook", second_body)
 
+    def test_claim_pushback_gets_grounded_model_reply_without_repeating_schedule(self):
+        end = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})
+        self.seed_claim()
+        ld_c = "ld_claim:SUP-0099"
+        self.conn.execute(
+            """INSERT OR REPLACE INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+               VALUES (?,'ld_claim','high','open','SUP-0099','CMP-001','LD claim','LD','[]','[]','ld_claim','hans@acmenew.example','2026-12-01','2026-12-01')""",
+            (ld_c,),
+        )
+        old_ts = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat()
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            draft = asyncio.run(agent.generate_case_draft(self.db, fixtures._FakeGeminiClient({"subject": "Claim", "body": "Please review."}), ld_c))
+            self.mail.send_email.return_value = {"message_id": "<cr1@takt>"}
+            asyncio.run(agent.approve_and_send_case(
+                self.db, self.mail, Mock(), ld_c, actor="User",
+                draft_to="hans@acmenew.example", draft_subject=draft["draft_subject"], draft_body=draft["draft_body"]))
+            self.conn.execute("UPDATE email_threads SET timestamp=? WHERE message_id='<cr1@takt>'", (old_ts,))
+            expired_ts = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+            self.conn.execute(
+                """INSERT INTO email_threads(case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp)
+                   VALUES (?,'inbound','hans@acmenew.example','buyer@acme.example','<cr1@takt>','Re: Claim',
+                           'We do not recognise PO 4500099001 line 1.',?,?)""",
+                (ld_c, json.dumps({"sentiment": "pushback", "commitment_made": True, "response_due_date": None}), expired_ts))
+            self.conn.execute("UPDATE cases SET status='reply_received' WHERE case_id=?", (ld_c,))
+            case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ld_c,)).fetchone()
+            self.assertEqual(agent.autopilot_decision(self.db, case)[0], "eligible")
+            reply = fixtures._FakeGeminiClient({
+                "subject": "Re: PO 4500099001", "body": "Dear Hans,\n\nOur ERP records PO 4500099001 line 1; please confirm in writing.\n\n[Ref: ld_claim:SUP-0099]"})
+            drafted = asyncio.run(agent.generate_case_draft(self.db, reply, ld_c))
+            self.assertNotIn("ERP schedule (", drafted["draft_body"])
+            with self.assertRaisesRegex(ValueError, "not grounded"):
+                agent._validate_claim_reply(self.db, case, "hans@acmenew.example", "Re", "Total is 987654 owed.")
+            self.mail.send_email.reset_mock()
+            self.mail.send_email.return_value = {"message_id": "<cr2@takt>"}
+            asyncio.run(agent.approve_and_send_case(
+                self.db, self.mail, Mock(), ld_c, actor="Takt Autopilot",
+                draft_to="hans@acmenew.example", draft_subject=drafted["draft_subject"], draft_body=drafted["draft_body"]))
+            self.assertFalse(self.mail.send_email.call_args.kwargs.get("attachments"))
+
     def test_claim_already_sent_schedule_awaits_evidence_after_grace(self):
         end = datetime.now(timezone.utc) + timedelta(hours=2)
         self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})

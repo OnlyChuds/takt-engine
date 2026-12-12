@@ -361,6 +361,66 @@ def _claim_table(schedule: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _claim_reply_context(db: TaktDB, case: sqlite3.Row) -> sqlite3.Row | None:
+    """Latest unanswered supplier pushback on a claim whose schedule was already delivered.
+
+    The schedule is never repeated; the model answers the supplier's actual objection instead.
+    """
+    cid = case["case_id"]
+    if not cid.startswith(_CLAIM_TYPES) or not case["draft_to"]:
+        return None
+    if not db.conn.execute(
+        """SELECT 1 FROM suppliers WHERE supplier_id=? AND lower(contact_email)=lower(?)
+           AND lower(coalesce(status,'active')) NOT IN ('blocked','inactive','suspended')""",
+        (case["supplier_id"], case["draft_to"]),
+    ).fetchone():
+        return None
+    if _declined_resend(db, cid, case["draft_to"]):
+        return None
+    latest = db.conn.execute(
+        """SELECT * FROM email_threads WHERE case_id=? AND direction='inbound'
+           AND lower(from_email)=lower(?) ORDER BY id DESC LIMIT 1""", (cid, case["draft_to"]),
+    ).fetchone()
+    if not latest:
+        return None
+    data = _safe_json_loads(latest["parsed_update_json"], {})
+    if (not isinstance(data, dict) or data.get("sender_out_of_office") or data.get("resolves_case")
+            or data.get("sentiment") != "pushback"):
+        return None
+    if db.conn.execute(
+        "SELECT 1 FROM email_threads WHERE case_id=? AND direction='outbound' AND id>? AND lower(to_email)=lower(?)",
+        (cid, latest["id"], case["draft_to"]),
+    ).fetchone():
+        return None
+    if not db.conn.execute(
+        """SELECT 1 FROM email_threads WHERE case_id=? AND direction='outbound' AND lower(to_email)=lower(?)
+           AND (json_extract(parsed_update_json,'$.schedule_sha256') IS NOT NULL
+                OR instr(body,'ERP schedule (')>0) LIMIT 1""", (cid, case["draft_to"]),
+    ).fetchone():
+        return None
+    return latest
+
+
+def _validate_claim_reply(db: TaktDB, case: sqlite3.Row, to: str, subject: str, body: str) -> None:
+    """A free-form reply may only cite figures from the verified schedule or the supplier's own message."""
+    latest = _claim_reply_context(db, case)
+    if latest is None or to.lower() != (case["draft_to"] or "").lower():
+        raise ValueError("No open supplier objection to answer.")
+    if re.search(r"(?m)^[^\n|]*\|[^\n]*\|", body) or _ATTACHMENT_PROMISE.search(f"{subject}\n{body}"):
+        raise ValueError("A claim reply must not repeat tables or promise attachments.")
+    contract = db.conn.execute("SELECT * FROM contract_terms WHERE supplier_id=?", (case["supplier_id"],)).fetchone()
+    history = " ".join(r[0] or "" for r in db.conn.execute(
+        "SELECT body FROM email_threads WHERE case_id=?", (case["case_id"],)))
+    allowed = " ".join((_claim_table(_build_itemized_po_schedule(db, case, contract)), history,
+                        *(str(case[k] or "") for k in ("case_id", "po_number", "material_id", "summary", "title"))))
+    allowed_nums = {n.replace(",", "") for n in re.findall(r"\d[\d,.]*\d|\d", allowed)}
+    # Identifiers such as SUP-0029 or PC-0029-2023 are labels, not quoted figures.
+    text = re.sub(r"\[Ref:[^\]]*\]|\b[A-Za-z]+(?:[-_][A-Za-z0-9]+)+\b", "", f"{subject}\n{body}")
+    for num in re.findall(r"\d[\d,.]*\d|\d", text):
+        if num.replace(",", "") not in allowed_nums:
+            raise ValueError(f"Figure {num} is not grounded in the verified schedule or the supplier's message.")
+
+
 def _validate_claim(db: TaktDB, case: sqlite3.Row, to: str, subject: str, body: str) -> None:
     """Validate the actual SMTP payload, including saved drafts and buyer edits."""
     sid = case["supplier_id"]
@@ -910,6 +970,17 @@ Return strictly valid JSON with keys:
 """
 
     is_claim = case_id.startswith(_CLAIM_TYPES)
+    async with _maybe_lock(db_lock):
+        claim_reply = _claim_reply_context(db, case) is not None and (effective_to.lower() == (case["draft_to"] or "").lower())
+    if claim_reply:
+        is_claim = False
+        prompt += """
+Override rules: the supplier already received the full verified schedule. Do NOT repeat or attach it.
+Write a concise, professional reply to the supplier's latest message (see Conversation History) that
+answers their specific objections or unrecognised items one by one. Use only figures found in the
+Itemized Verified PO Schedule or in the supplier's own message. Never claim a settlement, offset or
+waiver, never promise an attachment, never invent deadlines, and ask for written confirmation of
+anything still disputed. Do not impersonate any Acme employee."""
     if is_claim:
         prompt += """
 Override rules about quoting numbers and including tables: write ONLY a short cover note.
@@ -1050,6 +1121,10 @@ async def approve_and_send_case(
                         )
                 else:
                     outbound_metadata["commercial_inquiry"] = subject
+            elif (not inquiry and case_id.startswith(_CLAIM_TYPES) and to_addr == case["draft_to"]
+                  and "ERP schedule (" not in body and _claim_reply_context(db, case) is not None):
+                _validate_claim_reply(db, case, to_addr, subject, body)
+                outbound_metadata["claim_reply"] = subject
             elif not inquiry and case_id.startswith(_CLAIM_TYPES):
                 _validate_claim(db, case, to_addr, subject, body)
                 contract = db.conn.execute("SELECT * FROM contract_terms WHERE supplier_id=?", (case["supplier_id"],)).fetchone()
@@ -1598,6 +1673,8 @@ def autopilot_decision(
     if (end and state in ("due", "no_outbound") and _outstanding_request(db, cid, case["draft_to"])
             and not _resolution_question(db, case)):
         return "awaiting_evidence", None
+    if end and _claim_reply_context(db, case) is not None and not _resolution_question(db, case):
+        return "eligible", None
     if (
         end
         and cid.startswith(_CLAIM_TYPES)
