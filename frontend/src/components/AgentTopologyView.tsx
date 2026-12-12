@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -110,6 +110,12 @@ export function AgentTopologyView({
   onOpenTab,
 }: AgentTopologyViewProps) {
   const [selectedId, setSelectedId] = useState<AgentId>("reconcile");
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
 
   const stats = useMemo(() => {
     const syncEntry = dashboard?.recent_audit?.find(
@@ -354,58 +360,57 @@ export function AgentTopologyView({
   }, [recentEvents, dashboard?.recent_audit]);
 
   const pipeState = useMemo(() => {
-    const recentActions = new Set<string>([
-      ...(dashboard?.recent_audit || []).map((a) => a.action),
-      ...recentEvents.map((e) => e.type),
-    ]);
+    const HOT_WINDOW_MS = 12_000;
+    const isFresh = (ts: string | null | undefined) => {
+      if (!ts) return false;
+      const parsed = Date.parse(ts);
+      if (Number.isNaN(parsed)) return false;
+      const age = nowMs - parsed;
+      return age >= -5000 && age <= HOT_WINDOW_MS;
+    };
+
+    const liveActions = new Set<string>();
+    for (const evt of recentEvents) {
+      if (isFresh(evt.timestamp)) liveActions.add(evt.type);
+    }
+    for (const audit of dashboard?.recent_audit || []) {
+      if (isFresh(audit.timestamp)) liveActions.add(audit.action);
+    }
+
     const syncHot =
       busyAction === "sync" ||
-      recentActions.has("portal_sync") ||
-      recentActions.has("sync_completed") ||
-      recentActions.has("resolved_by_erp_sync") ||
-      selectedId === "sync";
+      liveActions.has("portal_sync") ||
+      liveActions.has("sync_completed");
     const extractHot =
-      busyAction === "sync" ||
-      recentActions.has("extract_priority_documents") ||
-      recentActions.has("sync_completed") ||
-      selectedId === "extractor";
-    const reconcileHot =
-      syncHot ||
-      extractHot ||
-      recentActions.has("case_status_changed") ||
-      selectedId === "reconcile";
+      busyAction === "sync" || liveActions.has("extract_priority_documents");
     const guardrailHot =
+      liveActions.has("resolved_by_erp_sync") ||
+      liveActions.has("case_status_changed") ||
+      liveActions.has("policy_updated") ||
+      liveActions.has("case_draft_generated") ||
+      liveActions.has("draft_generated") ||
+      liveActions.has("email_sent") ||
+      liveActions.has("approved_and_sent");
+    const autopilotHot =
       busyAction === "autopilot" ||
-      recentActions.has("policy_updated") ||
-      recentActions.has("case_draft_generated") ||
-      recentActions.has("draft_generated") ||
-      recentActions.has("approved_and_sent") ||
-      recentActions.has("email_sent") ||
-      selectedId === "guardrail";
-    const mailHot =
-      busyAction === "autopilot" ||
-      busyAction === "poll" ||
-      recentActions.has("case_draft_generated") ||
-      recentActions.has("draft_generated") ||
-      recentActions.has("approved_and_sent") ||
-      recentActions.has("email_sent") ||
-      selectedId === "autopilot";
+      liveActions.has("case_draft_generated") ||
+      liveActions.has("draft_generated") ||
+      liveActions.has("email_sent") ||
+      liveActions.has("approved_and_sent") ||
+      liveActions.has("autopilot_toggled");
     const replyHot =
       busyAction === "poll" ||
-      recentActions.has("reply_ingested") ||
-      recentActions.has("email_reply_received") ||
-      selectedId === "autopilot" ||
-      selectedId === "reconcile";
-    const briefHot = selectedId === "brief";
+      liveActions.has("email_reply_received") ||
+      liveActions.has("reply_ingested");
+    const briefHot = liveActions.has("brief_generated");
+
     const hasData = stats.totalCases > 0 || stats.filesSynced > 0;
     return {
       syncToReconcile: syncHot ? "hot" : hasData ? "active" : "idle",
       extractToReconcile: extractHot ? "hot" : hasData ? "active" : "idle",
-      reconcileToGuardrail:
-        reconcileHot || guardrailHot ? "hot" : hasData ? "active" : "idle",
+      reconcileToGuardrail: guardrailHot ? "hot" : hasData ? "active" : "idle",
       reconcileToBrief: briefHot ? "hot" : hasData ? "active" : "idle",
-      guardrailToAutopilot:
-        mailHot || guardrailHot ? "hot" : hasData ? "active" : "idle",
+      guardrailToAutopilot: autopilotHot ? "hot" : hasData ? "active" : "idle",
       guardrailToBrief: briefHot ? "hot" : hasData ? "active" : "idle",
       closedLoopReturn: replyHot
         ? "hot"
@@ -413,11 +418,11 @@ export function AgentTopologyView({
         ? "active"
         : "idle",
     };
-  }, [busyAction, dashboard?.recent_audit, recentEvents, selectedId, stats]);
+  }, [busyAction, dashboard?.recent_audit, nowMs, recentEvents, stats]);
 
   const pipeStroke = (state: string) => {
     if (state === "hot") return "#5856D6";
-    if (state === "active") return "rgba(88, 86, 214, 0.28)";
+    if (state === "active") return "rgba(88, 86, 214, 0.22)";
     return "rgba(29, 29, 31, 0.12)";
   };
 
@@ -588,7 +593,7 @@ export function AgentTopologyView({
                 pipeState.closedLoopReturn === "hot"
                   ? "#34C759"
                   : pipeState.closedLoopReturn === "active"
-                  ? "rgba(52, 199, 89, 0.35)"
+                  ? "rgba(52, 199, 89, 0.28)"
                   : "rgba(88, 86, 214, 0.2)"
               }
               strokeWidth={pipeState.closedLoopReturn === "hot" ? 2.75 : 1.5}
@@ -600,61 +605,71 @@ export function AgentTopologyView({
               }
             />
 
-            {/* Animated Signal Packets along Active Pipelines */}
-            {pipeState.syncToReconcile !== "idle" && (
+            {/* Animated Signal Packets along Live Hot Pipelines */}
+            {pipeState.syncToReconcile === "hot" && (
               <circle r="4" fill="#5856D6" filter="url(#indigoGlow)">
                 <animateMotion
-                  dur={pipeState.syncToReconcile === "hot" ? "1.1s" : "2.6s"}
+                  dur="1.1s"
                   repeatCount="indefinite"
                   path="M 282 152 C 345 152, 375 140, 438 140"
                 />
               </circle>
             )}
 
-            {pipeState.extractToReconcile !== "idle" && (
+            {pipeState.extractToReconcile === "hot" && (
               <circle r="4" fill="#5856D6" filter="url(#indigoGlow)">
                 <animateMotion
-                  dur={pipeState.extractToReconcile === "hot" ? "1.3s" : "3.1s"}
+                  dur="1.3s"
                   repeatCount="indefinite"
                   path="M 282 346 C 365 346, 355 166, 438 166"
                 />
               </circle>
             )}
 
-            {pipeState.reconcileToGuardrail !== "idle" && (
+            {pipeState.reconcileToGuardrail === "hot" && (
               <circle r="3.5" fill="#5856D6" filter="url(#indigoGlow)">
                 <animateMotion
-                  dur="2.1s"
+                  dur="1.1s"
                   repeatCount="indefinite"
                   path="M 560 210 L 560 288"
                 />
               </circle>
             )}
 
-            {pipeState.guardrailToAutopilot !== "idle" && (
+            {pipeState.guardrailToAutopilot === "hot" && (
               <circle r="4" fill="#5856D6" filter="url(#indigoGlow)">
                 <animateMotion
-                  dur={pipeState.guardrailToAutopilot === "hot" ? "1.2s" : "2.8s"}
+                  dur="1.2s"
                   repeatCount="indefinite"
                   path="M 682 338 C 760 338, 760 156, 838 156"
                 />
               </circle>
             )}
 
-            {pipeState.reconcileToBrief !== "idle" && (
+            {pipeState.reconcileToBrief === "hot" && (
               <circle r="3.5" fill="#5856D6" filter="url(#indigoGlow)">
                 <animateMotion
-                  dur="3.4s"
+                  dur="1.4s"
                   repeatCount="indefinite"
                   path="M 682 164 C 760 164, 760 334, 838 334"
                 />
               </circle>
             )}
 
-            {pipeState.closedLoopReturn !== "idle" && (
+            {pipeState.guardrailToBrief === "hot" && (
+              <circle r="3.5" fill="#5856D6" filter="url(#indigoGlow)">
+                <animateMotion
+                  dur="1.1s"
+                  repeatCount="indefinite"
+                  path="M 682 356 L 838 356"
+                />
+              </circle>
+            )}
+
+            {pipeState.closedLoopReturn === "hot" && (
               <circle r="4" fill="#34C759" filter="url(#indigoGlow)">
                 <animateMotion
-                  dur={pipeState.closedLoopReturn === "hot" ? "1.6s" : "3.8s"}
+                  dur="1.5s"
                   repeatCount="indefinite"
                   path="M 960 94 C 960 22, 560 22, 560 94"
                 />
