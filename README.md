@@ -4,9 +4,9 @@
 
 **Takt** is an **Autonomous Supply & Commercial Ground-Truth Engine** for discrete manufacturers. It reconciles nightly ERP exports, handwritten dock receiving scans, carrier trackers, and multilingual contracts/notices, then runs policy-governed bilingual email loops that project verified commitments back into ERP state—without hardcoding customer parts, suppliers, or schemas.
 
-<video controls preload="none" width="100%" src="docs/takt-demo.mp4" aria-label="Takt hackathon demo"></video>
+https://github.com/user-attachments/assets/0cff2b9f-c323-4cfa-9513-f419e0cb8145
 
-[![Watch the Takt hackathon demo (3:50)](docs/takt-demo.jpg)](https://raw.githubusercontent.com/OnlyChuds/takt-engine/main/docs/takt-demo.mp4)
+[Download the full-resolution demo](https://raw.githubusercontent.com/OnlyChuds/takt-engine/main/docs/takt-demo.mp4) (1080p MP4, 3:50)
 
 ---
 
