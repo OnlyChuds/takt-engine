@@ -425,17 +425,17 @@ async def generate_case_draft(
     if conversation_history:
         if same_recipient_in_thread:
             thread_rule = (
-                "\n8. This is a FOLLOW-UP REPLY in an active thread with the same recipient. "
+                "\n9. This is a FOLLOW-UP REPLY in an active thread with the same recipient. "
                 "Directly address every claim, question, or commitment in their latest inbound message, "
                 "quote verbatim contract clauses/evidence when refuting pushback, and use a 'Re: ' subject aligned with the thread."
             )
         else:
             thread_rule = (
-                "\n8. This is an ESCALATION / REDIRECTION to a new recipient on an existing thread. "
+                "\n9. This is an ESCALATION / REDIRECTION to a new recipient on an existing thread. "
                 "Briefly summarize what happened in prior messages (e.g., OOO/pushback/commitments) "
                 "and state the exact decision, sign-off, or action required from this new recipient."
             )
-    extra_rule_idx = 9 if thread_rule else 8
+    extra_rule_idx = 10 if thread_rule else 9
     extra_rule = f"\n{extra_rule_idx}. Additional user instruction: {instruction}" if instruction else ""
 
     prompt = f"""You are Takt's procurement & supply-chain action agent drafting an operational/commercial email.
@@ -449,7 +449,8 @@ Strict rules:
 4. Sign off appropriately on behalf of the case owner ({case["owner_name"] or "Procurement Team"}).
 5. NO-ATTACHMENT GUARDRAIL: Outbound emails are plain text with NO file attachments. Never write "attached", "please find attached", or "enclosed" — instead quote verbatim clauses/figures inline and cite the exact source filename or section.
 6. CLAUSE SCOPE VERIFICATION: Before invoking any contract clause (e.g., rush-order, LD, price-change), verify from the clause wording that it covers the specific material/category in this case and does not exclude it.
-7. MARKET INTELLIGENCE & SHOULD-COST: If `market_intelligence` contains relevant commodity cost benchmarks, export-control delays, or carrier congestion, cite them quantitatively as should-cost or logistics counter-arguments (e.g., comparing raw-material index moves against supplier price-hike claims).{thread_rule}{extra_rule}
+7. MARKET INTELLIGENCE & SHOULD-COST: If `market_intelligence` contains relevant commodity cost benchmarks, export-control delays, or carrier congestion, cite them quantitatively as should-cost or logistics counter-arguments (e.g., comparing raw-material index moves against supplier price-hike claims).
+8. SUPPLIER ATTRIBUTION GUARDRAIL: Check every evidence item's source supplier before drafting. Never blame or request an 8D/root-cause from the recipient supplier for a quality defect or receiving error belonging to a different supplier; if the recipient is an unaffected primary/alternate supplier, request only expedite or replacement capacity.{thread_rule}{extra_rule}
 
 Case Details:
 {json.dumps({
@@ -855,9 +856,77 @@ def _normalize_po_updates(raw_updates: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
+def _is_ooo_reply(subject: str, body: str, parsed_raw: dict[str, Any] | None = None) -> bool:
+    """Detect out-of-office / auto-reply responses from parsed metadata or email text."""
+    if parsed_raw and bool(parsed_raw.get("sender_out_of_office")):
+        return True
+    text = f"{subject or ''}\n{body or ''}"
+    return bool(
+        re.search(
+            r"\b(out of (?:the )?office|automatic reply|auto[- ]?reply|away from (?:the )?office|no access to email|abwesend|urlaub)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _resolve_redirect_target(
+    db: TaktDB,
+    sender_email: str,
+    is_ooo: bool,
+    redirect_hint: str | None,
+) -> tuple[str, str] | None:
+    """Resolve an escalation/redirection internal contact from contacts table."""
+    contacts = [
+        dict(r)
+        for r in db.conn.execute(
+            "SELECT name, role, email, department, site FROM contacts WHERE COALESCE(email, '') != '' AND LOWER(email) != LOWER(?)",
+            (sender_email,),
+        ).fetchall()
+    ]
+    if not contacts:
+        return None
+
+    if is_ooo:
+        for kw in ("head of procurement", "chief procurement officer", "vp supply chain", "procurement"):
+            for c in contacts:
+                if kw in str(c.get("role") or "").lower():
+                    return str(c["name"]), str(c["email"])
+        return None
+
+    hint = (redirect_hint or "").strip().lower()
+    if not hint:
+        return None
+
+    hint_tokens = {
+        t
+        for t in re.findall(r"[a-z0-9]{3,}", hint)
+        if t not in {"the", "and", "for", "team", "from", "with", "must", "please", "contact", "staff", "department"}
+    }
+    if {"receiving", "migo", "warehouse", "dock"} & hint_tokens:
+        hint_tokens.update({"plant", "manager"})
+    if {"qm", "aql", "quality"} & hint_tokens:
+        hint_tokens.update({"quality", "compliance"})
+
+    best_score = 0
+    best_contact: dict[str, Any] | None = None
+    for c in contacts:
+        hay = " ".join(
+            str(c.get(k) or "") for k in ("name", "role", "department", "site")
+        ).lower()
+        score = sum(1 for tok in hint_tokens if tok in hay)
+        if score > best_score:
+            best_score = score
+            best_contact = c
+
+    if best_contact and best_score >= 1:
+        return str(best_contact["name"]), str(best_contact["email"])
+    return None
+
+
 def _project_po_updates(
     db: TaktDB,
-    case: sqlite3.Row,
+    case: sqlite3.Row | dict[str, Any],
     parsed: dict[str, Any],
 ) -> None:
     """Project one or many PO/material date confirmations from a parsed reply into purchase_orders."""
@@ -890,22 +959,28 @@ def _project_po_updates(
                         db.conn.execute(
                             """
                             UPDATE purchase_orders
-                            SET note = TRIM(COALESCE(note, '') || ?)
+                            SET note = CASE
+                                WHEN INSTR(COALESCE(note, ''), ?) > 0 THEN COALESCE(note, '')
+                                ELSE TRIM(COALESCE(note, '') || ?)
+                            END
                             WHERE po_number = ? AND material_id = ?
                               AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
                             """,
-                            (note_suffix, po_no, mat_id),
+                            (note_suffix, note_suffix, po_no, mat_id),
                         )
                     else:
                         db.conn.execute(
                             """
                             UPDATE purchase_orders
                             SET promised_date = ?,
-                                note = TRIM(COALESCE(note, '') || ?)
+                                note = CASE
+                                    WHEN INSTR(COALESCE(note, ''), ?) > 0 THEN COALESCE(note, '')
+                                    ELSE TRIM(COALESCE(note, '') || ?)
+                                END
                             WHERE po_number = ? AND material_id = ?
                               AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
                             """,
-                            (conf_date, note_suffix, po_no, mat_id),
+                            (conf_date, note_suffix, note_suffix, po_no, mat_id),
                         )
                     continue
 
@@ -913,36 +988,70 @@ def _project_po_updates(
                 db.conn.execute(
                     """
                     UPDATE purchase_orders
-                    SET note = TRIM(COALESCE(note, '') || ?)
+                    SET note = CASE
+                        WHEN INSTR(COALESCE(note, ''), ?) > 0 THEN COALESCE(note, '')
+                        ELSE TRIM(COALESCE(note, '') || ?)
+                    END
                     WHERE po_number = ?
                       AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
                     """,
-                    (note_suffix, po_no),
+                    (note_suffix, note_suffix, po_no),
                 )
             else:
                 db.conn.execute(
                     """
                     UPDATE purchase_orders
                     SET promised_date = ?,
-                        note = TRIM(COALESCE(note, '') || ?)
+                        note = CASE
+                            WHEN INSTR(COALESCE(note, ''), ?) > 0 THEN COALESCE(note, '')
+                            ELSE TRIM(COALESCE(note, '') || ?)
+                        END
                     WHERE po_number = ?
                       AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
                     """,
-                    (conf_date, note_suffix, po_no),
+                    (conf_date, note_suffix, note_suffix, po_no),
                 )
         return
 
     fallback_date = str(parsed.get("new_promised_date") or "").strip()
-    if case["po_number"] and _ISO_DATE_RE.match(fallback_date):
+    case_po = case["po_number"] if isinstance(case, sqlite3.Row) else case.get("po_number")
+    if case_po and _ISO_DATE_RE.match(fallback_date):
+        note_suffix = f" | Reply confirmed: {summary_snip}"
         db.conn.execute(
             """
             UPDATE purchase_orders
             SET promised_date = ?,
-                note = TRIM(COALESCE(note, '') || ' | Reply confirmed: ' || ?)
+                note = CASE
+                    WHEN INSTR(COALESCE(note, ''), ?) > 0 THEN COALESCE(note, '')
+                    ELSE TRIM(COALESCE(note, '') || ?)
+                END
             WHERE po_number = ? AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
             """,
-            (fallback_date, summary_snip, case["po_number"]),
+            (fallback_date, note_suffix, note_suffix, case_po),
         )
+
+
+def replay_po_updates_from_threads(db: TaktDB) -> int:
+    """Re-apply confirmed PO updates from persisted inbound email_threads after ERP table reloads."""
+    rows = db.conn.execute(
+        """
+        SELECT t.case_id, t.parsed_update_json, c.po_number
+        FROM email_threads t
+        LEFT JOIN cases c ON c.case_id = t.case_id
+        WHERE t.direction = 'inbound' AND COALESCE(t.parsed_update_json, '') != ''
+        ORDER BY t.id ASC
+        """
+    ).fetchall()
+    before = db.conn.total_changes
+    with db.conn:
+        for r in rows:
+            parsed = _safe_json_loads(r["parsed_update_json"], {})
+            if not isinstance(parsed, dict):
+                continue
+            if not (parsed.get("po_updates") or parsed.get("new_promised_date")):
+                continue
+            _project_po_updates(db, {"po_number": r["po_number"]}, parsed)
+    return db.conn.total_changes - before
 
 
 async def poll_and_process_replies(
@@ -1040,12 +1149,16 @@ Return strictly valid JSON matching this schema:
   ],
   "shutdown_dates": "string describing shutdown/holiday dates" or null,
   "dispute_response": "string summarizing response to commercial/quality/internal escalation" or null,
+  "sender_out_of_office": true or false,
+  "redirect_to_role_or_person": "name or role of colleague/department sender directs us to contact" or null,
   "next_recommended_action": "concrete next step for buyer/system",
   "resolves_case": true or false
 }}
 """
         parsed_raw, _ = await gemini.generate_json(prompt, reasoning=False, temperature=0.0)
         po_updates = _normalize_po_updates(parsed_raw.get("po_updates"))
+        is_ooo = _is_ooo_reply(msg.get("subject", ""), msg.get("body", ""), parsed_raw)
+        redirect_hint = str(parsed_raw.get("redirect_to_role_or_person") or "").strip() or None
         parsed: dict[str, Any] = {
             "summary_en": str(parsed_raw.get("summary_en") or msg.get("subject") or "Reply received").strip(),
             "sentiment": str(parsed_raw.get("sentiment") or "cooperative").strip(),
@@ -1055,6 +1168,8 @@ Return strictly valid JSON matching this schema:
             "po_updates": po_updates,
             "shutdown_dates": parsed_raw.get("shutdown_dates"),
             "dispute_response": parsed_raw.get("dispute_response"),
+            "sender_out_of_office": is_ooo,
+            "redirect_to_role_or_person": redirect_hint,
             "next_recommended_action": str(
                 parsed_raw.get("next_recommended_action") or case["recommended_action"] or ""
             ).strip(),
@@ -1117,6 +1232,63 @@ Return strictly valid JSON matching this schema:
                 ),
             )
             _project_po_updates(db, case, parsed)
+
+        if internal_meta and from_addr not in supplier_emails and (
+            is_ooo or (parsed["sentiment"] == "pushback" and redirect_hint)
+        ):
+            target = _resolve_redirect_target(db, from_addr, is_ooo, redirect_hint)
+            if target:
+                target_name, target_email = target
+                other_cids: list[str] = []
+                with db.conn:
+                    if is_ooo:
+                        other_cids = [
+                            r["case_id"]
+                            for r in db.conn.execute(
+                                """
+                                SELECT case_id FROM cases
+                                WHERE LOWER(COALESCE(draft_to, '')) = LOWER(?)
+                                  AND case_id != ?
+                                  AND status IN ('open', 'awaiting_approval', 'reply_received', 'agent_sent', 'awaiting_reply')
+                                """,
+                                (from_addr, case_id),
+                            ).fetchall()
+                        ]
+                        db.conn.execute(
+                            """
+                            UPDATE cases
+                            SET draft_to = ?, owner_name = ?, owner_email = ?, updated_at = ?
+                            WHERE LOWER(COALESCE(draft_to, '')) = LOWER(?)
+                              AND status IN ('open', 'awaiting_approval', 'reply_received', 'agent_sent', 'awaiting_reply')
+                            """,
+                            (target_email, target_name, target_email, now, from_addr),
+                        )
+                    db.conn.execute(
+                        """
+                        UPDATE cases
+                        SET draft_to = ?, owner_name = ?, owner_email = ?, updated_at = ?
+                        WHERE case_id = ?
+                        """,
+                        (target_email, target_name, target_email, now, case_id),
+                    )
+                db.log_audit(
+                    case_id=case_id,
+                    actor="action_agent",
+                    action="auto_escalated_ooo" if is_ooo else "auto_redirected_recipient",
+                    details={
+                        "from": from_addr,
+                        "to": target_email,
+                        "to_name": target_name,
+                        "reason": "OOO auto-reply" if is_ooo else f"Redirected to {redirect_hint}",
+                    },
+                )
+                for ocid in other_cids:
+                    db.log_audit(
+                        case_id=ocid,
+                        actor="action_agent",
+                        action="auto_escalated_ooo",
+                        details={"from": from_addr, "to": target_email, "to_name": target_name, "reason": "Bulk OOO escalation"},
+                    )
 
         if msg_id:
             ignored_ids.add(msg_id)
