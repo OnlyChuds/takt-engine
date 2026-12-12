@@ -6,16 +6,32 @@
 
 ---
 
+## Live Pilot Scorecard (Verified Against `backend/data/takt.db`)
+
+| Metric | Verified Live Figure | Breakdown / Notes |
+|---|---|---|
+| **Synced & Extracted Corpus** | **`440`** portal files · **`114`** docs extracted (`0` errors) | `913` PO lines, `887` GRs, `20` SQLite tables, **`278`** Hybrid RAG chunks |
+| **Cases & Line-Stop Risk** | **`32`** total cases (`29` active + `3` resolved) | `13` `commercial_leakage`, `6` `erp_governance`, `7` `execution_gap`, `6` `line_stop_risk`; `4` distinct active at-risk parts (**`€970,808.32`** active line-stop exposure) |
+| **Autonomous Email Loop** | **`106`** live emails (`51` outbound / `55` inbound) | `5` languages (`en`, `de`, `zh`, `ko`, `pl`), **`18`** active threads, **`3`** resolved cases |
+| **Hard Cash + Stock Recovery** | **`€820,116.54`** (`€820.1k`) | Strict `price_drift:*` **`€624,937.49`** (`SUP-0029` `€373,703.85`, `SUP-0019` `€200,637.32`, `SUP-0011` `€50,596.32` 60d breach) + Net `ld_claim:*` **`€163,369.25`** (`SUP-0010` `€148,570.80` / `$161,490` across `40` lines, `SUP-0019` `€7,346.18` / `22` lines, `SUP-0029` `€6,265.74` / `14` lines, `SUP-0028` `€1,186.53` / `13` lines) + ERP/AQL stock adjustments **`€31,809.80`** (`scan_mismatch` `€15,840.00` + `aql_stock` `€15,969.80`) |
+| **2027 Sourcing Arbitrage** | **`€308,830.56/yr`** (`€308.8k/yr`) | `4` `sourcing_award:*` dual-source optimization opportunities |
+| **Combined Hard Year-1 Value** | **`€1,128,947.10`** (`€1.13M`) | `€820,116.54` hard recovery + `€308,830.56/yr` sourcing savings (**`€1,590,613`** / **`€1.59M`** gross upside including **`€461,666`** Boise post-window variance under audit) |
+| **Spend at Risk Governed** | **`€10,740,092.70`** | `SUP-0010` Hwaseong LTA renewal cliff (`€10,675,072.80/yr`) + `SUP-0018` Pune `4` blocked POs (`€65,019.90`) |
+| **Live Negotiated Concessions** | **`$60,000`** credit + **`€1.19k`** LD + **`-$9k`** tooling + hikes cut | Hwaseong: `$60,000` written goodwill credit, doubled `1%/wk` (`5%` cap) LD, `600k` H1 MCB reservation; Karton Nowak: 13-line `€1,190.73` (`€1,186.53`) LD accepted + `PO 4500318981` resolved; Dongguan: § 5.2 conceded, `+6%` PPS hike withdrawn, die-cast cut `+6% → +4.5%`, Dec 16 LD call; ProRotor: `63d` pre-Dec-31 lead time + `50/50` (`-$9,000`) tooling split; Boise: `DDP Hamburg → EXW Boise` SAP alignment |
+| **API & Test Verification** | **`21`** API routes · **`34/34`** tests passing | `test_unseen_sync.py`, `test_signature_guardrail.py`, `test_api_and_guardrails.py` |
+
+---
+
 ## What Takt Does & Why
 
 Industrial procurement teams operate across fractured realities: ERP tables lag behind physical dock receipts, scanned contracts hide penalty and price-lock clauses in multiple languages, and buyers lose days chasing Order Confirmations over email.
 
 Takt closes the gap between **what the ERP thinks** and **what physical & contractual ground truth proves**:
 
-1. **Line-Stop Prevention (`line_stop_risk`)** — Recomputes true days of stock cover from BOM demand, physical delivery-note corrections (e.g., handwritten quantity cross-outs), failed-AQL inspection lots, terminal discharge events, and supplier maintenance shutdown notices.
-2. **Governance & Stock Integrity (`erp_governance`)** — Flags expired conditional supplier releases, failed-AQL batches booked into unrestricted stock, and unordered deliveries posted to consumables.
+1. **Line-Stop Prevention (`line_stop_risk`)** — Recomputes true days of stock cover from BOM demand, physical delivery-note corrections (e.g., handwritten quantity cross-outs), failed-AQL inspection lots, terminal discharge events, supplier maintenance shutdown notices, and lead-time expansion notices (`lead_time_shock`).
+2. **Governance & Stock Integrity (`erp_governance`)** — Flags expired conditional supplier releases, failed-AQL batches booked into unrestricted stock, unordered deliveries posted to consumables, and open PO engineering revision mismatches (`ecn_compliance`).
 3. **Execution Gap Resolution (`execution_gap`)** — Detects missing Order Confirmations, slipped delivery dates on open POs, and stale logistics trackers lagging behind ERP/carrier status.
-4. **Commercial Leakage Recovery (`commercial_leakage`)** — Audits every PO against scanned/digital contract terms to surface uncollected Liquidated Damages, unauthorized/mid-year price hikes, Incoterm mismatches, overdue supplier notices, and expiring LTAs.
+4. **Commercial Leakage Recovery (`commercial_leakage`)** — Audits every PO against scanned/digital contract terms to surface uncollected Liquidated Damages, unauthorized/mid-year price hikes, Incoterm mismatches, overdue supplier notices, expiring LTAs, stealth redline regressions (`amendment_trap`), and dual-source allocation savings (`sourcing_award`).
 5. **Autonomous Closed-Loop Action** — Drafts and sends policy-governed bilingual supplier chases and internal tickets over real SMTP/IMAP email, parses incoming supplier replies, projects confirmed delivery dates back into `purchase_orders`, and updates live risk state.
 
 ---
@@ -32,8 +48,8 @@ Takt closes the gap between **what the ERP thinks** and **what physical & contra
 
 - **Extract-Once, Query-Fast:** Unstructured PDFs, handwritten receiving scans, XLSX schedules, and notices are extracted asynchronously once per file checksum via `extract_priority_documents` (`Semaphore(4)` concurrency). Subsequent pipeline re-runs skip unchanged documents (`extraction_status = 'done'`) and re-run deterministic reconciliation in **~0.38s**.
 - **Deterministic First, LLM Second:** Gemini models (`gemini-3.1-flash-lite`, `gemini-3-flash-preview`, `gemini-3.5-flash-lite`) are scoped to multimodal extraction, 768-dim embeddings (`gemini-embedding-001`), bilingual drafting, reply parsing, and brief synthesis. All stock cover math, BOM explosions, price deltas, and liquidated damages calculations execute deterministically in Python/SQL inside `backend/app/detect/detector.py`.
-- **Clara-Grade Verbatim Evidence:** Every detected case persists structured `evidence_json` records containing `source_file`, `locator`, `erp_value`, `doc_value`, `verbatim_quote` (preserved in the original document language), and `confidence`. The UI renders original scans (`<img>` with zoom/lightbox) and contracts/reports (`<iframe>`) inline via the path-traversal-guarded `/api/files/raw` endpoint, alongside a full `audit_log`.
-- **Policy-Driven Autonomy:** Seven configurable guardrails in the `policies` table (`routine_oa_chase`, `key_account_chase`, `price_dispute`, `ld_claim`, `rush_order`, `sap_correction`, `contract_renewal`) govern `auto_act` vs. `human_approve`, EUR thresholds, and enablement—editable live via `PATCH /api/policies/{policy_key}`.
+- **Clara-Grade Verbatim Evidence:** Every detected case persists structured `evidence_json` records containing `source_file`, `locator`, `erp_value`, `doc_value`, `verbatim_quote` (preserved in the original document language), and `confidence`. The UI renders original scans (`<img>` with zoom/lightbox), contracts/reports (`<iframe>`), and structured tabular/document files (`.csv`, `.xlsx`, `.docx`, `.json`) inline via the path-traversal-guarded `/api/files/raw` and `/api/files/preview` endpoints, alongside a full `audit_log`.
+- **Policy-Driven Autonomy:** Configurable guardrails in the `policies` table (`routine_oa_chase`, `key_account_chase`, `price_dispute`, `ld_claim`, `rush_order`, `sap_correction`, `contract_renewal`, etc.) govern `autonomy_mode` (`auto_act` vs. `human_approve`), `threshold_eur` caps, and enablement—editable live via `PATCH /api/policies/{policy_key}` and enforced prior to any outbound send.
 
 ---
 
@@ -61,9 +77,11 @@ Takt closes the gap between **what the ERP thinks** and **what physical & contra
 │       ├── comms/mail_client.py        # SMTP_SSL + IMAP4_SSL client with MIME header threading
 │       └── api/
 │           ├── main.py                 # FastAPI app, CORS, TaktDB lifespan management
-│           └── routes.py               # 18 REST, SSE (/api/events), onboarding, & raw file viewer endpoints
+│           └── routes.py               # 21 REST, SSE (/api/events), onboarding, & raw/preview file endpoints
 │   └── tests/
-│       └── test_unseen_sync.py         # Offline unseen-sync, checksum-gating, & auto-resolve unit tests
+│       ├── test_unseen_sync.py         # Offline unseen-sync, checksum-gating, & auto-resolve unit tests
+│       ├── test_signature_guardrail.py # Anti-impersonation, signature, & prompt-injection guardrail tests
+│       └── test_api_and_guardrails.py  # 21-route API, policy threshold, & /api/files/preview tests (34/34 total)
 ├── frontend/
 │   ├── package.json                    # Next.js 15, React 19, Tailwind CSS, lucide-react
 │   └── src/
@@ -87,6 +105,7 @@ Takt closes the gap between **what the ERP thinks** and **what physical & contra
 │   ├── architecture.svg                # Publication-grade 4-stage vector system diagram
 │   ├── CHALLENGE.md                    # Hackathon scope & constraints
 │   ├── INSIGHTS.md                     # Verified pilot data anomalies & stakeholder interview notes
+│   ├── PITCH_EMAIL_DISCOVERIES.md      # Verified negotiation dossier, launch film beats & GTM positioning
 │   ├── PLAN.md                         # Milestone execution log
 │   └── openapi.json                    # Supplier Portal API OpenAPI 3.1 specification
 ├── scripts/
@@ -169,7 +188,7 @@ Open `http://localhost:3000` (API docs available at `http://localhost:8000/docs`
 ### 6. Verification Commands
 
 ```bash
-# 1. Run unseen-data, checksum-gating, and auto-resolution unit tests
+# 1. Run full unit & guardrail test suite (34/34 passing)
 .venv/bin/python -m unittest discover -s backend/tests -v
 
 # 2. Verify cached pipeline execution & case detection counts

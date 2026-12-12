@@ -31,6 +31,7 @@ DRAFT_CONTRACT_RE = re.compile(
     re.IGNORECASE,
 )
 IMAGE_OR_PDF_EXTS = {".jpg", ".jpeg", ".png", ".pdf"}
+TABULAR_EXTS = {".csv", ".tsv", ".xlsx", ".xls"}
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -211,7 +212,11 @@ def _parse_number(val: Any) -> float | None:
             # US 1,234.56
             s = s.replace(",", "")
     elif has_comma:
-        if s.count(",") == 1:
+        if re.match(r"^[+-]?[1-9]\d{0,2}(,\d{3})+$", s):
+            # US comma-thousands: "10,000", "2,500", "1,234,567"
+            s = s.replace(",", "")
+        elif s.count(",") == 1:
+            # European decimal comma: "3,3300", "12,50", "0,125"
             s = s.replace(",", ".")
         else:
             s = s.replace(",", "")
@@ -380,6 +385,8 @@ def _upsert_synced_files(db: TaktDB, root: Path) -> list[tuple[str, str, str | N
             sha256 = _sha256_bytes(raw)
             size_bytes = len(raw)
             file_role, supplier_id = classify_file(rel_path)
+            if file_role == "other" and file_path.suffix.lower() in TABULAR_EXTS:
+                file_role = _infer_tabular_file_role(file_path)
             discovered.append((rel_path, file_role, supplier_id, file_path))
 
             if rel_path in existing and existing[rel_path] == (sha256, file_role):
@@ -412,6 +419,178 @@ def _upsert_synced_files(db: TaktDB, root: Path) -> list[tuple[str, str, str | N
                 )
 
     return discovered
+
+
+def _infer_role_from_headers(headers: set[str], is_xlsx: bool = False) -> str:
+    """Infer canonical table role from normalized column headers for unseen paths."""
+    if not headers:
+        return "other"
+    if ({"gr_number", "mblnr", "receipt_no"} & headers) or (
+        {"qty_received", "received_qty"} & headers and {"po_number", "ebeln", "po_no"} & headers
+    ):
+        return "erp_gr"
+    if (
+        ({"po_number", "ebeln", "po_no", "order_number"} & headers)
+        and ({"material_id", "matnr", "component_id", "quantity", "menge", "qty", "unit_price", "netpr", "price", "po_line", "ebelp"} & headers)
+        and not ({"shipment_id", "shipment"} & headers)
+    ):
+        return "erp_po"
+    if ({"material_id", "matnr", "component_id"} & headers) and (
+        {"snapshot_date", "safety_stock", "min_stock", "days_of_cover", "stock_qty", "batch", "charg", "lot"} & headers
+    ):
+        return "erp_stock"
+    if ({"shipment_id"} & headers) and (
+        {"carrier_id", "route_id", "dest_site", "origin", "destination", "material_ids"} & headers
+    ):
+        return "erp_shipments"
+    if ({"shipment", "shipment_id"} & headers) and (
+        {"container_awb", "container_ref", "supplier", "supplier_name", "pos", "po_numbers", "etd", "eta"} & headers
+    ):
+        return "logistics_tracker" if (is_xlsx or "shipment" in headers or "container_awb" in headers) else "erp_shipments"
+    if ("parent_id" in headers and "child_id" in headers) or (
+        ({"parent", "parent_id", "product_id"} & headers)
+        and ({"child", "child_id"} & headers)
+        and ({"qty_per", "quantity", "qty"} & headers)
+    ):
+        return "master_bom"
+    if ({"product_id", "fg_id"} & headers) and (
+        {"plan_weekly_units", "weekly_plan", "weekly_units", "assembly_line", "std_cost_eur", "std_cost", "cost_eur", "product_line"} & headers
+    ):
+        return "master_products"
+    if ({"component_id", "material_id", "matnr"} & headers) and (
+        {"unit_price", "price", "netpr", "lead_time_days", "lead_time", "moq", "min_order_qty", "share", "allocation_share"} & headers
+    ):
+        return "supplier_components"
+    if ({"component_id", "material_id"} & headers) and (
+        {"uom", "abc_class", "drawing_rev", "critical", "is_critical", "description"} & headers
+    ):
+        return "master_components"
+    if ({"supplier_id", "lifnr"} & headers) or (
+        ({"name", "supplier_name"} & headers)
+        and ({"payment_terms", "incoterm", "inco_terms", "qualification_status", "qual_status", "contact_email", "preferred_language", "legal_name"} & headers)
+    ):
+        return "supplier_profile"
+    if (
+        ({"name", "full_name"} & headers)
+        and ({"role", "title"} & headers)
+        and ({"email", "mail", "department", "dept"} & headers)
+        and not ({"supplier_id", "carrier_id", "component_id", "product_id"} & headers)
+    ):
+        return "contacts"
+    return "other"
+
+
+def _infer_tabular_file_role(path: Path) -> str:
+    """Sniff headers of an unclassified CSV/TSV/XLSX file to infer its canonical role."""
+    ext = path.suffix.lower()
+    if ext in {".csv", ".tsv"}:
+        try:
+            text = _decode_text(path.read_bytes())
+        except OSError:
+            return "other"
+        if not text.strip():
+            return "other"
+        delim = "\t" if ext == ".tsv" else _sniff_delimiter(text)
+        reader = csv.reader(io.StringIO(text), delimiter=delim)
+        for row in reader:
+            cleaned = [c.strip() for c in row if c is not None and c.strip()]
+            if not cleaned:
+                continue
+            return _infer_role_from_headers({_norm_key(c) for c in cleaned}, is_xlsx=False)
+        return "other"
+
+    if ext in {".xlsx", ".xls"}:
+        try:
+            wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        except Exception:
+            return "other"
+        try:
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                for idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                    if idx > 10:
+                        break
+                    cells = [str(c).strip() if c is not None else "" for c in row]
+                    if sum(1 for c in cells if c) < 2:
+                        continue
+                    role = _infer_role_from_headers({_norm_key(c) for c in cells if c}, is_xlsx=True)
+                    if role != "other":
+                        return role
+        finally:
+            wb.close()
+    return "other"
+
+
+def _read_xlsx_rows(path: Path) -> list[dict[str, Any]]:
+    """Read rows from an XLSX workbook using the first recognized or non-empty header row."""
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    except Exception:
+        return []
+    results: list[dict[str, Any]] = []
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            rows_iter = ws.iter_rows(values_only=True)
+            headers: list[str] | None = None
+            header_row_idx = 0
+            fallback_headers: tuple[int, list[str]] | None = None
+            buffered_after_fallback: list[tuple[int, tuple[Any, ...]]] = []
+
+            for idx, row in enumerate(rows_iter, start=1):
+                cells = [str(c).strip() if c is not None else "" for c in row]
+                non_empty = [c for c in cells if c]
+                if len(non_empty) < 2:
+                    if fallback_headers is not None:
+                        buffered_after_fallback.append((idx, row))
+                    continue
+                if _infer_role_from_headers({_norm_key(c) for c in non_empty}, is_xlsx=True) != "other":
+                    headers = cells
+                    header_row_idx = idx
+                    break
+                if fallback_headers is None:
+                    fallback_headers = (idx, cells)
+                else:
+                    buffered_after_fallback.append((idx, row))
+                if idx >= 10:
+                    break
+
+            if headers is None and fallback_headers is not None:
+                header_row_idx, headers = fallback_headers
+                for idx, row in buffered_after_fallback:
+                    if not row or not any(v is not None and str(v).strip() != "" for v in row):
+                        continue
+                    rec: dict[str, Any] = {
+                        headers[i]: row[i] if i < len(row) else None
+                        for i in range(len(headers))
+                        if headers[i]
+                    }
+                    rec["_source_row"] = idx
+                    results.append(rec)
+
+            if not headers:
+                continue
+
+            for idx, row in enumerate(rows_iter, start=header_row_idx + 1):
+                if not row or not any(v is not None and str(v).strip() != "" for v in row):
+                    continue
+                rec = {
+                    headers[i]: row[i] if i < len(row) else None
+                    for i in range(len(headers))
+                    if headers[i]
+                }
+                rec["_source_row"] = idx
+                results.append(rec)
+    finally:
+        wb.close()
+    return results
+
+
+def _read_tabular_rows(path: Path) -> list[dict[str, Any]]:
+    ext = path.suffix.lower()
+    if ext in {".xlsx", ".xls"}:
+        return _read_xlsx_rows(path)
+    return _read_csv_rows(path)
 
 
 def _load_logistics_tracker_xlsx(path: Path) -> list[dict[str, Any]]:
@@ -480,7 +659,8 @@ def _reload_canonical_tables(
         # 1. suppliers
         supplier_currency: dict[str, str] = {}
         for rel_path, sup_id, abs_path in by_role.get("supplier_profile", []):
-            for row in _read_csv_rows(abs_path):
+            for row in _read_tabular_rows(abs_path):
+                row.pop("_source_row", None)
                 nr = _build_norm_row(row)
                 sid = _normalize_supplier_id(_pick_str(nr, ("supplier_id", "id", "lifnr"))) or sup_id
                 if not sid:
@@ -522,7 +702,8 @@ def _reload_canonical_tables(
 
         # 2. products
         for rel_path, _, abs_path in by_role.get("master_products", []):
-            for row in _read_csv_rows(abs_path):
+            for row in _read_tabular_rows(abs_path):
+                row.pop("_source_row", None)
                 nr = _build_norm_row(row)
                 pid = _pick_str(nr, ("product_id", "id", "fg_id"))
                 if not pid:
@@ -546,7 +727,8 @@ def _reload_canonical_tables(
 
         # 3. bom
         for rel_path, _, abs_path in by_role.get("master_bom", []):
-            for row in _read_csv_rows(abs_path):
+            for row in _read_tabular_rows(abs_path):
+                row.pop("_source_row", None)
                 nr = _build_norm_row(row)
                 parent_id = _pick_str(nr, ("parent_id", "product_id", "parent"))
                 child_id = _pick_str(nr, ("child_id", "component_id", "material_id", "child"))
@@ -572,7 +754,8 @@ def _reload_canonical_tables(
 
         # 4. components
         for rel_path, _, abs_path in by_role.get("master_components", []):
-            for row in _read_csv_rows(abs_path):
+            for row in _read_tabular_rows(abs_path):
+                row.pop("_source_row", None)
                 nr = _build_norm_row(row)
                 cid = _pick_str(nr, ("component_id", "material_id", "id"))
                 if not cid:
@@ -599,7 +782,8 @@ def _reload_canonical_tables(
 
         # 5. supplier_components
         for rel_path, sup_id, abs_path in by_role.get("supplier_components", []):
-            for row in _read_csv_rows(abs_path):
+            for row in _read_tabular_rows(abs_path):
+                row.pop("_source_row", None)
                 nr = _build_norm_row(row)
                 sid = _normalize_supplier_id(_pick_str(nr, ("supplier_id", "lifnr"))) or sup_id
                 cid = _pick_str(nr, ("component_id", "material_id", "matnr"))
@@ -630,7 +814,8 @@ def _reload_canonical_tables(
 
         # 6. purchase_orders
         for rel_path, _, abs_path in by_role.get("erp_po", []):
-            for idx, row in enumerate(_read_csv_rows(abs_path), start=2):
+            for idx, row in enumerate(_read_tabular_rows(abs_path), start=2):
+                src_row = int(row.pop("_source_row", idx))
                 nr = _build_norm_row(row)
                 po_num = _pick_str(nr, ("po_number", "ebeln", "po_no", "order_number"))
                 if not po_num:
@@ -666,18 +851,21 @@ def _reload_canonical_tables(
                         _pick_str(nr, ("incoterm", "inco1")),
                         _pick_str(nr, ("note", "notes", "remark")),
                         rel_path,
-                        idx,
+                        src_row,
                     ),
                 )
                 counts["purchase_orders"] += 1
 
         # 7. goods_receipts
         for rel_path, _, abs_path in by_role.get("erp_gr", []):
-            for idx, row in enumerate(_read_csv_rows(abs_path), start=2):
+            for idx, row in enumerate(_read_tabular_rows(abs_path), start=2):
+                src_row = int(row.pop("_source_row", idx))
                 nr = _build_norm_row(row)
                 gr_num = _pick_str(nr, ("gr_number", "mblnr", "receipt_no"))
                 if not gr_num:
                     continue
+                from_sap = "ebelp" in nr or "ebeln" in nr
+                po_line = _normalize_po_line(_pick_str(nr, ("po_line", "ebelp", "line", "line_no")), from_sap=from_sap)
                 db.conn.execute(
                     """
                     INSERT OR REPLACE INTO goods_receipts (
@@ -690,7 +878,7 @@ def _reload_canonical_tables(
                         gr_num,
                         _parse_date(_pick(nr, ("gr_date", "budat", "receipt_date"))),
                         _pick_str(nr, ("po_number", "ebeln")),
-                        _pick_str(nr, ("po_line", "ebelp")),
+                        po_line,
                         _normalize_supplier_id(_pick_str(nr, ("supplier_id", "lifnr"))),
                         _pick_str(nr, ("material_id", "matnr", "component_id")),
                         _pick_str(nr, ("plant", "werks", "site")),
@@ -700,14 +888,15 @@ def _reload_canonical_tables(
                         _pick_str(nr, ("inspector", "receiver")),
                         _pick_str(nr, ("remark", "note", "notes")),
                         rel_path,
-                        idx,
+                        src_row,
                     ),
                 )
                 counts["goods_receipts"] += 1
 
         # 8. stock_batches
         for rel_path, _, abs_path in by_role.get("erp_stock", []):
-            for idx, row in enumerate(_read_csv_rows(abs_path), start=2):
+            for idx, row in enumerate(_read_tabular_rows(abs_path), start=2):
+                src_row = int(row.pop("_source_row", idx))
                 nr = _build_norm_row(row)
                 mat_id = _pick_str(nr, ("material_id", "matnr", "component_id"))
                 if not mat_id:
@@ -730,14 +919,15 @@ def _reload_canonical_tables(
                         _parse_number(_pick(nr, ("days_of_cover", "doc"))),
                         _parse_date(_pick(nr, ("last_count", "count_date"))),
                         rel_path,
-                        idx,
+                        src_row,
                     ),
                 )
                 counts["stock_batches"] += 1
 
         # 9. shipments
         for rel_path, _, abs_path in by_role.get("erp_shipments", []):
-            for idx, row in enumerate(_read_csv_rows(abs_path), start=2):
+            for idx, row in enumerate(_read_tabular_rows(abs_path), start=2):
+                src_row = int(row.pop("_source_row", idx))
                 nr = _build_norm_row(row)
                 shp_id = _pick_str(nr, ("shipment_id", "id"))
                 if not shp_id:
@@ -769,7 +959,7 @@ def _reload_canonical_tables(
                         _pick_str(nr, ("updated_at",)),
                         _pick_str(nr, ("note", "notes")),
                         rel_path,
-                        idx,
+                        src_row,
                     ),
                 )
                 counts["shipments"] += 1
@@ -808,7 +998,8 @@ def _reload_canonical_tables(
 
         # 11. contacts
         for rel_path, _, abs_path in by_role.get("contacts", []):
-            for row in _read_csv_rows(abs_path):
+            for row in _read_tabular_rows(abs_path):
+                row.pop("_source_row", None)
                 nr = _build_norm_row(row)
                 name = _pick_str(nr, ("name", "full_name"))
                 role = _pick_str(nr, ("role", "title"))

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Inbox, Search, X } from "lucide-react";
+import { Check, ChevronDown, Inbox, Mail, Search, X } from "lucide-react";
 import { formatEur, formatNumber } from "@/lib/api";
 import type { CaseSummary } from "@/lib/types";
 
@@ -21,15 +21,15 @@ export interface PriorityQueueProps {
 const CATEGORY_TABS: Array<{ key: string; label: string }> = [
   { key: "all", label: "All" },
   { key: "line_stop_risk", label: "Line-Stop" },
-  { key: "erp_governance", label: "ERP" },
-  { key: "execution_gap", label: "Exec" },
+  { key: "erp_governance", label: "ERP Gov" },
+  { key: "execution_gap", label: "Execution" },
   { key: "commercial_leakage", label: "Leakage" },
 ];
 
 const STATUS_OPTIONS: Array<{ key: string; label: string }> = [
-  { key: "all", label: "All Status" },
-  { key: "active", label: "Active" },
-  { key: "open", label: "Open" },
+  { key: "all", label: "All" },
+  { key: "active", label: "In Negotiation" },
+  { key: "open", label: "Needs Action" },
   { key: "resolved", label: "Resolved" },
 ];
 
@@ -78,22 +78,22 @@ function severityDotClass(severity: string): string {
 function formatStatusLabel(status: string): {
   label: string;
   pillClass: string;
-} | null {
+} {
   const s = (status || "").toLowerCase();
   switch (s) {
     case "reply_received":
       return {
-        label: "Reply",
+        label: "Reply Received",
         pillClass: "bg-[#5856D6]/10 text-[#5856D6]",
       };
     case "agent_sent":
       return {
-        label: "Sent",
+        label: "Agent Sent",
         pillClass: "bg-black/[0.05] text-[#6E6E73]",
       };
     case "awaiting_approval":
       return {
-        label: "Awaiting",
+        label: "Awaiting Approval",
         pillClass: "bg-[#FF9500]/12 text-[#B25000]",
       };
     case "resolved":
@@ -112,7 +112,10 @@ function formatStatusLabel(status: string): {
         pillClass: "bg-black/[0.05] text-[#6E6E73]",
       };
     default:
-      return null;
+      return {
+        label: "Needs Action",
+        pillClass: "bg-[#FF9500]/10 text-[#B25000]",
+      };
   }
 }
 
@@ -130,6 +133,7 @@ export function PriorityQueue({
 }: PriorityQueueProps) {
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const statusMenuRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!statusMenuOpen) return;
@@ -153,8 +157,7 @@ export function PriorityQueue({
   }, [statusMenuOpen]);
 
   const activeStatusLabel =
-    STATUS_OPTIONS.find((opt) => opt.key === statusFilter)?.label ||
-    "All Status";
+    STATUS_OPTIONS.find((opt) => opt.key === statusFilter)?.label || "All";
 
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = { all: 0 };
@@ -258,8 +261,8 @@ export function PriorityQueue({
           )}
         </div>
 
-        {/* Category Chips — single clean row, zero clipping */}
-        <div className="flex flex-nowrap items-center justify-between gap-1">
+        {/* Category Chips — wraps cleanly at narrower desktop widths */}
+        <div className="flex flex-wrap gap-1.5">
           {CATEGORY_TABS.map((tab) => {
             const active = typeFilter === tab.key;
             const count = categoryCounts[tab.key] ?? 0;
@@ -293,6 +296,7 @@ export function PriorityQueue({
 
       {/* Symmetrical List Rows */}
       <div
+        ref={listRef}
         role="listbox"
         aria-label="Priority cases"
         className="flex-1 overflow-y-auto divide-y divide-black/[0.05]"
@@ -342,6 +346,7 @@ export function PriorityQueue({
             return (
               <button
                 key={item.case_id}
+                data-case-id={item.case_id}
                 type="button"
                 role="option"
                 aria-selected={selected}
@@ -350,16 +355,28 @@ export function PriorityQueue({
                 onKeyDown={(e) => {
                   if (e.key === "ArrowDown" && idx < filteredCases.length - 1) {
                     e.preventDefault();
-                    onSelectCase(filteredCases[idx + 1].case_id);
+                    const nextId = filteredCases[idx + 1].case_id;
+                    onSelectCase(nextId);
+                    listRef.current
+                      ?.querySelector<HTMLButtonElement>(
+                        `[data-case-id="${CSS.escape(nextId)}"]`
+                      )
+                      ?.focus();
                   } else if (e.key === "ArrowUp" && idx > 0) {
                     e.preventDefault();
-                    onSelectCase(filteredCases[idx - 1].case_id);
+                    const prevId = filteredCases[idx - 1].case_id;
+                    onSelectCase(prevId);
+                    listRef.current
+                      ?.querySelector<HTMLButtonElement>(
+                        `[data-case-id="${CSS.escape(prevId)}"]`
+                      )
+                      ?.focus();
                   }
                 }}
-                className={`w-full px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#5856D6]/40 ${
+                className={`relative w-full border-l-2 px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#5856D6]/40 ${
                   selected
-                    ? "bg-[#5856D6]/[0.075]"
-                    : "bg-white hover:bg-[#F5F5F7]/60"
+                    ? "border-l-[#5856D6] bg-[#5856D6]/[0.075]"
+                    : "border-l-transparent bg-white hover:bg-[#F5F5F7]/60"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -378,22 +395,31 @@ export function PriorityQueue({
                       {subjectLabel}
                     </span>
                   </div>
-                  {statusInfo && (
-                    <span
-                      className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-medium ${statusInfo.pillClass}`}
-                    >
-                      {statusInfo.label}
-                    </span>
-                  )}
+                  <span
+                    className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-medium ${statusInfo.pillClass}`}
+                  >
+                    {statusInfo.label}
+                  </span>
                 </div>
 
                 <h3 className="mt-1 line-clamp-2 font-display text-[14px] font-semibold leading-snug tracking-[-0.015em] text-[#1D1D1F]">
                   {item.title}
                 </h3>
 
-                <div className="mt-1 truncate font-mono text-[11px] tabular-nums text-[#6E6E73]">
-                  {impactText}
-                  {coverSnippet}
+                <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                  <span className="truncate">
+                    {impactText}
+                    {coverSnippet}
+                  </span>
+                  {(item.thread_count ?? 0) > 0 && (
+                    <span
+                      title={`${item.thread_count} thread message(s)`}
+                      className="inline-flex shrink-0 items-center gap-1 rounded bg-[#5856D6]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#5856D6]"
+                    >
+                      <Mail className="h-2.5 w-2.5" />
+                      {item.thread_count}
+                    </span>
+                  )}
                 </div>
               </button>
             );

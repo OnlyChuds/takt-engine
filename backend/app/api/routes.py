@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import imaplib
 import inspect
+import io
 import json
 import logging
 import mimetypes
 import os
+import re
+import smtplib
 import sqlite3
+import zipfile
 from datetime import date
 from pathlib import Path
 from typing import Any, AsyncIterator
+from xml.etree import ElementTree as ET
 
+import httpx
+import openpyxl
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -23,6 +32,7 @@ from backend.app.extract.doc_extractor import extract_priority_documents
 from backend.app.extract.gemini_client import GeminiClient
 from backend.app.store.db import DEFAULT_DB_PATH, TaktDB, utc_now_iso
 from backend.app.store.events import event_bus
+from backend.app.store.metrics import compute_portfolio_metrics
 from backend.app.sync.portal_sync import sync_from_portal
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -35,10 +45,12 @@ MEDIA_TYPE_MAP: dict[str, str] = {
     ".gif": "image/gif",
     ".webp": "image/webp",
     ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
     ".md": "text/markdown",
     ".txt": "text/plain",
     ".json": "application/json",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
 router = APIRouter()
@@ -209,6 +221,25 @@ def _import_brief_agent() -> Any:
     return brief_agent
 
 
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _raise_endpoint_http_error(exc: Exception) -> None:
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(exc, (httpx.HTTPError, smtplib.SMTPException, imaplib.IMAP4.error)):
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if isinstance(exc, RuntimeError):
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    raise exc
+
+
 # ---------------------------------------------------------------------------
 # Pydantic Request Schemas
 # ---------------------------------------------------------------------------
@@ -279,42 +310,17 @@ async def health(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
 
 @router.get("/dashboard")
 async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
-    snap_row = db.conn.execute("SELECT MAX(snapshot_date) AS max_d FROM stock_batches").fetchone()
-    as_of_date = (snap_row["max_d"] if snap_row and snap_row["max_d"] else None) or date.today().isoformat()
+    metrics = compute_portfolio_metrics(db)
+    as_of_date = metrics["as_of_date"]
 
     case_rows = [dict(r) for r in db.conn.execute("SELECT * FROM cases").fetchall()]
-    total_cases = len(case_rows)
-    at_risk_parts = sum(1 for c in case_rows if c.get("case_type") == "line_stop_risk")
+    total_cases = metrics["total_cases"]
+    at_risk_parts = metrics["at_risk_parts"]
 
     active_threads = sum(
         1 for c in case_rows if c.get("status") in ("agent_sent", "reply_received")
     )
     total_thread_messages = int(db.conn.execute("SELECT COUNT(*) FROM email_threads").fetchone()[0])
-
-    recoverable_eur = round(
-        sum(
-            float(c.get("impact_eur") or 0.0)
-            for c in case_rows
-            if str(c.get("case_id") or "").startswith(("price_drift:", "ld_claim:", "scan_mismatch:", "aql_stock:"))
-        ),
-        2,
-    )
-    spend_at_risk_eur = round(
-        sum(
-            float(c.get("impact_eur") or 0.0)
-            for c in case_rows
-            if str(c.get("case_id") or "").startswith(("contract_cliff:", "governance_block:", "amendment_trap:"))
-        ),
-        2,
-    )
-    line_stop_exposure_eur = round(
-        sum(
-            float(c.get("impact_eur") or 0.0)
-            for c in case_rows
-            if c.get("case_type") == "line_stop_risk"
-        ),
-        2,
-    )
 
     by_type: dict[str, int] = {}
     by_severity: dict[str, int] = {}
@@ -329,7 +335,11 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         by_severity[sev] = by_severity.get(sev, 0) + 1
         by_status[st] = by_status.get(st, 0) + 1
 
-        if ctype == "line_stop_risk" and c.get("material_id"):
+        if (
+            ctype == "line_stop_risk"
+            and c.get("material_id")
+            and st.strip().lower() not in ("resolved", "dismissed")
+        ):
             mat = str(c["material_id"])
             cov_true = c.get("days_of_cover_true")
             prev = line_stop_by_mat.get(mat)
@@ -485,9 +495,13 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         "at_risk_parts": at_risk_parts,
         "active_threads": active_threads,
         "total_thread_messages": total_thread_messages,
-        "recoverable_eur": recoverable_eur,
-        "spend_at_risk_eur": spend_at_risk_eur,
-        "line_stop_exposure_eur": line_stop_exposure_eur,
+        "recoverable_eur": metrics["recoverable_eur"],
+        "spend_at_risk_eur": metrics["spend_at_risk_eur"],
+        "line_stop_exposure_eur": metrics["line_stop_exposure_eur"],
+        "sourcing_savings_eur": metrics["sourcing_savings_eur"],
+        "price_drift_eur": metrics["price_drift_eur"],
+        "ld_claim_eur": metrics["ld_claim_eur"],
+        "stock_correction_eur": metrics["stock_correction_eur"],
         "agent_performance": agent_performance,
         "by_type": by_type,
         "by_severity": by_severity,
@@ -557,26 +571,32 @@ async def generate_draft(
     db: TaktDB = Depends(get_db),
     db_lock: asyncio.Lock = Depends(get_db_lock),
 ) -> dict[str, Any]:
-    exists = db.conn.execute("SELECT 1 FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+    async with db_lock:
+        exists = db.conn.execute("SELECT 1 FROM cases WHERE case_id = ?", (case_id,)).fetchone()
     if not exists:
         raise HTTPException(status_code=404, detail=f"Case not found: {case_id}")
 
     agent = _import_action_agent()
-    gemini = get_gemini()
     try:
-        async with db_lock:
-            await _maybe_await(
-                agent.generate_case_draft(
-                    db,
-                    gemini,
-                    case_id,
-                    instruction=payload.instruction,
-                    draft_to=payload.draft_to,
-                )
+        gemini = get_gemini()
+        kwargs: dict[str, Any] = {
+            "instruction": payload.instruction,
+            "draft_to": payload.draft_to,
+        }
+        if _supports_kwarg(agent.generate_case_draft, "db_lock"):
+            kwargs["db_lock"] = db_lock
+        await _maybe_await(
+            agent.generate_case_draft(
+                db,
+                gemini,
+                case_id,
+                **kwargs,
             )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _get_case_detail(db, case_id)
+        )
+    except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+        _raise_endpoint_http_error(exc)
+    async with db_lock:
+        return _get_case_detail(db, case_id)
 
 
 @router.post("/cases/{case_id:path}/approve")
@@ -586,32 +606,39 @@ async def approve_case(
     db: TaktDB = Depends(get_db),
     db_lock: asyncio.Lock = Depends(get_db_lock),
 ) -> dict[str, Any]:
-    exists = db.conn.execute("SELECT 1 FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+    async with db_lock:
+        exists = db.conn.execute("SELECT 1 FROM cases WHERE case_id = ?", (case_id,)).fetchone()
     if not exists:
         raise HTTPException(status_code=404, detail=f"Case not found: {case_id}")
 
     agent = _import_action_agent()
     mail = get_mail()
-    gemini = get_gemini()
+    result: Any = None
     try:
-        async with db_lock:
-            result = await _maybe_await(
-                agent.approve_and_send_case(
-                    db,
-                    mail,
-                    gemini,
-                    case_id,
-                    actor=payload.actor,
-                    draft_to=payload.draft_to,
-                    draft_subject=payload.draft_subject,
-                    draft_body=payload.draft_body,
-                    use_llm_draft=payload.use_llm_draft,
-                    send_email=payload.send_email,
-                )
+        gemini = get_gemini()
+        kwargs: dict[str, Any] = {
+            "actor": payload.actor,
+            "draft_to": payload.draft_to,
+            "draft_subject": payload.draft_subject,
+            "draft_body": payload.draft_body,
+            "use_llm_draft": payload.use_llm_draft,
+            "send_email": payload.send_email,
+        }
+        if _supports_kwarg(agent.approve_and_send_case, "db_lock"):
+            kwargs["db_lock"] = db_lock
+        result = await _maybe_await(
+            agent.approve_and_send_case(
+                db,
+                mail,
+                gemini,
+                case_id,
+                **kwargs,
             )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    detail = _get_case_detail(db, case_id)
+        )
+    except (ValueError, RuntimeError, httpx.HTTPError, smtplib.SMTPException) as exc:
+        _raise_endpoint_http_error(exc)
+    async with db_lock:
+        detail = _get_case_detail(db, case_id)
     if isinstance(result, dict):
         return {**result, "case": detail}
     return {"result": result, "case": detail}
@@ -624,33 +651,33 @@ async def update_case_status(
     db: TaktDB = Depends(get_db),
     db_lock: asyncio.Lock = Depends(get_db_lock),
 ) -> dict[str, Any]:
-    row = db.conn.execute("SELECT status FROM cases WHERE case_id = ?", (case_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail=f"Case not found: {case_id}")
-
-    old_status = row["status"]
     new_status = payload.status.strip()
     if not new_status:
         raise HTTPException(status_code=400, detail="Status must not be empty")
 
     now = utc_now_iso()
     async with db_lock:
+        row = db.conn.execute("SELECT status FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Case not found: {case_id}")
+        old_status = row["status"]
         with db.conn:
             db.conn.execute(
                 "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ?",
                 (new_status, now, case_id),
             )
+        db.log_audit(
+            case_id=case_id,
+            actor=payload.actor,
+            action="case_status_changed",
+            details={
+                "old_status": old_status,
+                "new_status": new_status,
+                "note": payload.note,
+            },
+        )
+        detail = _get_case_detail(db, case_id)
 
-    db.log_audit(
-        case_id=case_id,
-        actor=payload.actor,
-        action="case_status_changed",
-        details={
-            "old_status": old_status,
-            "new_status": new_status,
-            "note": payload.note,
-        },
-    )
     event_bus.publish(
         "case_status_changed",
         {
@@ -661,7 +688,7 @@ async def update_case_status(
             "note": payload.note,
         },
     )
-    return _get_case_detail(db, case_id)
+    return detail
 
 
 @router.get("/cases/{case_id:path}")
@@ -703,59 +730,43 @@ async def set_autopilot_status(
 
 @router.post("/agents/run-autopilot")
 async def run_autopilot(
-    request: Request,
     payload: AutopilotRequest = Body(default_factory=AutopilotRequest),
     db: TaktDB = Depends(get_db),
-    db_lock: asyncio.Lock = Depends(get_autopilot_lock),
+    autopilot_lock: asyncio.Lock = Depends(get_autopilot_lock),
+    db_lock: asyncio.Lock = Depends(get_db_lock),
 ) -> dict[str, Any]:
+    if not payload.dry_run and autopilot_lock.locked():
+        return {
+            "eligible": 0,
+            "processed": [],
+            "dry_run": False,
+            "queued": False,
+            "already_running": True,
+            "message": "Autopilot cycle is already running — live updates will stream via SSE",
+        }
+
     agent = _import_action_agent()
     mail = get_mail()
-    gemini = get_gemini()
-    if payload.dry_run:
-        async with db_lock:
+    try:
+        gemini = get_gemini()
+        kwargs: dict[str, Any] = {
+            "dry_run": payload.dry_run,
+            "limit": payload.limit,
+        }
+        if _supports_kwarg(agent.run_autonomous_chases, "db_lock"):
+            kwargs["db_lock"] = db_lock
+        async with autopilot_lock:
             result = await _maybe_await(
                 agent.run_autonomous_chases(
                     db,
                     mail,
                     gemini,
-                    dry_run=True,
-                    limit=payload.limit,
+                    **kwargs,
                 )
             )
-        return result if isinstance(result, dict) else {"result": result}
-
-    already_running = db_lock.locked()
-    wake_event: asyncio.Event | None = getattr(request.app.state, "autopilot_wake", None)
-    if wake_event is not None:
-        if not already_running:
-            wake_event.set()
-    elif not already_running:
-        async def _run_once() -> None:
-            async with db_lock:
-                await _maybe_await(
-                    agent.run_autonomous_chases(
-                        db,
-                        mail,
-                        gemini,
-                        dry_run=False,
-                        limit=payload.limit,
-                    )
-                )
-
-        asyncio.create_task(_run_once())
-
-    return {
-        "eligible": 0,
-        "processed": [],
-        "dry_run": False,
-        "queued": True,
-        "already_running": already_running,
-        "message": (
-            "Autopilot cycle is already running — live updates will stream via SSE"
-            if already_running
-            else "Autopilot triggered in background — live updates will stream via SSE"
-        ),
-    }
+    except (ValueError, RuntimeError, httpx.HTTPError, smtplib.SMTPException) as exc:
+        _raise_endpoint_http_error(exc)
+    return result if isinstance(result, dict) else {"result": result}
 
 
 @router.post("/mail/poll")
@@ -765,16 +776,19 @@ async def poll_mail(
 ) -> dict[str, Any]:
     agent = _import_action_agent()
     mail = get_mail()
-    gemini = get_gemini()
-    result = await _maybe_await(
-        agent.poll_and_process_replies(
-            db,
-            mail,
-            gemini,
-            data_dir=str(get_data_dir()),
-            db_lock=db_lock,
+    try:
+        gemini = get_gemini()
+        result = await _maybe_await(
+            agent.poll_and_process_replies(
+                db,
+                mail,
+                gemini,
+                data_dir=str(get_data_dir()),
+                db_lock=db_lock,
+            )
         )
-    )
+    except (ValueError, RuntimeError, httpx.HTTPError, imaplib.IMAP4.error) as exc:
+        _raise_endpoint_http_error(exc)
     return result if isinstance(result, dict) else {"result": result}
 
 
@@ -785,19 +799,22 @@ async def trigger_sync(
     db_lock: asyncio.Lock = Depends(get_db_lock),
 ) -> dict[str, Any]:
     data_dir = get_data_dir()
-    async with db_lock:
-        sync_summary = await sync_from_portal(
-            db,
-            data_dir=data_dir,
-            fetch_remote=payload.fetch_remote,
-        )
+    try:
+        async with db_lock:
+            sync_summary = await sync_from_portal(
+                db,
+                data_dir=data_dir,
+                fetch_remote=payload.fetch_remote,
+            )
 
-        extract_summary: dict[str, Any] | None = None
-        if not payload.skip_extract:
-            gemini = get_gemini()
-            extract_summary = await extract_priority_documents(db, gemini, data_dir=data_dir)
+            extract_summary: dict[str, Any] | None = None
+            if not payload.skip_extract:
+                gemini = get_gemini()
+                extract_summary = await extract_priority_documents(db, gemini, data_dir=data_dir)
 
-        cases = run_detectors(db)
+            cases = run_detectors(db)
+    except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+        _raise_endpoint_http_error(exc)
     summary = {
         "sync": sync_summary,
         "extract": extract_summary,
@@ -811,13 +828,14 @@ async def trigger_sync(
 async def get_brief(
     refresh: bool = Query(default=False),
     db: TaktDB = Depends(get_db),
+    db_lock: asyncio.Lock = Depends(get_db_lock),
 ) -> dict[str, Any]:
     agent = _import_brief_agent()
-    gemini = get_gemini()
 
     # Stale-while-revalidate: serve cached brief instantly, regenerate in background.
     if not refresh and hasattr(agent, "read_cached_brief"):
-        cached, fresh = agent.read_cached_brief(db)
+        async with db_lock:
+            cached, fresh = agent.read_cached_brief(db)
         if cached is not None:
             if fresh:
                 return cached
@@ -826,8 +844,12 @@ async def get_brief(
 
                 async def _regen() -> None:
                     try:
+                        gemini_bg = get_gemini()
+                        bg_kwargs: dict[str, Any] = {"force_refresh": True}
+                        if _supports_kwarg(agent.generate_executive_brief, "db_lock"):
+                            bg_kwargs["db_lock"] = db_lock
                         await _maybe_await(
-                            agent.generate_executive_brief(db, gemini, force_refresh=True)
+                            agent.generate_executive_brief(db, gemini_bg, **bg_kwargs)
                         )
                         event_bus.publish("brief_generated", {"refresh": True, "regenerated": True})
                     except Exception:  # noqa: BLE001
@@ -838,9 +860,16 @@ async def get_brief(
                 asyncio.create_task(_regen())
             return {**cached, "refreshing": True}
 
-    result = await _maybe_await(
-        agent.generate_executive_brief(db, gemini, force_refresh=refresh)
-    )
+    try:
+        gemini = get_gemini()
+        fg_kwargs: dict[str, Any] = {"force_refresh": refresh}
+        if _supports_kwarg(agent.generate_executive_brief, "db_lock"):
+            fg_kwargs["db_lock"] = db_lock
+        result = await _maybe_await(
+            agent.generate_executive_brief(db, gemini, **fg_kwargs)
+        )
+    except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+        _raise_endpoint_http_error(exc)
     event_bus.publish(
         "brief_generated",
         {
@@ -862,65 +891,74 @@ async def patch_policy(
     policy_key: str,
     payload: PolicyPatchRequest,
     db: TaktDB = Depends(get_db),
+    db_lock: asyncio.Lock = Depends(get_db_lock),
 ) -> dict[str, Any]:
-    existing = db.conn.execute(
-        "SELECT * FROM policies WHERE policy_key = ?",
-        (policy_key,),
-    ).fetchone()
-    if not existing:
-        raise HTTPException(status_code=404, detail=f"Policy not found: {policy_key}")
+    if payload.autonomy_mode is not None:
+        candidate_mode = payload.autonomy_mode.strip()
+        if candidate_mode not in {"auto_act", "human_approve"}:
+            raise HTTPException(
+                status_code=400,
+                detail="autonomy_mode must be 'auto_act' or 'human_approve'",
+            )
+    if payload.threshold_eur is not None and float(payload.threshold_eur) < 0:
+        raise HTTPException(status_code=400, detail="threshold_eur must be >= 0")
 
-    old = dict(existing)
-    new_mode = (
-        payload.autonomy_mode.strip()
-        if payload.autonomy_mode is not None
-        else old["autonomy_mode"]
-    )
-    if not new_mode:
-        raise HTTPException(status_code=400, detail="autonomy_mode must not be empty")
+    async with db_lock:
+        existing = db.conn.execute(
+            "SELECT * FROM policies WHERE policy_key = ?",
+            (policy_key,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Policy not found: {policy_key}")
 
-    new_thresh = (
-        float(payload.threshold_eur)
-        if payload.threshold_eur is not None
-        else float(old["threshold_eur"])
-    )
-    if payload.enabled is not None:
-        new_enabled = 1 if bool(payload.enabled) else 0
-    else:
-        new_enabled = int(old["enabled"])
-
-    now = utc_now_iso()
-    with db.conn:
-        db.conn.execute(
-            """
-            UPDATE policies
-            SET autonomy_mode = ?, threshold_eur = ?, enabled = ?, updated_at = ?
-            WHERE policy_key = ?
-            """,
-            (new_mode, new_thresh, new_enabled, now, policy_key),
+        old = dict(existing)
+        new_mode = (
+            payload.autonomy_mode.strip()
+            if payload.autonomy_mode is not None
+            else old["autonomy_mode"]
         )
+        new_thresh = (
+            float(payload.threshold_eur)
+            if payload.threshold_eur is not None
+            else float(old["threshold_eur"])
+        )
+        if payload.enabled is not None:
+            new_enabled = 1 if bool(payload.enabled) else 0
+        else:
+            new_enabled = int(old["enabled"])
 
-    updated = dict(
-        db.conn.execute("SELECT * FROM policies WHERE policy_key = ?", (policy_key,)).fetchone()
-    )
-    db.log_audit(
-        case_id=None,
-        actor="User",
-        action="policy_updated",
-        details={
-            "policy_key": policy_key,
-            "old": {
-                "autonomy_mode": old["autonomy_mode"],
-                "threshold_eur": old["threshold_eur"],
-                "enabled": old["enabled"],
+        now = utc_now_iso()
+        with db.conn:
+            db.conn.execute(
+                """
+                UPDATE policies
+                SET autonomy_mode = ?, threshold_eur = ?, enabled = ?, updated_at = ?
+                WHERE policy_key = ?
+                """,
+                (new_mode, new_thresh, new_enabled, now, policy_key),
+            )
+
+        updated = dict(
+            db.conn.execute("SELECT * FROM policies WHERE policy_key = ?", (policy_key,)).fetchone()
+        )
+        db.log_audit(
+            case_id=None,
+            actor="User",
+            action="policy_updated",
+            details={
+                "policy_key": policy_key,
+                "old": {
+                    "autonomy_mode": old["autonomy_mode"],
+                    "threshold_eur": old["threshold_eur"],
+                    "enabled": old["enabled"],
+                },
+                "new": {
+                    "autonomy_mode": updated["autonomy_mode"],
+                    "threshold_eur": updated["threshold_eur"],
+                    "enabled": updated["enabled"],
+                },
             },
-            "new": {
-                "autonomy_mode": updated["autonomy_mode"],
-                "threshold_eur": updated["threshold_eur"],
-                "enabled": updated["enabled"],
-            },
-        },
-    )
+        )
     event_bus.publish("policy_updated", updated)
     return updated
 
@@ -949,10 +987,9 @@ async def search_documents(
     )
 
 
-@router.get("/files/raw")
-async def serve_raw_file(path: str = Query(..., min_length=1)) -> FileResponse:
+def _resolve_data_file(path: str) -> tuple[str, Path]:
     raw = path.strip()
-    if not raw or "\x00" in raw:
+    if not raw or "\x00" in raw or raw.lower().startswith("email:"):
         raise HTTPException(status_code=400, detail="Invalid file path")
 
     normalized = raw.replace("\\", "/")
@@ -972,7 +1009,114 @@ async def serve_raw_file(path: str = Query(..., min_length=1)) -> FileResponse:
         raise HTTPException(status_code=400, detail="Path resolves outside data directory")
     if not candidate.exists() or not candidate.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {normalized}")
+    return normalized, candidate
 
+
+def _parse_locator_row(locator: str | None) -> int | None:
+    if not locator:
+        return None
+    m = re.search(r"\brow\s*(\d+)\b", locator, flags=re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        val = int(m.group(1))
+        return val if val >= 1 else None
+    except ValueError:
+        return None
+
+
+def _sniff_csv_delim(text: str) -> str:
+    header = text.splitlines()[0] if text.splitlines() else ""
+    try:
+        dialect = csv.Sniffer().sniff(header, delimiters=",;\t")
+        if dialect.delimiter in (",", ";", "\t"):
+            return dialect.delimiter
+    except csv.Error:
+        pass
+    return ";" if header.count(";") > header.count(",") else ","
+
+
+def _slice_table_preview(
+    headers: list[str],
+    rows_with_num: list[tuple[int, list[Any]]],
+    target_file_row: int | None,
+    max_rows: int = 25,
+) -> dict[str, Any]:
+    total_rows = len(rows_with_num)
+    target_idx: int | None = None
+    if target_file_row is not None and total_rows > 0:
+        for idx, (file_row, _vals) in enumerate(rows_with_num):
+            if file_row == target_file_row:
+                target_idx = idx
+                break
+        if target_idx is None and target_file_row >= 2:
+            fallback_idx = target_file_row - 2
+            if 0 <= fallback_idx < total_rows:
+                target_idx = fallback_idx
+
+    if target_idx is not None:
+        start = max(0, target_idx - max_rows // 2)
+        end = min(total_rows, start + max_rows)
+        if end - start < max_rows:
+            start = max(0, end - max_rows)
+        sliced = [vals for _rnum, vals in rows_with_num[start:end]]
+        highlighted_row: int | None = target_idx - start
+    else:
+        sliced = [vals for _rnum, vals in rows_with_num[:max_rows]]
+        highlighted_row = None
+
+    return {
+        "kind": "table",
+        "headers": headers,
+        "rows": sliced,
+        "total_rows": total_rows,
+        "highlighted_row": highlighted_row,
+        "truncated": total_rows > len(sliced),
+    }
+
+
+def _preview_docx(candidate: Path) -> dict[str, Any]:
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        with zipfile.ZipFile(candidate, "r") as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to parse DOCX file: {exc}") from exc
+
+    body = root.find(f"{w_ns}body")
+    paragraphs: list[str] = []
+    tables: list[list[list[str]]] = []
+    if body is not None:
+        for child in body:
+            if child.tag == f"{w_ns}p":
+                txt = "".join(t.text or "" for t in child.iter(f"{w_ns}t")).strip()
+                if txt:
+                    paragraphs.append(txt)
+            elif child.tag == f"{w_ns}tbl":
+                tbl_rows: list[list[str]] = []
+                for tr in child.findall(f"{w_ns}tr"):
+                    row_cells: list[str] = []
+                    for tc in tr.findall(f"{w_ns}tc"):
+                        cell_parts = [
+                            "".join(t.text or "" for t in p.iter(f"{w_ns}t")).strip()
+                            for p in tc.findall(f"{w_ns}p")
+                        ]
+                        row_cells.append(" ".join(p for p in cell_parts if p))
+                    if any(row_cells):
+                        tbl_rows.append(row_cells)
+                if tbl_rows:
+                    tables.append(tbl_rows)
+    return {
+        "kind": "document",
+        "paragraphs": paragraphs,
+        "tables": tables,
+    }
+
+
+@router.get("/files/raw")
+async def serve_raw_file(path: str = Query(..., min_length=1)) -> FileResponse:
+    _, candidate = _resolve_data_file(path)
     ext = candidate.suffix.lower()
     media_type = MEDIA_TYPE_MAP.get(ext) or mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
     return FileResponse(
@@ -980,6 +1124,79 @@ async def serve_raw_file(path: str = Query(..., min_length=1)) -> FileResponse:
         media_type=media_type,
         headers={"Content-Disposition": f'inline; filename="{candidate.name}"'},
     )
+
+
+@router.get("/files/preview")
+async def preview_file(
+    path: str = Query(..., min_length=1),
+    locator: str | None = Query(default=None),
+) -> dict[str, Any]:
+    normalized, candidate = _resolve_data_file(path)
+    ext = candidate.suffix.lower()
+    target_row = _parse_locator_row(locator)
+
+    if ext in (".csv", ".tsv"):
+        text = candidate.read_bytes().decode("utf-8-sig", errors="replace")
+        delim = "\t" if ext == ".tsv" else _sniff_csv_delim(text)
+        reader = csv.reader(io.StringIO(text), delimiter=delim)
+        all_rows = list(reader)
+        headers = [str(c).strip() for c in all_rows[0]] if all_rows else []
+        data_rows: list[tuple[int, list[Any]]] = []
+        for idx, r in enumerate(all_rows[1:], start=2):
+            if any(str(c).strip() for c in r):
+                padded = [str(r[i]).strip() if i < len(r) else "" for i in range(max(len(headers), len(r)))]
+                data_rows.append((idx, padded))
+        return {"path": normalized, **_slice_table_preview(headers, data_rows, target_row)}
+
+    if ext in (".xlsx", ".xls"):
+        try:
+            wb = openpyxl.load_workbook(candidate, data_only=True, read_only=True)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=415,
+                detail=f"Spreadsheet preview unsupported for {candidate.name}: {exc}",
+            ) from exc
+        try:
+            ws = wb[wb.sheetnames[0]]
+            headers = []
+            header_row_idx = 0
+            data_rows_xl: list[tuple[int, list[Any]]] = []
+            for idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                cells = [
+                    cell.isoformat()[:10] if hasattr(cell, "isoformat") else (str(cell).strip() if cell is not None else "")
+                    for cell in row
+                ]
+                if not any(cells):
+                    continue
+                if not headers:
+                    headers = cells
+                    header_row_idx = idx
+                elif idx > header_row_idx:
+                    data_rows_xl.append((idx, [cells[i] if i < len(cells) else "" for i in range(len(headers))]))
+        finally:
+            wb.close()
+        return {"path": normalized, **_slice_table_preview(headers, data_rows_xl, target_row)}
+
+    if ext == ".json":
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid JSON file: {exc}") from exc
+        return {"path": normalized, "kind": "json", "data": data}
+
+    if ext == ".docx":
+        return {"path": normalized, **_preview_docx(candidate)}
+
+    if ext in (".txt", ".md"):
+        text = candidate.read_bytes().decode("utf-8-sig", errors="replace")
+        return {
+            "path": normalized,
+            "kind": "text",
+            "text": text[:4000],
+            "truncated": len(text) > 4000,
+        }
+
+    raise HTTPException(status_code=415, detail=f"Preview not available for {ext}; use /api/files/raw")
 
 
 @router.get("/onboard")
@@ -992,6 +1209,7 @@ async def get_onboard_config(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
 async def save_onboard_config(
     payload: OnboardRequest,
     db: TaktDB = Depends(get_db),
+    db_lock: asyncio.Lock = Depends(get_db_lock),
 ) -> dict[str, Any]:
     existing = _read_workspace_config(db)
     now = utc_now_iso()
@@ -1000,49 +1218,84 @@ async def save_onboard_config(
         if payload.portal_token is not None
         else str(existing.get("portal_token") or "")
     )
+    portal_url_to_save = (
+        payload.portal_url.strip()
+        if payload.portal_url is not None
+        else str(existing.get("portal_url") or "")
+    )
+    mail_address_to_save = (
+        payload.mail_address.strip()
+        if payload.mail_address is not None
+        else str(existing.get("mail_address") or "")
+    )
+
+    if portal_url_to_save:
+        if not portal_url_to_save.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="portal_url must start with http:// or https://")
+        headers = {"Authorization": f"Bearer {token_to_save}"} if token_to_save else {}
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(f"{portal_url_to_save.rstrip('/')}/api/v1/files", headers=headers)
+                resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            status = 400 if exc.response.status_code in (400, 401, 403, 404) else 502
+            raise HTTPException(
+                status_code=status,
+                detail=f"Portal connectivity check failed (HTTP {exc.response.status_code})",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Unable to reach portal at {portal_url_to_save}: {exc}",
+            ) from exc
 
     config_data = {
         "company_name": payload.company_name.strip(),
-        "portal_url": (
-            payload.portal_url.strip()
-            if payload.portal_url is not None
-            else str(existing.get("portal_url") or "")
-        ),
+        "portal_url": portal_url_to_save,
         "portal_token": token_to_save,
-        "mail_address": (
-            payload.mail_address.strip()
-            if payload.mail_address is not None
-            else str(existing.get("mail_address") or "")
-        ),
+        "mail_address": mail_address_to_save,
         "updated_at": now,
     }
 
-    cfg_path = _workspace_config_path(db)
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(json.dumps(config_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    if portal_url_to_save:
+        os.environ["PORTAL_BASE_URL"] = portal_url_to_save
+    if token_to_save:
+        os.environ["PORTAL_TOKEN"] = token_to_save
 
-    db.log_audit(
-        case_id=None,
-        actor="User",
-        action="workspace_onboarded",
-        details={
-            "company_name": config_data["company_name"],
-            "portal_url": config_data["portal_url"],
-            "mail_address": config_data["mail_address"],
-            "has_portal_token": bool(token_to_save),
-            "trigger_sync": payload.trigger_sync,
-        },
-    )
+    async with db_lock:
+        cfg_path = _workspace_config_path(db)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(config_data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        db.log_audit(
+            case_id=None,
+            actor="User",
+            action="workspace_onboarded",
+            details={
+                "company_name": config_data["company_name"],
+                "portal_url": config_data["portal_url"],
+                "mail_address": config_data["mail_address"],
+                "has_portal_token": bool(token_to_save),
+                "trigger_sync": payload.trigger_sync,
+            },
+        )
 
     sync_result: dict[str, Any] | None = None
     if payload.trigger_sync:
-        fetch_remote = bool(config_data["portal_url"] and token_to_save)
-        if fetch_remote:
-            os.environ["PORTAL_BASE_URL"] = config_data["portal_url"]
-            os.environ["PORTAL_TOKEN"] = token_to_save
-        sync_result = await sync_from_portal(db, data_dir=get_data_dir(), fetch_remote=fetch_remote)
-        cases = run_detectors(db)
-        sync_result["cases_count"] = len(cases)
+        fetch_remote = bool(portal_url_to_save and token_to_save)
+        data_dir = get_data_dir()
+        try:
+            async with db_lock:
+                sync_result = await sync_from_portal(db, data_dir=data_dir, fetch_remote=fetch_remote)
+                extract_summary: dict[str, Any] | None = None
+                if (os.getenv("GEMINI_API_KEY") or "").strip():
+                    gemini = get_gemini()
+                    extract_summary = await extract_priority_documents(db, gemini, data_dir=data_dir)
+                cases = run_detectors(db)
+                sync_result["extract"] = extract_summary
+                sync_result["cases_count"] = len(cases)
+        except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+            _raise_endpoint_http_error(exc)
         event_bus.publish("sync_completed", sync_result)
 
     return {

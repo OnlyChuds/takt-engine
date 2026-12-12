@@ -73,12 +73,18 @@ export default function TaktCommandCenter() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const selectedCaseIdRef = useRef<string | null>(null);
+  const casesRef = useRef<CaseSummary[]>([]);
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
   const briefAttemptedRef = useRef<boolean>(false);
   const toastIdRef = useRef<number>(0);
 
   useEffect(() => {
     selectedCaseIdRef.current = selectedCaseId;
   }, [selectedCaseId]);
+
+  useEffect(() => {
+    casesRef.current = cases;
+  }, [cases]);
 
   const notify = useCallback(
     (kind: "success" | "error" | "info", message: string) => {
@@ -94,41 +100,50 @@ export default function TaktCommandCenter() {
     []
   );
 
-  const loadCoreData = useCallback(async () => {
-    try {
-      const [dashRes, casesRes, polRes, wsRes, autoRes] = await Promise.all([
-        fetchDashboard(),
-        fetchCases(),
-        fetchPolicies(),
-        fetchOnboard(),
-        fetchAutopilotStatus().catch(() => null),
-      ]);
-      setDashboard(dashRes);
-      setCases(casesRes);
-      setPolicies(polRes);
-      setWorkspace(wsRes);
-      if (autoRes !== null) {
-        setAutopilotEnabledState(autoRes.enabled);
-      }
+  const loadCoreData = useCallback(
+    async (options?: { resetSelection?: boolean }) => {
+      try {
+        const [dashRes, casesRes, polRes, wsRes, autoRes] = await Promise.all([
+          fetchDashboard(),
+          fetchCases(),
+          fetchPolicies(),
+          fetchOnboard(),
+          fetchAutopilotStatus().catch(() => null),
+        ]);
+        setDashboard(dashRes);
+        setCases(casesRes);
+        setPolicies(polRes);
+        setWorkspace(wsRes);
+        if (autoRes !== null) {
+          setAutopilotEnabledState(autoRes.enabled);
+        }
 
-      setSelectedCaseId((prev) => {
-        if (prev && casesRes.some((c) => c.case_id === prev)) return prev;
-        const prioritized =
-          casesRes.find(
-            (c) =>
-              c.status === "reply_received" || c.status === "agent_sent"
-          ) || casesRes[0];
-        return prioritized ? prioritized.case_id : null;
-      });
-    } catch (err) {
-      notify(
-        "error",
-        err instanceof Error ? err.message : "Failed to load Takt backend"
-      );
-    } finally {
-      setInitialLoading(false);
-    }
-  }, [notify]);
+        setSelectedCaseId((prev) => {
+          if (
+            !options?.resetSelection &&
+            prev &&
+            casesRes.some((c) => c.case_id === prev)
+          ) {
+            return prev;
+          }
+          const prioritized =
+            casesRes.find(
+              (c) =>
+                c.status === "reply_received" || c.status === "agent_sent"
+            ) || casesRes[0];
+          return prioritized ? prioritized.case_id : null;
+        });
+      } catch (err) {
+        notify(
+          "error",
+          err instanceof Error ? err.message : "Failed to load Takt backend"
+        );
+      } finally {
+        setInitialLoading(false);
+      }
+    },
+    [notify]
+  );
 
   const loadCaseDetail = useCallback(
     async (cid: string) => {
@@ -160,10 +175,10 @@ export default function TaktCommandCenter() {
         const msg =
           err instanceof Error
             ? err.message
-            : "Executive brief generation requires an active Gemini key in .env.";
+            : "Failed to generate executive brief";
         setBriefError(msg);
         if (refresh) {
-          notify("info", "Brief unavailable until Gemini API key is configured");
+          notify("error", msg);
         }
       } finally {
         setBriefLoading(false);
@@ -220,6 +235,10 @@ export default function TaktCommandCenter() {
 
     const unsubscribe = subscribeEvents(
       (evt: SseEvent) => {
+        const evtKey = String(evt.id ?? `${evt.type}:${evt.timestamp}`);
+        if (seenEventIdsRef.current.has(evtKey)) return;
+        seenEventIdsRef.current.add(evtKey);
+
         if (!initialDone) return;
         setRecentEvents((prev) => [evt, ...prev].slice(0, 25));
         if (evt.type === "autopilot_toggled" && typeof evt.payload?.enabled === "boolean") {
@@ -264,9 +283,13 @@ export default function TaktCommandCenter() {
           }, 350);
 
           if (evt.type === "email_reply_received") {
+            const matched =
+              typeof evtCid === "string"
+                ? casesRef.current.find((c) => c.case_id === evtCid)
+                : undefined;
             notify(
               "info",
-              `Inbound reply ingested for ${String(evtCid || "case")}`
+              `Inbound reply ingested for "${matched?.title || String(evtCid || "case")}"`
             );
           }
         }
@@ -375,6 +398,14 @@ export default function TaktCommandCenter() {
   };
 
   const hasAtRisk = Boolean(dashboard?.at_risk_parts && dashboard.at_risk_parts > 0);
+  const sourcingSavings = dashboard?.sourcing_savings_eur ?? 0;
+  const resolvedValue = dashboard?.agent_performance?.resolved_value_eur ?? 0;
+  const criticalCount = dashboard?.by_severity?.critical ?? 0;
+  const highCount = dashboard?.by_severity?.high ?? 0;
+  const commitmentsSecured =
+    dashboard?.agent_performance?.commitments_secured ?? 0;
+  const poSchedulesUpdated =
+    dashboard?.agent_performance?.po_schedules_updated ?? 0;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F5F5F9] text-[#1D1D1F]">
@@ -399,60 +430,112 @@ export default function TaktCommandCenter() {
       <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
         {activeTab === "inbox" && (
           <div className="mx-auto flex w-full max-w-[1440px] flex-1 min-h-0 flex-col gap-4 px-6 py-4">
-            {/* 4-Card KPI Strip */}
+            {/* Symmetrical 4-Card Clickable KPI Strip */}
             <div className="shrink-0 grid grid-cols-2 gap-4 sm:grid-cols-4">
-              <div className="apple-card px-5 py-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setTypeFilter("line_stop_risk");
+                  setStatusFilter("all");
+                }}
+                className={`apple-card px-5 py-3.5 text-left transition-all hover:border-[#5856D6]/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35 ${
+                  typeFilter === "line_stop_risk"
+                    ? "border-[#5856D6]/45 ring-1 ring-[#5856D6]/20"
+                    : ""
+                }`}
+              >
                 <div className="font-display text-[12px] font-medium text-[#6E6E73]">
-                  Line-Stop
+                  Line-Stop Risk
                 </div>
                 <div
-                  className={`mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums ${
+                  className={`mt-1 font-mono text-[22px] font-semibold tracking-[-0.025em] tabular-nums ${
                     hasAtRisk ? "text-[#D70015]" : "text-[#1D1D1F]"
                   }`}
                 >
-                  {dashboard?.at_risk_parts ?? "—"}
+                  {dashboard?.at_risk_parts ?? "—"} parts
                 </div>
-              </div>
+                <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
+                  {formatEur(dashboard?.line_stop_exposure_eur)} exposure
+                </div>
+              </button>
 
-              <div className="apple-card px-5 py-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setTypeFilter("commercial_leakage");
+                  setStatusFilter("all");
+                }}
+                className={`apple-card px-5 py-3.5 text-left transition-all hover:border-[#5856D6]/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35 ${
+                  typeFilter === "commercial_leakage"
+                    ? "border-[#5856D6]/45 ring-1 ring-[#5856D6]/20"
+                    : ""
+                }`}
+              >
                 <div className="font-display text-[12px] font-medium text-[#6E6E73]">
-                  Recoverable
+                  Recoverable Cash
                 </div>
-                <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D8348]">
+                <div className="mt-1 font-mono text-[22px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D8348]">
                   {formatEur(dashboard?.recoverable_eur)}
                 </div>
-              </div>
-
-              <div className="apple-card px-5 py-4">
-                <div className="font-display text-[12px] font-medium text-[#6E6E73]">
-                  At Risk
+                <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
+                  {sourcingSavings > 0
+                    ? `+${formatEur(sourcingSavings)}/yr sourcing`
+                    : `${formatEur(resolvedValue)} resolved`}
                 </div>
-                <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D1D1F]">
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTypeFilter("all");
+                  setStatusFilter("all");
+                }}
+                className={`apple-card px-5 py-3.5 text-left transition-all hover:border-[#5856D6]/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35 ${
+                  typeFilter === "all" && statusFilter === "all"
+                    ? "border-[#5856D6]/30"
+                    : ""
+                }`}
+              >
+                <div className="font-display text-[12px] font-medium text-[#6E6E73]">
+                  Spend at Risk
+                </div>
+                <div className="mt-1 font-mono text-[22px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D1D1F]">
                   {formatEur(dashboard?.spend_at_risk_eur)}
                 </div>
-              </div>
+                <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
+                  {criticalCount} critical · {highCount} high
+                </div>
+              </button>
 
-              <div className="apple-card px-5 py-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setTypeFilter("all");
+                  setStatusFilter("active");
+                }}
+                className={`apple-card px-5 py-3.5 text-left transition-all hover:border-[#5856D6]/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35 ${
+                  statusFilter === "active"
+                    ? "border-[#5856D6]/45 ring-1 ring-[#5856D6]/20"
+                    : ""
+                }`}
+              >
                 <div className="font-display text-[12px] font-medium text-[#6E6E73]">
-                  Threads
+                  Autonomous Threads
                 </div>
                 <div
-                  className={`mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums ${
+                  className={`mt-1 font-mono text-[22px] font-semibold tracking-[-0.025em] tabular-nums ${
                     dashboard?.active_threads && dashboard.active_threads > 0
                       ? "text-[#5856D6]"
                       : "text-[#1D1D1F]"
                   }`}
                 >
-                  {dashboard?.active_threads ?? "—"}
+                  {dashboard?.active_threads ?? "—"} active
                 </div>
-                {dashboard?.agent_performance && (
-                  <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
-                    {dashboard.agent_performance.resolved_cases} resolved ·{" "}
-                    {dashboard.agent_performance.commitments_secured} commitments ·{" "}
-                    {dashboard.total_thread_messages} msgs
-                  </div>
-                )}
-              </div>
+                <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
+                  {commitmentsSecured} commitments · {poSchedulesUpdated} POs
+                  updated
+                </div>
+              </button>
             </div>
 
             {/* Unified Single-Level 3-Pane Split Workspace (Zero Nested Cards) */}
@@ -491,6 +574,11 @@ export default function TaktCommandCenter() {
                     setSearchInitialQuery(q);
                     setSearchOpen(true);
                   }}
+                  onScrollToThread={() => {
+                    document
+                      .getElementById("case-thread")
+                      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }}
                 />
               )}
             </div>
@@ -508,6 +596,8 @@ export default function TaktCommandCenter() {
               recentEvents={recentEvents}
               onJumpToCase={handleJumpToCase}
               onOpenTab={setActiveTab}
+              onSync={handleSync}
+              onPollMail={handlePollMail}
             />
           </div>
         )}
@@ -529,6 +619,7 @@ export default function TaktCommandCenter() {
           <div className="h-full overflow-y-auto">
             <PolicyGuardrailsView
               policies={policies}
+              cases={cases}
               loading={initialLoading}
               onUpdatePolicy={handleUpdatePolicy}
             />
@@ -548,8 +639,8 @@ export default function TaktCommandCenter() {
         onClose={() => setOnboardOpen(false)}
         onSaved={async (didSync) => {
           briefAttemptedRef.current = false;
-          await loadCoreData();
-          if (selectedCaseId) await loadCaseDetail(selectedCaseId);
+          setCaseDetail(null);
+          await loadCoreData({ resetSelection: true });
           notify(
             "success",
             didSync

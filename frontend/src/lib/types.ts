@@ -187,6 +187,10 @@ export interface DashboardData {
   recoverable_eur: number;
   spend_at_risk_eur: number;
   line_stop_exposure_eur: number;
+  sourcing_savings_eur?: number;
+  price_drift_eur?: number;
+  ld_claim_eur?: number;
+  stock_correction_eur?: number;
   agent_performance?: AgentPerformanceSummary;
   by_type: Record<string, number>;
   by_severity: Record<string, number>;
@@ -275,4 +279,18 @@ export interface SseEvent {
   type: string;
   timestamp: string;
   payload: Record<string, unknown>;
+}
+
+export interface FilePreviewData {
+  path?: string;
+  kind: "table" | "json" | "document" | "text";
+  headers?: string[];
+  rows?: Array<Array<string | number | boolean | null>>;
+  total_rows?: number;
+  highlighted_row?: number | null;
+  truncated?: boolean;
+  data?: unknown;
+  paragraphs?: string[];
+  tables?: Array<Array<Array<string | number | null>>>;
+  text?: string;
 }

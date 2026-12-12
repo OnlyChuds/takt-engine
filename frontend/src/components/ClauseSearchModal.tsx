@@ -3,6 +3,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, FileSearch, Loader2, Search, X } from "lucide-react";
 import { rawFileUrl, searchClauses } from "@/lib/api";
+import {
+  cleanEmailLocator,
+  formatSourceLabel,
+  humanizeTableName,
+  isRawPreviewable,
+} from "@/lib/format";
 import type { SearchHit } from "@/lib/types";
 
 interface ClauseSearchModalProps {
@@ -32,9 +38,16 @@ export function ClauseSearchModal({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const requestSeqRef = useRef(0);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSearchedQueryRef = useRef<string>("");
 
   const runSearch = useCallback(async (q: string) => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     const trimmed = q.trim();
+    lastSearchedQueryRef.current = trimmed;
     if (!trimmed) {
       setHits([]);
       setHasSearched(false);
@@ -67,11 +80,15 @@ export function ClauseSearchModal({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      lastSearchedQueryRef.current = "";
+      return;
+    }
     setQuery(initialQuery);
     if (initialQuery.trim()) {
       void runSearch(initialQuery);
     } else {
+      lastSearchedQueryRef.current = "";
       setHits([]);
       setHasSearched(false);
       setError(null);
@@ -98,14 +115,24 @@ export function ClauseSearchModal({
     if (!open) return;
     const trimmed = query.trim();
     if (!trimmed) {
+      lastSearchedQueryRef.current = "";
       setHits([]);
       setHasSearched(false);
       return;
     }
-    const timer = setTimeout(() => {
+    if (trimmed === lastSearchedQueryRef.current) {
+      return;
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
       void runSearch(trimmed);
     }, 260);
-    return () => clearTimeout(timer);
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
   }, [open, query, runSearch]);
 
   if (!open) return null;
@@ -200,42 +227,48 @@ export function ClauseSearchModal({
 
           {hits.length > 0 && (
             <div className="divide-y divide-black/[0.06]">
-              {hits.map((hit) => (
-                <div
-                  key={`${hit.id}-${hit.source_file}-${hit.locator}`}
-                  className="space-y-3 p-5 transition-colors hover:bg-[#F5F5F7]/70"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="rounded bg-[#F5F5F7] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#6E6E73]">
-                        {hit.doc_type}
-                      </span>
-                      <span className="font-mono text-xs font-medium text-[#1D1D1F]">
-                        {hit.source_file}
-                      </span>
-                      {hit.locator && (
-                        <span className="font-mono text-[11px] text-[#6E6E73]">
-                          {hit.locator}
+              {hits.map((hit) => {
+                const canOpenRaw = isRawPreviewable(hit.source_file);
+                const cleanLoc = cleanEmailLocator(hit.locator);
+                return (
+                  <div
+                    key={`${hit.id}-${hit.source_file}-${hit.locator}`}
+                    className="space-y-3 p-5 transition-colors hover:bg-[#F5F5F7]/70"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="rounded bg-[#F5F5F7] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#6E6E73]">
+                          {humanizeTableName(hit.doc_type)}
                         </span>
+                        <span className="font-mono text-xs font-medium text-[#1D1D1F]">
+                          {formatSourceLabel(hit.source_file, hit.locator)}
+                        </span>
+                        {cleanLoc && (
+                          <span className="font-mono text-[11px] text-[#6E6E73]">
+                            {cleanLoc}
+                          </span>
+                        )}
+                      </div>
+
+                      {canOpenRaw && (
+                        <a
+                          href={rawFileUrl(hit.source_file)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-md bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#5856D6] transition-colors hover:bg-[#5856D6]/10"
+                        >
+                          <span>Open raw</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
                       )}
                     </div>
 
-                    <a
-                      href={rawFileUrl(hit.source_file)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-md bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#5856D6] transition-colors hover:bg-[#5856D6]/10"
-                    >
-                      <span>Open raw</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
+                    <p className="whitespace-pre-wrap rounded-lg bg-[#F5F5F7] px-4 py-3 font-mono text-xs leading-relaxed text-[#1D1D1F]">
+                      {hit.content}
+                    </p>
                   </div>
-
-                  <p className="whitespace-pre-wrap rounded-lg bg-[#F5F5F7] px-4 py-3 font-mono text-xs leading-relaxed text-[#1D1D1F]">
-                    {hit.content}
-                  </p>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

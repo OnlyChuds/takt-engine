@@ -8,15 +8,22 @@ const BACKEND_URL = (
 ).replace(/\/$/, "");
 
 export async function GET(req: NextRequest) {
-  const upstream = await fetch(`${BACKEND_URL}/api/events`, {
-    headers: { Accept: "text/event-stream" },
-    cache: "no-store",
-    signal: req.signal,
-  });
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${BACKEND_URL}/api/events`, {
+      headers: { Accept: "text/event-stream" },
+      cache: "no-store",
+      signal: req.signal,
+    });
+  } catch {
+    return new Response("Upstream SSE unavailable", {
+      status: 503,
+    });
+  }
 
   if (!upstream.ok || !upstream.body) {
     return new Response("Upstream SSE unavailable", {
-      status: upstream.status || 502,
+      status: upstream.status || 503,
     });
   }
 

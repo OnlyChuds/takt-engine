@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Check, Loader2 } from "lucide-react";
-import type { PolicyItem } from "@/lib/types";
+import type { CaseSummary, PolicyItem } from "@/lib/types";
 
 interface PolicyGuardrailsViewProps {
   policies: PolicyItem[];
+  cases?: CaseSummary[];
   loading?: boolean;
   onUpdatePolicy: (
     policyKey: string,
@@ -15,10 +16,15 @@ interface PolicyGuardrailsViewProps {
 
 interface PolicyRowProps {
   policy: PolicyItem;
+  activeCaseCount?: number;
   onUpdatePolicy: PolicyGuardrailsViewProps["onUpdatePolicy"];
 }
 
-function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
+function PolicyRow({
+  policy,
+  activeCaseCount,
+  onUpdatePolicy,
+}: PolicyRowProps) {
   const [thresholdInput, setThresholdInput] = useState<string>(
     String(policy.threshold_eur ?? 0)
   );
@@ -75,10 +81,15 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
       <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
         {/* Left: Apple Display Title & Description */}
         <div className="max-w-xl space-y-1">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h3 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
               {policy.label}
             </h3>
+            {typeof activeCaseCount === "number" && (
+              <span className="rounded bg-[#F5F5F7] px-2 py-0.5 font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                {activeCaseCount} {activeCaseCount === 1 ? "case" : "cases"}
+              </span>
+            )}
             {savedFlash && (
               <span className="inline-flex items-center gap-1 rounded bg-[#34C759]/12 px-2 py-0.5 text-[11px] font-medium text-[#1D8348]">
                 <Check className="h-3 w-3" />
@@ -126,28 +137,39 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="relative">
-              <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs text-[#6E6E73]">
-                €
+          <div className="flex items-start gap-2">
+            <div className="space-y-1">
+              <label
+                htmlFor={`threshold-${policy.policy_key}`}
+                className="block text-[10px] font-medium text-[#6E6E73]"
+              >
+                Max Auto-Act (€)
+              </label>
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs text-[#6E6E73]">
+                  €
+                </span>
+                <input
+                  id={`threshold-${policy.policy_key}`}
+                  aria-label={`Max Auto-Act EUR threshold for ${policy.label}`}
+                  type="number"
+                  min={0}
+                  step={100}
+                  disabled={saving || !isEnabled}
+                  value={thresholdInput}
+                  onChange={(e) => setThresholdInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSaveThreshold();
+                    }
+                  }}
+                  className="w-28 rounded-md border border-black/[0.08] bg-[#F5F5F7] py-1.5 pl-8 pr-3 font-mono text-xs tabular-nums text-[#1D1D1F] transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12 disabled:cursor-not-allowed"
+                />
+              </div>
+              <span className="block text-[10px] text-[#86868B]">
+                0 = no cap
               </span>
-              <input
-                id={`threshold-${policy.policy_key}`}
-                aria-label={`EUR threshold for ${policy.label}`}
-                type="number"
-                min={0}
-                step={100}
-                disabled={saving || !isEnabled}
-                value={thresholdInput}
-                onChange={(e) => setThresholdInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void handleSaveThreshold();
-                  }
-                }}
-                className="w-28 rounded-md border border-black/[0.08] bg-[#F5F5F7] py-2 pl-8 pr-3 font-mono text-xs tabular-nums text-[#1D1D1F] transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12 disabled:cursor-not-allowed"
-              />
             </div>
 
             {isDirty && isEnabled && (
@@ -155,7 +177,7 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
                 type="button"
                 disabled={saving}
                 onClick={() => void handleSaveThreshold()}
-                className="apple-pill-primary inline-flex items-center gap-1 px-3 py-2 text-xs font-medium disabled:opacity-50"
+                className="mt-5 apple-pill-primary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium disabled:opacity-50"
               >
                 {saving && <Loader2 className="h-3 w-3 animate-spin" />}
                 Save
@@ -194,18 +216,49 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
 
 export function PolicyGuardrailsView({
   policies,
+  cases = [],
   loading = false,
   onUpdatePolicy,
 }: PolicyGuardrailsViewProps) {
+  const autoActCount = policies.filter(
+    (p) => Boolean(p.enabled) && p.autonomy_mode === "auto_act"
+  ).length;
+  const approvalCount = policies.filter(
+    (p) => Boolean(p.enabled) && p.autonomy_mode !== "auto_act"
+  ).length;
+
+  const activeCaseCountsByPolicy = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const c of cases) {
+      if (c.status === "resolved" || c.status === "dismissed") continue;
+      if (c.autonomy_policy_key) {
+        counts[c.autonomy_policy_key] =
+          (counts[c.autonomy_policy_key] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [cases]);
+
   return (
     <div className="mx-auto max-w-5xl space-y-6 px-6 py-6">
-      <header className="space-y-1 px-1">
-        <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
-          Autonomy Policies
-        </h1>
-        <p className="text-[14px] text-[#6E6E73]">
-          Set execution rules and EUR escalation thresholds per category.
-        </p>
+      <header className="flex flex-col justify-between gap-2 px-1 sm:flex-row sm:items-end">
+        <div className="space-y-1">
+          <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
+            Autonomy Policies
+          </h1>
+          <p className="text-[14px] text-[#6E6E73]">
+            Set execution rules and EUR escalation thresholds per category.
+          </p>
+        </div>
+        {policies.length > 0 && (
+          <div className="flex items-center gap-2 font-mono text-[12px] tabular-nums text-[#6E6E73]">
+            <span className="font-semibold text-[#5856D6]">
+              {autoActCount} Auto-Act
+            </span>
+            <span>·</span>
+            <span>{approvalCount} Require Approval</span>
+          </div>
+        )}
       </header>
 
       {loading && policies.length === 0 ? (
@@ -227,6 +280,11 @@ export function PolicyGuardrailsView({
             <PolicyRow
               key={policy.policy_key}
               policy={policy}
+              activeCaseCount={
+                cases.length > 0
+                  ? activeCaseCountsByPolicy[policy.policy_key] ?? 0
+                  : undefined
+              }
               onUpdatePolicy={onUpdatePolicy}
             />
           ))}
