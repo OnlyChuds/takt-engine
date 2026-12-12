@@ -126,6 +126,7 @@ export function DocumentLink({ file, recipient }: { file: CaseDocument; recipien
   const excel = isWorkbook(file);
   const Icon = excel ? FileSpreadsheet : FileText;
   const caption = file.kind === "settlement" ? "Finance review · Not sent"
+    : file.kind === "received" ? `Received${recipient ? ` from ${recipient}` : ""} · #${file.thread_id}`
     : `Sent${recipient ? ` to ${recipient}` : ""} · #${file.thread_id}`;
   return (
     <div className="flex min-w-0 items-center gap-1">

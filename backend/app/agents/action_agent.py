@@ -24,7 +24,11 @@ from backend.app.agents.documents import (
     save_document, schedule_attachment, source_proofs,
 )
 from backend.app.agents.followups import next_followup_at
+from backend.app.agents.handoffs import next_handoffs
+from backend.app.agents.packets import PACKET_CASES, pending_packet, revision_schedule
 from backend.app.agents.progress import next_action as evidence_action
+from backend.app.agents.returns import incoming_files
+from backend.app.agents.tasks import refresh_tasks
 from backend.app.agents.reviews import parallel_review
 from backend.app.agents.resolution import (
     NO_CONTACT, NO_RESEND, commercial_question, confirmed_shutdown, formalization_question,
@@ -231,6 +235,13 @@ def _safe_json_loads(raw: str | None, default: Any) -> Any:
 
 _CLAIM_TYPES = ("ld_claim:", "price_drift:")
 _STOP_CONTACT = re.compile(f"{NO_CONTACT.pattern}|{NO_RESEND.pattern}", re.I)
+_ATTACHMENT_PROMISE = re.compile(
+    r"\b(?:attached|enclosed|herewith|we (?:are )?(?:enclos(?:e|ing)|attach(?:ing)?|transmit(?:ting)?))\b"
+    r"|\b(?:find|see|includes?|sending|providing)\b.{0,45}\b(?:attachment|files?|drawing|artwork|package)\b"
+    r"|\b(?:w załączeniu|załączam|załączamy|przesyłamy.{0,40}(?:plik|pakiet)|im anhang|anbei|beigefügt)\b"
+    r"|随函|随信|附上|附件中|见附件|첨부했|첨부드",
+    re.I,
+)
 
 
 def _build_itemized_po_schedule(
@@ -517,10 +528,25 @@ def _match_case_for_message(db: TaktDB, msg: dict[str, Any]) -> sqlite3.Row | No
         if row is not None:
             return row
 
-    # 2. Explicit [Ref: <case_id>] tag in subject or body (allows internal stakeholder replies on case threads)
+    # 2. Explicit [Ref: <case_id>] or opaque [Ref: TKT-...] tag in subject or body
     ref_match = _REF_TAG_RE.search(combined_text)
     if ref_match:
         candidate_id = ref_match.group(1).strip()
+        if candidate_id.upper().startswith("TKT-"):
+            row = db.conn.execute(
+                """
+                SELECT c.*
+                FROM email_threads t
+                JOIN cases c ON c.case_id = t.case_id
+                WHERE t.direction = 'outbound'
+                  AND INSTR(UPPER(t.body), UPPER(?)) > 0
+                ORDER BY t.id DESC
+                LIMIT 1
+                """,
+                (f"[Ref: {candidate_id}]",),
+            ).fetchone()
+            if row is not None:
+                return row
         row = db.conn.execute("SELECT * FROM cases WHERE case_id = ?", (candidate_id,)).fetchone()
         if row is not None:
             return row
@@ -639,12 +665,6 @@ async def generate_case_draft(
             supplier_id=case["supplier_id"],
             top_k=5,
         )
-        if not rag_chunks and case["supplier_id"]:
-            rag_chunks = db.hybrid_search(
-                query=search_terms,
-                query_embedding=query_embedding,
-                top_k=5,
-            )
 
         # Pull up to 3 relevant market_news chunks for should-cost & logistics counter-arguments
         news_rows = db.conn.execute(
@@ -830,7 +850,7 @@ Ask only for missing evidence within the recipient's role. Do not request an inv
 7. MARKET INTELLIGENCE & SHOULD-COST: If `market_intelligence` contains relevant commodity cost benchmarks, export-control delays, or carrier congestion, cite them quantitatively as should-cost or logistics counter-arguments (e.g., comparing raw-material index moves against supplier price-hike claims).
 8. SUPPLIER ATTRIBUTION GUARDRAIL: Check every evidence item's source supplier before drafting. Never blame or request an 8D/root-cause from the recipient supplier for a quality defect or receiving error belonging to a different supplier; if the recipient is an unaffected primary/alternate supplier, request only expedite or replacement capacity.
 9. Cite only verified order numbers and dates. Never write a table, line count, schedule or subtotal in prose.
-If the recipient requests an itemized delivery terms review, use [ORDER_WORKBOOK] on a separate line for the verified buyer.
+{"Use [ORDER_WORKBOOK] only for an itemized delivery terms review by the verified buyer." if case_id.startswith("incoterm_clash:") else "Never insert workbook placeholders or claim to transmit a file. Ask for the controlled document reference if missing."}
 10. Respond to the latest request. Identify the missing evidence for a decision and who can provide it. Never claim a document has been approved or sent without proof.{thread_rule}{extra_rule}
 
 Case Details:
@@ -1001,10 +1021,12 @@ async def approve_and_send_case(
         sent_body = body
         review = None
         if send_email:
-            if actor == "Takt Autopilot" and db.autopilot_settings()[1]:
+            if actor == "Takt Autopilot" and (db.autopilot_settings()[1] or case_id.startswith(PACKET_CASES)):
                 review = _pending_review(db, case)
                 if review and (to_addr, subject, body) != review[:3]:
                     raise ValueError("The operational handoff changed. Refresh the evidence request.")
+                if case_id.startswith(PACKET_CASES) and not review:
+                    raise ValueError("No verified document packet is ready for this recipient.")
             question = None
             if actor == "Takt Autopilot" and db.autopilot_settings()[1] and case_id.startswith(_CLAIM_TYPES):
                 question = commercial_question(db, case)
@@ -1014,10 +1036,20 @@ async def approve_and_send_case(
             if not inquiry and _declined_resend(db, case_id, to_addr):
                 raise ValueError("The recipient asked not to resend. Await their response.")
             if review:
-                # Address-bound internal reviews carry only their own verified evidence,
-                # never a supplier-facing claim schedule or internal settlement statement.
+                # Rebuild exactly this recipient's packet, never forward the case's files.
                 proofs = [review[3]] if review[3] else []
-                outbound_metadata["internal_review"] = subject
+                if recipient_identity(db, to_addr)[1]:
+                    outbound_metadata["internal_review"] = subject
+                elif case_id.startswith("ecn_compliance:") and subject.startswith("Revision scope |"):
+                    outbound_metadata["revision_scope"] = subject
+                    attachment = revision_schedule(db, case, to_addr)
+                    if attachment:
+                        sent_body = sent_body.replace(
+                            "\n\nRegards,", "\n\nPlease mark the revision and quantity already made on each "
+                            "open line in the workbook for reconciliation.\n\nRegards,",
+                        )
+                else:
+                    outbound_metadata["commercial_inquiry"] = subject
             elif not inquiry and case_id.startswith(_CLAIM_TYPES):
                 _validate_claim(db, case, to_addr, subject, body)
                 contract = db.conn.execute("SELECT * FROM contract_terms WHERE supplier_id=?", (case["supplier_id"],)).fetchone()
@@ -1056,9 +1088,18 @@ async def approve_and_send_case(
                     schedule="schedule_sha256" in outbound_metadata,
                 )
                 if proofs:
-                    citation = "Source evidence attached: " + ", ".join(name for name, _ in proofs)
+                    listed = [*proofs, attachment] if review and attachment else proofs
+                    citation = "Attached: " + ", ".join(name for name, _ in listed)
                     ref = f"[Ref: {case_id}]"
                     sent_body = f"{sent_body.removesuffix(ref).rstrip()}\n\n{citation}\n\n{ref}"
+            # Only the renderer may assert that a file was transmitted. A real
+            # but unrelated attachment cannot substantiate an invented release.
+            if not review and not inquiry and _ATTACHMENT_PROMISE.search(f"{subject}\n{body}"):
+                raise ValueError("Attachment claims must come from the verified document renderer.")
+            if "[ORDER_WORKBOOK]" in sent_body or (
+                _ATTACHMENT_PROMISE.search(sent_body) and not (attachment or proofs)
+            ):
+                raise ValueError("Missing verified attachment. Refresh the evidence before sending.")
         if send_email and actor == "Takt Autopilot" and not _allowed_to_automate(db, case):
             raise ValueError("Automatic sending is paused or this case is not due for contact.")
         if send_email and actor == "Takt Autopilot" and to_addr != case["draft_to"] and not review:
@@ -1131,6 +1172,7 @@ async def approve_and_send_case(
                        recommended_action=coalesce(?,recommended_action) WHERE case_id=?""",
                     (sent_at, evidence_action(db, case), case_id),
                 )
+                refresh_tasks(db, case)
 
             db.log_audit(
                 case_id=case_id,
@@ -1415,15 +1457,28 @@ def _no_reply_review(db: TaktDB, case: sqlite3.Row) -> Review | None:
 
 
 def _pending_review(db: TaktDB, case: sqlite3.Row) -> Review | None:
+    def permitted(address: str) -> bool:
+        return (not _absent(db, address) and not _declined_resend(db, case["case_id"], address)
+                and not db.conn.execute(
+                    """SELECT 1 FROM email_threads WHERE direction='inbound' AND lower(from_email)=lower(?)
+                       AND json_extract(parsed_update_json,'$.do_not_follow_up')=1""", (address,),
+                ).fetchone())
+
+    if case["case_id"].startswith(PACKET_CASES):
+        return pending_packet(db, case, permitted)
+    for handoff in next_handoffs(db, case):
+        if (permitted(handoff[0]) and not _outstanding_request(db, case["case_id"], handoff[0])
+                and not db.conn.execute(
+                    """SELECT 1 FROM email_threads WHERE case_id=? AND direction='inbound'
+                       AND lower(from_email)=lower(?) AND json_extract(parsed_update_json,'$.response_due_date')>=?
+                       AND coalesce(json_extract(parsed_update_json,'$.sender_out_of_office'),0)=0""",
+                    (case["case_id"], handoff[0], date.today().isoformat()),
+                ).fetchone()):
+            return handoff
     review = named_review(db, case) or freight_correction(db, case) or internal_escalation(db, case)
     if not review:
         review = _no_reply_review(db, case) or parallel_review(db, case)
-    if review and not _absent(db, review[0]) and not _declined_resend(db, case["case_id"], review[0]) and not db.conn.execute(
-        """SELECT 1 FROM email_threads WHERE direction='inbound' AND lower(from_email)=lower(?)
-           AND json_extract(parsed_update_json,'$.do_not_follow_up')=1""", (review[0],),
-    ).fetchone():
-        return review
-    return None
+    return review if review and permitted(review[0]) else None
 
 
 def autopilot_decision(
@@ -1452,6 +1507,8 @@ def autopilot_decision(
         f"SELECT 1 FROM cases c WHERE c.case_id=? {_RECIPIENT_CLAUSE}", (cid,)
     ).fetchone():
         return "unverified_recipient", None
+    if cid.startswith(PACKET_CASES):
+        return ("eligible" if _pending_review(db, case) else "awaiting_evidence"), None
     if end and _pending_review(db, case):
         return "eligible", None
     available = active_internal_inboxes(db)
@@ -1519,10 +1576,14 @@ def automation_summary(db: TaktDB, case: sqlite3.Row) -> dict[str, Any]:
     if local and local["thread_id"] == (last["id"] if last else 0) and db.autopilot_settings()[1]:
         result.update(checked_at=local["checked_at"], next_check_at=local["next_check_at"], finding=local["finding"])
     if state == "eligible":
-        review = _pending_review(db, case) if db.autopilot_settings()[1] else None
+        review = _pending_review(db, case) if db.autopilot_settings()[1] or cid.startswith(PACKET_CASES) else None
         target = review[0] if review else case["draft_to"]
         name = recipient_identity(db, target)[0] or "verified recipient"
         result["agent_reason"] = f"Ready for {name}" + (f": {review[1]}" if review else "")
+    elif state == "awaiting_evidence" and cid.startswith(PACKET_CASES):
+        result["agent_reason"] = ("Controlled technical file and release record required before supplier confirmation."
+                                  if cid.startswith("ecn_compliance:") else
+                                  "Verify procurement routing, quoted volumes and qualification before award.")
     elif state == "plant_review":
         result["agent_reason"] = "Receiving or plant inventory must verify the count. No authorized plant inbox available."
     elif last and last["direction"] == "outbound":
@@ -1687,7 +1748,7 @@ async def run_autonomous_chases(
         target_to = str(row["draft_to"] or "").strip()
         async with _maybe_lock(db_lock):
             _, end = db.autopilot_settings()
-            review = _pending_review(db, row) if end else None
+            review = _pending_review(db, row) if end or cid.startswith(PACKET_CASES) else None
             if not review and recipient_identity(db, target_to)[1] and _absent(db, target_to):
                 esc = _resolve_redirect_target(db, target_to, is_ooo=True, redirect_hint=None)
                 if not esc or _absent(db, esc[1]):
@@ -1759,17 +1820,18 @@ async def run_autonomous_chases(
             if idx > 0 and send_delay > 0:
                 await asyncio.sleep(send_delay)
 
-            current = db.conn.execute("SELECT * FROM cases WHERE case_id=?", (cid,)).fetchone()
-            if not current or current["status"] != row["status"] or not _allowed_to_automate(db, current):
-                continue
-            if review:
-                # XLSX archives carry creation timestamps. Compare the recipient and
-                # cover; the send path rebuilds and validates the attachment itself.
-                refreshed = _pending_review(db, current)
-                if not refreshed or review[:3] != refreshed[:3]:
+            async with _maybe_lock(db_lock):
+                current = db.conn.execute("SELECT * FROM cases WHERE case_id=?", (cid,)).fetchone()
+                if not current or current["status"] != row["status"] or not _allowed_to_automate(db, current):
                     continue
-            if question and not review and (target_to != current["draft_to"] or question != _resolution_question(db, current)):
-                continue
+                if review:
+                    # XLSX archives carry creation timestamps. Compare the recipient and
+                    # cover; the send path rebuilds and validates the attachment itself.
+                    refreshed = _pending_review(db, current)
+                    if not refreshed or review[:3] != refreshed[:3]:
+                        continue
+                if question and not review and (target_to != current["draft_to"] or question != _resolution_question(db, current)):
+                    continue
             res = await approve_and_send_case(
                 db=db,
                 mail=mail,
@@ -1784,12 +1846,13 @@ async def run_autonomous_chases(
                 db_lock=db_lock,
             )
             if stage:
-                db.log_audit(
-                    case_id=cid,
-                    actor="Takt Autopilot",
-                    action="auto_followup",
-                    details={"stage": stage, "to": target_to},
-                )
+                async with _maybe_lock(db_lock):
+                    db.log_audit(
+                        case_id=cid,
+                        actor="Takt Autopilot",
+                        action="auto_followup",
+                        details={"stage": stage, "to": target_to},
+                    )
             processed.append(
                 {
                     "case_id": cid,
@@ -2100,7 +2163,7 @@ async def _ingest_replies(
     mail: MailClient,
     gemini: GeminiClient,
     data_dir: str | Path,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     db_lock: asyncio.Lock | None = None,
 ) -> dict[str, Any]:
     """Parse fetched replies, update cases + live DB state."""
@@ -2146,7 +2209,7 @@ async def _ingest_replies(
         from_addr = (msg.get("from_email") or "").strip().lower()
         internal_meta = internal_by_email.get(from_addr)
         is_internal_sender = bool(internal_meta and from_addr not in supplier_emails)
-        if is_internal_sender:
+        if is_internal_sender and internal_meta:
             sender_role = f"internal_stakeholder ({internal_meta['name']}, {internal_meta['role']})"
             role_instruction = (
                 f"NOTE: The sender is an INTERNAL colleague ({internal_meta['name']}, {internal_meta['role']}), "
@@ -2293,6 +2356,14 @@ Set "resolves_case": true only for concrete operational evidence closing the ent
                         and not re.search(r"\b(not|never|partial|unconfirmed|expected|if|pending|will)\b|\?", original, re.I)
                     )
 
+            received, reports = incoming_files(db, active_case, msg)
+            if reports:
+                parsed["documents"] = reports
+                parsed["resolves_case"] = False
+                # Return forms are review evidence, not schedule changes (including on replay).
+                parsed["po_updates"] = []
+                projection["po_updates"] = []
+                parsed["next_recommended_action"] = " ".join(f"{r['note']}" for r in reports)
             new_status = "resolved" if parsed["resolves_case"] else "reply_received"
             existing_evidence = _safe_json_loads(active_case["evidence_json"], [])
             if not isinstance(existing_evidence, list):
@@ -2311,7 +2382,7 @@ Set "resolves_case": true only for concrete operational evidence closing the ent
             next_action = parsed["next_recommended_action"] or active_case["recommended_action"]
 
             with db.conn:
-                db.conn.execute(
+                inserted = db.conn.execute(
                     """
                     INSERT INTO email_threads
                     (case_id, direction, message_id, in_reply_to, from_email, to_email, subject, body, parsed_update_json, timestamp)
@@ -2329,6 +2400,9 @@ Set "resolves_case": true only for concrete operational evidence closing the ent
                         now,
                     ),
                 )
+                if inserted.lastrowid:
+                    for file in received:
+                        save_document(db, case_id, inserted.lastrowid, "received", file)
                 if msg_id:
                     ignored_ids.add(msg_id)
                 db.conn.execute(
@@ -2348,7 +2422,9 @@ Set "resolves_case": true only for concrete operational evidence closing the ent
                         case_id,
                     ),
                 )
-                _project_po_updates(db, active_case, projection)
+                if not reports:
+                    _project_po_updates(db, active_case, projection)
+                refresh_tasks(db, active_case)
 
             requested_brief = re.search(r"\b(?:one|1)[ -]page\b", msg.get("body") or "", re.I)
             if is_internal_sender and not requested_brief and (

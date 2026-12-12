@@ -148,7 +148,7 @@ export interface CaseDocument {
   id: number;
   thread_id: number;
   filename: string;
-  kind: "settlement" | "sent";
+  kind: "settlement" | "sent" | "received";
   created_at: string;
 }
 
@@ -159,6 +159,15 @@ export interface WorkbookSheet {
 }
 
 export interface CaseDetail extends CaseSummary {
+  tasks?: Array<{
+    request_id: number;
+    owner: string;
+    deliverable: string;
+    state: string;
+    due_date?: string | null;
+    evidence_id?: number | null;
+    note: string;
+  }>;
   closure_record?: string | null;
   documents?: CaseDocument[];
   threads: EmailThreadItem[];

@@ -44,7 +44,7 @@ def compute_portfolio_metrics(db: TaktDB) -> dict[str, Any]:
         ),
         2,
     )
-    recoverable_eur = round(price_drift_eur + ld_claim_eur + stock_correction_eur, 2)
+    recoverable_eur = round(price_drift_eur + ld_claim_eur, 2)
 
     sourcing_savings_eur = round(
         sum(float(c.get("impact_eur") or 0.0) for c in active if str(c.get("case_id") or "").startswith("sourcing_award:")),

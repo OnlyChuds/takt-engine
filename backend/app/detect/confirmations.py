@@ -61,6 +61,12 @@ def inspection_pdf(db: TaktDB, case: sqlite3.Row) -> tuple[str, bytes] | None:
 
 
 def _checked_pdf(source: str, meta: sqlite3.Row) -> bytes | None:
+    data = checked_source(source, meta)
+    return data if data and data.startswith(b"%PDF-") else None
+
+
+def checked_source(source: str, meta: sqlite3.Row) -> bytes | None:
+    """Read the exact bounded file inventoried by the portal, including internal sources."""
     if not 0 < meta["bytes"] <= 4_000_000 or ".." in Path(source).parts:
         return None
     root = Path(os.getenv("TAKT_DATA_DIR") or Path(__file__).resolve().parents[3] / "acme-data").resolve()
@@ -71,7 +77,7 @@ def _checked_pdf(source: str, meta: sqlite3.Row) -> bytes | None:
         data = path.read_bytes()
     except OSError:
         return None
-    if data.startswith(b"%PDF-") and hashlib.sha256(data).hexdigest() == meta["sha256"]:
+    if hashlib.sha256(data).hexdigest() == meta["sha256"]:
         return data
     return None
 
@@ -89,6 +95,9 @@ def _pdf_text(contents: bytes) -> str:
         return ""
 
 
+_NON_OA_PREFIX_RE = re.compile(r"^(?:pl_|packing|shipping|awb|bol|bl_|dn_|wz[-_])", re.I)
+
+
 def confirmation_date(db: TaktDB, line: sqlite3.Row) -> tuple[date, str] | None:
     """Require one document and one matching item, material, quantity, currency and price."""
     po = line["po_number"]
@@ -98,6 +107,10 @@ def confirmation_date(db: TaktDB, line: sqlite3.Row) -> tuple[date, str] | None:
            WHERE s.supplier_id=? AND s.file_role='order_confirmation' AND s.path LIKE ?""",
         (line["supplier_id"], f"%_{po}.pdf"),
     ).fetchall()
+    if len(docs) > 1:
+        filtered = [d for d in docs if not _NON_OA_PREFIX_RE.match(Path(d["path"]).name)]
+        if filtered:
+            docs = filtered
     if len(docs) != 1 or not str(line["po_line"]).isdigit():
         return None
     doc = docs[0]

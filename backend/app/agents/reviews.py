@@ -1,6 +1,7 @@
 """Local case checks that can proceed while a counterparty is unavailable."""
 from __future__ import annotations
 
+import io
 import json
 import logging
 import re
@@ -8,8 +9,13 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from openpyxl import load_workbook
+
 from backend.app.agents.documents import Review
+from backend.app.agents.packets import transfer_lead
+from backend.app.agents.tasks import pending_tasks, refresh_tasks
 from backend.app.comms.recipients import active_internal_inboxes
+from backend.app.detect.confirmations import checked_source
 from backend.app.detect.detector import commercial_schedules
 from backend.app.store.db import TaktDB
 
@@ -109,8 +115,60 @@ def _alternatives(db: TaktDB, sid: str, material: str) -> str:
     ) + ". Availability unconfirmed."
 
 
+def _capacity_check(db: TaktDB, mat: str) -> str:
+    """Compare an offer with net capacity in the same verified workbook. Internal use only."""
+    for doc in db.conn.execute(
+        """SELECT s.name,sc.description,f.* FROM supplier_components sc JOIN suppliers s USING(supplier_id)
+           JOIN synced_files f USING(supplier_id) WHERE sc.component_id=? AND lower(f.path) LIKE '%capacity%.xlsx'""",
+        (mat,),
+    ):
+        data = checked_source(doc["path"], doc)
+        if not data:
+            continue
+        try:
+            book = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
+            quoted: dict[str, float] = {}
+            free: dict[str, float] = {}
+            try:
+                for sheet in book.worksheets:
+                    col = None
+                    for values in sheet.iter_rows(max_row=80, max_col=20, values_only=True):
+                        if str(values[0]).strip().lower() == "month":
+                            for i, label in enumerate(values):
+                                header = str(label).lower()
+                                if (mat.lower() in header or (doc["description"] or mat).lower() in header) and "k units" in header:
+                                    col = i, quoted
+                                elif header.startswith("free for ") and "(k)" in header:
+                                    col = i, free
+                        elif col and re.fullmatch(r"\d{4}-\d{2}", str(values[0])) and isinstance(values[col[0]], (float, int)):
+                            col[1][str(values[0])] = values[col[0]] * 1000
+            finally:
+                book.close()
+            for month in sorted(quoted.keys() & free.keys()):
+                if quoted[month] > free[month] >= 0:
+                    return (f"Internal check: {doc['name']} {month} shows {free[month]:,.0f} free against "
+                            f"{quoted[month]:,.0f} offered for {mat}. Verify written allocation before award. ")
+        except Exception:
+            logger.warning("Unable to reconcile the capacity workbook for %s", mat)
+    return ""
+
+
 def _finding(db: TaktDB, case: sqlite3.Row, schedules: dict[str, list[dict[str, Any]]]) -> str:
     cid, sid, mat = case["case_id"], case["supplier_id"], case["material_id"]
+    if cid.startswith(("ecn_compliance:", "sourcing_award:")):
+        sent = db.conn.execute(
+            """SELECT t.id,d.filename FROM email_threads t JOIN case_documents d ON t.id=d.thread_id
+               WHERE t.case_id=? AND d.kind='sent' ORDER BY t.id DESC""", (cid,),
+        ).fetchall()
+        record = ("Sent: " + ", ".join(f"#{r['id']} {r['filename']}" for r in sent) + ". "
+                  if sent else "No archived files sent. ")
+        notes = " ".join(t["note"] for t in pending_tasks(db, cid)
+                         if t["state"] in ("promised", "matched", "exception", "manual_match"))
+        if cid.startswith("ecn_compliance:"):
+            return " ".join(filter(None, [record.strip(), notes, transfer_lead(db, case),
+                             "A summary cannot substitute for controlled technical files and written release."]))
+        return (record + _capacity_check(db, mat) + notes
+                + " Require matched quotations, qualification and written capacity before assigning volume.")
     if cid.startswith(("price_drift:", "ld_claim:")):
         rows = schedules.get(cid, [])
         def amount(row: dict[str, Any]) -> float:
@@ -156,7 +214,8 @@ def _finding(db: TaktDB, case: sqlite3.Row, schedules: dict[str, list[dict[str, 
             (sid,),
         ).fetchall()
         if late:
-            return " ".join(f"{r['material_id']}: {r['lines']} late line{'s' if r['lines'] != 1 else ''}, up to {r['slip']:.0f} days. "
+            return " ".join(_capacity_check(db, r["material_id"]) +
+                            f"{r['material_id']}: {r['lines']} late line{'s' if r['lines'] != 1 else ''}, up to {r['slip']:.0f} days. "
                             + _alternatives(db, sid, r["material_id"]) for r in late)
     if cid.startswith(("contract_cliff:", "amendment_trap:")):
         claim = db.conn.execute("SELECT impact_eur FROM cases WHERE case_id=? AND status NOT IN ('resolved','dismissed')",
@@ -214,12 +273,17 @@ def review_due_cases(db: TaktDB) -> int:
            LEFT JOIN case_reviews r ON r.case_id=c.case_id
            WHERE c.status IN ('open','agent_sent','reply_received','awaiting_approval')
            AND p.enabled=1 AND p.autonomy_mode='auto_act'
-           AND (r.case_id IS NULL OR r.thread_id<>latest OR julianday(r.next_check_at)<=julianday(?))""",
+           AND (r.case_id IS NULL OR r.thread_id<>latest OR julianday(r.next_check_at)<=julianday(?)
+                OR (EXISTS (SELECT 1 FROM email_threads t WHERE t.case_id=c.case_id AND t.direction='outbound')
+                    AND NOT EXISTS (SELECT 1 FROM case_tasks k WHERE k.case_id=c.case_id)))""",
         (now.isoformat(),),
     ).fetchall()
     if not rows:
         return 0
     schedules = commercial_schedules(db) if any(r["case_id"].startswith(("price_drift:", "ld_claim:")) for r in rows) else {}
+    with db.conn:
+        for row in rows:
+            refresh_tasks(db, row)
     updated = []
     for row in rows:
         try:

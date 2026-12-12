@@ -12,10 +12,8 @@ import {
   fetchPolicies,
   formatEur,
   patchPolicy,
-  pollMail,
   setAutopilotEnabled,
   subscribeEvents,
-  triggerSync,
 } from "@/lib/api";
 import type {
   CaseDetail,
@@ -313,25 +311,6 @@ export default function TaktCommandCenter() {
     };
   }, [loadCoreData, loadCaseDetail, notify]);
 
-  const handleSync = async () => {
-    setBusyAction("sync");
-    try {
-      const res = await triggerSync(true, false);
-      const count = (res as { cases_count?: number }).cases_count;
-      briefAttemptedRef.current = false;
-      notify(
-        "success",
-        `Portal synced & reconciled (${count ?? cases.length} active cases)`
-      );
-      await loadCoreData();
-      if (selectedCaseId) await loadCaseDetail(selectedCaseId);
-    } catch (err) {
-      notify("error", err instanceof Error ? err.message : "Sync failed");
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handleToggleAutopilot = async () => {
     const next = !autopilotEnabled;
     setBusyAction("autopilot");
@@ -348,28 +327,6 @@ export default function TaktCommandCenter() {
       notify(
         "error",
         err instanceof Error ? err.message : "Failed to toggle Autopilot"
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handlePollMail = async () => {
-    setBusyAction("poll");
-    try {
-      const res = await pollMail();
-      notify(
-        res.processed > 0 ? "success" : "info",
-        res.processed > 0
-          ? `Ingested ${res.processed} new supplier reply(ies)`
-          : `Checked ${res.fetched} messages — no new unseen supplier replies`
-      );
-      await loadCoreData();
-      if (selectedCaseId) await loadCaseDetail(selectedCaseId);
-    } catch (err) {
-      notify(
-        "error",
-        err instanceof Error ? err.message : "IMAP mail poll failed"
       );
     } finally {
       setBusyAction(null);
@@ -420,18 +377,9 @@ export default function TaktCommandCenter() {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         dashboard={dashboard}
-        workspace={workspace}
-        sseConnected={sseConnected}
         busyAction={busyAction}
         autopilotEnabled={autopilotEnabled}
-        onSync={handleSync}
         onToggleAutopilot={handleToggleAutopilot}
-        onPollMail={handlePollMail}
-        onOpenSearch={() => {
-          setSearchInitialQuery("");
-          setSearchOpen(true);
-        }}
-        onOpenOnboard={() => setOnboardOpen(true)}
       />
 
       <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
@@ -479,15 +427,15 @@ export default function TaktCommandCenter() {
                 }`}
               >
                 <div className="font-display text-[12px] font-medium text-[#6E6E73]">
-                  Recoverable Cash
+                  Estimated claims
                 </div>
                 <div className="mt-1 font-mono text-[22px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D8348]">
                   {formatEur(dashboard?.recoverable_eur)}
                 </div>
                 <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
                   {sourcingSavings > 0
-                    ? `+${formatEur(sourcingSavings)}/yr sourcing`
-                    : `${formatEur(resolvedValue)} resolved`}
+                    ? `${formatEur(sourcingSavings)}/yr sourcing estimate`
+                    : `${formatEur(resolvedValue)} closed case exposure`}
                 </div>
               </button>
 
@@ -539,7 +487,7 @@ export default function TaktCommandCenter() {
                   {dashboard?.active_threads ?? "—"} active
                 </div>
                 <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
-                  {commitmentsSecured} commitments · {poSchedulesUpdated} POs
+                  {commitmentsSecured} quoted replies · {poSchedulesUpdated} POs
                   updated
                 </div>
               </button>
@@ -569,9 +517,7 @@ export default function TaktCommandCenter() {
                 }}
                 onNotify={notify}
                 totalCases={cases.length}
-                busyAction={busyAction}
                 onOpenOnboard={() => setOnboardOpen(true)}
-                onSync={handleSync}
               />
               {evidenceOpen && cases.length > 0 && (
                 <EvidenceViewer
@@ -604,8 +550,6 @@ export default function TaktCommandCenter() {
               recentEvents={recentEvents}
               onJumpToCase={handleJumpToCase}
               onOpenTab={setActiveTab}
-              onSync={handleSync}
-              onPollMail={handlePollMail}
             />
           </div>
         )}

@@ -7,11 +7,13 @@ import json
 import os
 import tempfile
 import unittest
+import zipfile
+from email.message import EmailMessage
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from pypdf import PdfReader
 
 from backend.app.agents import action_agent as agent
@@ -21,7 +23,12 @@ from backend.app.agents.followups import next_followup_at
 from backend.app.agents.reviews import review_due_cases
 from backend.app.agents.resolution import commercial_question, confirmed_shutdown, verified_commitment
 from backend.app.api.routes import AutopilotToggleRequest, dashboard, list_cases, set_autopilot_status
-from backend.app.comms.mail_client import MailClient
+from backend.app.comms.mail_client import MailClient, _extract_attachments
+from backend.app.agents.handoffs import next_handoffs, opaque_ref_tag
+from backend.app.agents.packets import _escalate_release, pending_packet
+from backend.app.agents.returns import incoming_files
+from backend.app.agents.tasks import pending_tasks, refresh_tasks
+from backend.app.detect.confirmations import confirmation_date
 from backend.app.detect.detector import commercial_schedule, run_detectors
 from backend.app.store.db import TaktDB
 from backend.app.sync.portal_sync import sync_from_portal
@@ -409,6 +416,161 @@ class TestAgentControls(unittest.TestCase):
                           (path, hashlib.sha256(content).hexdigest(), len(content), role))
         return content
 
+    def test_unsupported_document_promises_block_before_smtp(self):
+        for line in ("Please find the artwork attached.", "W załączeniu przesyłamy pakiet.",
+                     "随函附上新图纸。", "We are transmitting the official package.",
+                     "We have enclosed the file.\nA | B\nX | Y"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "Attachment"):
+                asyncio.run(agent.approve_and_send_case(self.db, self.mail, Mock(), self.cid, draft_body=line))
+        self.mail.send_email.assert_not_called()
+
+    def test_sourcing_initiates_with_authorized_memo_and_keeps_quotes_separate(self):
+        self.cid = "sourcing_award:CMP-001"
+        path = "context/volume.docx"
+        vendor = self.conn.execute("SELECT name FROM suppliers WHERE supplier_id='SUP-0099'").fetchone()[0]
+        memo = {"date": "2026-12-11", "min_share_pct": 20,
+                "parts": [{"annual_volume": 50000, "material_id": "CMP-001",
+                           "current_splits": [{"supplier_name": vendor, "share_pct": 60},
+                                              {"supplier_name": "Second Vendor", "share_pct": 40}]}]}
+        text = (f"2027 CMP-001: 50,000 pieces. {vendor} 60 %, Second Vendor 40 %. "
+                "Request a quotation from both suppliers. No source below 20 %. Internal budget: 1234567.")
+        f = self.portal / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(f, "w") as z:
+            z.writestr("word/document.xml", f'<root xmlns:w="urn:t"><w:t>{text}</w:t></root>')
+        data = f.read_bytes()
+        self.conn.execute("INSERT INTO synced_files(path,sha256,bytes,file_role) VALUES(?,?,?,'sourcing_memo')",
+                          (path, hashlib.sha256(data).hexdigest(), len(data)))
+        self.conn.execute("""INSERT INTO extracted_documents
+            (source_file,doc_type,extracted_json,verbatim_quotes_json,updated_at)
+            VALUES (?,'sourcing_memo',?,'[]','2026-12-12')""", (path, json.dumps(memo)))
+        self.conn.execute("""INSERT INTO suppliers(supplier_id,name,contact_name,contact_email,qualification_status,status)
+                          VALUES('SUP-0100','Second Vendor','Bea','bea@second.example','qualified','active')""")
+        self.conn.execute("""INSERT INTO supplier_components(supplier_id,component_id,source_file)
+                          VALUES('SUP-0100','CMP-001','file.csv')""")
+        self.conn.execute("UPDATE cases SET case_id=?, evidence_json=?,draft_to='anna@acme.example'",
+                          (self.cid, json.dumps([{"source_file":path}])))
+        self.mail.send_email.side_effect = [{"message_id": "<rfq-1>"}, {"message_id": "<rfq-2>"}]
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            for count in (1, 1, 0):
+                result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+                self.assertFalse(result["errors"])
+                self.assertEqual(result["eligible"], count)
+        first, second = [x.kwargs for x in self.mail.send_email.call_args_list]
+        self.assertEqual((first["to"], second["to"]), ("hans@acmenew.example", "bea@second.example"))
+        self.assertNotIn("Second Vendor", first["body"])
+        self.assertNotIn(vendor, second["body"])
+        book = load_workbook(io.BytesIO(first["attachments"][0][1]))
+        self.assertNotIn("1234567", str(list(book.active.values)))
+        self.assertEqual([r[2] for r in list(book.active.values)[1:]], [10000, 25000, 40000])
+        for n in range(2, 5):
+            for j, value in enumerate([10, "EUR", "DDP", "included", 15, 4500, "2099-01-01"], 4):
+                book.active.cell(n, j, value)
+        stream = io.BytesIO()
+        book.save(stream)
+        case = dict(self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone())
+        reply = {"from_email": first["to"], "in_reply_to": "<rfq-1>", "attachments": [("quote.xlsx", stream.getvalue())]}
+        self.assertEqual(incoming_files(self.db, case, reply)[1][0]["state"], "matched")
+        reply["from_email"] = second["to"]
+        self.assertFalse(incoming_files(self.db, case, reply)[0])
+
+    def test_ecn_bound_extract_schedule_and_separate_quality_request(self):
+        self.cid = "ecn_compliance:ECN-2026-81:SUP-0099"
+        path = "context/change.pdf"
+        disposition = ("Parts in stock and on purchase orders placed before the effective date may be "
+                       "used up in all products. New purchase orders to rev. D only.")
+        record = {"effective_date": "2026-12-19", "requires_supplier_written_confirmation": True,
+                  "changes": [{"ecn_id": "ECN-2026-81", "material_id": "CMP-001", "description": "Rotor",
+                               "old_rev": "C", "new_rev": "D", "disposition": disposition}]}
+        self.conn.execute("""UPDATE cases SET case_id=?,evidence_json=?,status='reply_received',
+                           draft_to='hans@acmenew.example'""", (self.cid, json.dumps([{"source_file": path}])))
+        self.conn.execute("INSERT INTO contacts(name,role,email) VALUES ('Lee Green','Quality Manager','lee@example.org')")
+        original = self.add_pdf(path, "ecn", "released 2024-12-10 effective 2026-12-19\n\n"
+                                f"ECN-2026-81 CMP-001 Rotor C D {disposition}\n\n"
+                                "Another supplier confidential\n\nQuality release: Lee Green")
+        self.conn.execute("UPDATE synced_files SET supplier_id=NULL WHERE path=?", (path,))
+        self.conn.execute("""INSERT INTO extracted_documents
+            (source_file,doc_type,extracted_json,verbatim_quotes_json,updated_at)
+            VALUES (?,'ecn',?,'[]','2026-12-12')""", (path, json.dumps(record)))
+        self.message("inbound", {"sentiment": "pushback"}, "Please send the drawing and change order.")
+        self.db.log_audit(None, "User", "autopilot_toggled",
+                          {"enabled": True, "simulation_ends_at": (datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {"emails": ["lee@example.org"]})
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        self.mail.send_email.side_effect = [{"message_id": "<scope>"}, {"message_id": "<release>"}]
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            to, subject, body, _ = agent._pending_review(self.db, case)
+            with self.assertRaises(ValueError):
+                asyncio.run(agent.approve_and_send_case(self.db, self.mail, Mock(), self.cid, actor="Takt Autopilot",
+                            draft_subject=subject, draft_body=body, draft_to="other@example.org"))
+            (self.portal / path).write_bytes(original[:-1] + b"!")
+            self.assertIsNone(agent._pending_review(self.db, case))
+            with self.assertRaises(ValueError):
+                asyncio.run(agent.approve_and_send_case(self.db, self.mail, Mock(), self.cid, actor="Takt Autopilot",
+                            draft_subject=subject, draft_body=body, draft_to=to))
+            self.mail.send_email.assert_not_called()
+            (self.portal / path).write_bytes(original)
+            self.conn.execute("UPDATE email_threads SET parsed_update_json=?", (json.dumps({"do_not_resend": True}),))
+            self.assertEqual(agent._pending_review(self.db, case)[0], "lee@example.org")
+            self.conn.execute("UPDATE email_threads SET parsed_update_json='{}'")
+            self.conn.execute("""INSERT INTO purchase_orders
+                (po_number,po_line,supplier_id,material_id,quantity,order_date,status,source_file,source_row)
+                VALUES ('4500099099','1','SUP-0099','OTHER',500,'2026-12-02','open','erp.csv',3)""")
+            for expected in (1, 1, 0):
+                result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+                self.assertEqual(result["errors"], [])
+                self.assertEqual(result["eligible"], expected)
+        external, internal = [call.kwargs for call in self.mail.send_email.call_args_list]
+        self.assertEqual(external["to"], "hans@acmenew.example")
+        self.assertEqual(internal["to"], "lee@example.org")
+        self.assertEqual(internal["attachments"][0][1], original)
+        files = dict(external["attachments"])
+        self.assertEqual(len(files), 2)
+        for filename in files:
+            self.assertIn(filename, external["body"])
+        pdf = next(blob for name, blob in files.items() if name.endswith(".pdf"))
+        text = PdfReader(io.BytesIO(pdf)).pages[0].extract_text()
+        self.assertIn("Revision C to D", text)
+        self.assertNotIn("Another supplier", text)
+        book = load_workbook(io.BytesIO(next(blob for name, blob in files.items() if name.endswith(".xlsx"))))
+        self.assertEqual(list(book.active.values)[1][0], "4500099001")
+        self.assertEqual(book.active.max_row, 2)
+        self.assertEqual(set(files.values()) | {original},
+                         {r[0] for r in self.conn.execute("SELECT content FROM case_documents")})
+        # A later internal handoff must not erase the promised supplier workbook.
+        inbound = {"from_email": to, "message_id": "<promise>", "in_reply_to": "<scope>",
+                   "body": "We will check with our plant, then update your workbook.", "subject": subject}
+        api = Mock()
+        api.generate_json = AsyncMock(return_value=({"commitment_made": True}, "offline"))
+        def ingest(messages):
+            with patch.object(agent, "run_detectors"):
+                return asyncio.run(agent._ingest_replies(self.db, self.mail, api, self.portal, messages))
+        ingest([inbound])
+        self.assertIn("promised", [t["state"] for t in pending_tasks(self.db, self.cid)])
+        book.active["F2"], book.active["G2"] = "C", 425
+        def response():
+            stream = io.BytesIO()
+            book.save(stream)
+            mime = EmailMessage()
+            mime.set_content("Return for review.")
+            mime.add_attachment(stream.getvalue(), maintype="application", subtype="octet-stream",
+                                filename="../../return.XLSX")
+            return dict(inbound, message_id="<return>", in_reply_to="<promise>", references="<scope> <promise>",
+                        attachments=_extract_attachments(mime), body="Here is the completed workbook.")
+        returned = response()
+        for col, bad in (("A2", "wrong"), ("D2", "2020-01-01"), ("F2", "E"), ("G2", 1001), ("G2", "=3+2")):
+            old = book.active[col].value
+            book.active[col] = bad
+            self.assertEqual(incoming_files(self.db, dict(case), response())[1][0]["state"], "exception")
+            book.active[col] = old
+        self.assertFalse(incoming_files(self.db, dict(case), dict(returned, from_email="stranger@example.org"))[0])
+        self.assertEqual(ingest([returned, returned])["processed"], 1)
+        archived = self.conn.execute("SELECT filename,content FROM case_documents WHERE kind='received'").fetchone()
+        self.assertEqual(tuple(archived), ("1-return.xlsx", returned["attachments"][0][1]))
+        tasks = pending_tasks(self.db, self.cid)
+        self.assertIn("Rev. C: 425", next(t["note"] for t in tasks if t["state"] == "matched"))
+        self.assertEqual(self.conn.execute("SELECT quantity FROM purchase_orders WHERE po_number='4500099001'").fetchone()[0], 1000)
+
     def test_schedule_mime_archive_and_finance_confirmation(self):
         self.seed_claim()
         self.message("inbound", {"sentiment": "pushback"}, "Please send the PO numbers and claimed basis.")
@@ -644,3 +806,283 @@ class TestAgentControls(unittest.TestCase):
         self.addCleanup(reopened.close)
         for row in reopened.conn.execute("SELECT details_json FROM audit_log WHERE action='test'"):
             self.assertEqual(json.loads(row[0])["errors"], ["429 https://example.org/generate"])
+
+    def _xlsx_bytes(self, rows: list[list[object]], sheet_title: str = "Schedule") -> bytes:
+        wb = Workbook()
+        ws = wb.active
+        ws.title = sheet_title
+        for row in rows:
+            ws.append(row)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    def test_rfq_structured_tiers_exceptions_and_comparison_brief(self):
+        self.conn.execute("""INSERT INTO contacts(name,role,email)
+                          VALUES ('Elena Rostova','Head of Procurement','head@acme.example')""")
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {"emails": ["head@acme.example"]})
+        self.conn.execute("""INSERT INTO suppliers(supplier_id,name,contact_name,contact_email,status,qualification_status)
+                          VALUES ('SUP-0088','Beta Supply','Bea Beta','bea@beta.example','active','qualified')""")
+        self.conn.execute("""INSERT OR IGNORE INTO supplier_components(supplier_id,component_id,lead_time_days,moq,unit_price,currency)
+                          VALUES ('SUP-0099','CMP-001',14,100,10,'EUR'),('SUP-0088','CMP-001',14,100,11,'EUR')""")
+        cid = "sourcing_award:CMP-001"
+        memo_path = "context/volume_rfq.docx"
+        vendor = self.conn.execute("SELECT name FROM suppliers WHERE supplier_id='SUP-0099'").fetchone()[0]
+        memo = {"date": "2026-12-11", "min_share_pct": 20, "award_year": "2027",
+                "parts": [{"annual_volume": 12000, "material_id": "CMP-001",
+                           "current_splits": [{"supplier_name": vendor, "share_pct": 60},
+                                              {"supplier_name": "Beta Supply", "share_pct": 40}]}]}
+        doc_text = (f"2027 CMP-001: 12,000 pieces. {vendor} 60 %, Beta Supply 40 %. "
+                    "Request a quotation from both suppliers. No source below 20 %. Signed Elena Rostova.")
+        memo_file = self.portal / memo_path
+        memo_file.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(memo_file, "w") as z:
+            z.writestr("word/document.xml", f'<root xmlns:w="urn:t"><w:t>{doc_text}</w:t></root>')
+        memo_bytes = memo_file.read_bytes()
+        self.conn.execute("INSERT INTO synced_files(path,sha256,bytes,file_role) VALUES(?,?,?,'sourcing_memo')",
+                          (memo_path, hashlib.sha256(memo_bytes).hexdigest(), len(memo_bytes)))
+        self.conn.execute("""INSERT INTO extracted_documents
+            (source_file,doc_type,extracted_json,verbatim_quotes_json,updated_at)
+            VALUES (?,'sourcing_memo',?,'[]','2026-12-12')""", (memo_path, json.dumps(memo)))
+        self.conn.execute("""INSERT OR REPLACE INTO cases
+            (case_id,case_type,severity,status,supplier_id,material_id,title,summary,impact_eur,options_json,evidence_json,autonomy_policy_key,created_at,updated_at)
+            VALUES (?,'sourcing_award','high','awaiting_approval','SUP-0099','CMP-001','Sourcing','Annual RFQ',0,?,?,'routine_oa_chase','2026-12-01','2026-12-01')""",
+            (cid, json.dumps({"annual_volume": 12000, "baseline": "100% SUP-0099"}), json.dumps([{"source_file": memo_path}])))
+        rfq_headers = [
+            "Material", "Year", "Indicative annual qty", "Unit price", "Currency",
+            "Delivery term", "Freight & duty basis", "Lead time (days)", "Firm monthly capacity", "Valid until",
+        ]
+        sent_rfq = self._xlsx_bytes([
+            rfq_headers,
+            ["CMP-001", "2027", 12000, "", "", "", "", "", "", ""],
+        ])
+        for req_id, msg_id, to_mail in ((101, "<rfq-a@takt>", "hans@acmenew.example"), (102, "<rfq-b@takt>", "bea@beta.example")):
+            self.conn.execute(
+                """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,body,message_id,timestamp)
+                   VALUES (?,?,'outbound','buyer@acme.example',?,'Volume RFQ | 2027 | CMP-001','Please quote',?,'2026-12-01T10:00:00Z')""",
+                (req_id, cid, to_mail, msg_id),
+            )
+            self.conn.execute(
+                "INSERT INTO case_documents(case_id,thread_id,kind,filename,content,created_at) VALUES (?,?,'sent','RFQ.xlsx',?,'2026-12-01')",
+                (cid, req_id, sent_rfq),
+            )
+        case = dict(self.conn.execute("SELECT * FROM cases WHERE case_id=?", (cid,)).fetchone())
+        bad_quote = self._xlsx_bytes([
+            rfq_headers,
+            ["CMP-001", "2027", 12000, 9.5, "ZZZ", "TBD", "N/A", 20, 400, "2020-01-01"],
+        ])
+        good_quote = self._xlsx_bytes([
+            rfq_headers,
+            ["CMP-001", "2027", 12000, 10.2, "EUR", "DDP", "Supplier pays freight & duty", 21, 1200, "2099-12-31"],
+        ])
+        _, docs_a = incoming_files(self.db, case, {
+            "from_email": "hans@acmenew.example", "in_reply_to": "<rfq-a@takt>",
+            "attachments": [("rfq_a.xlsx", bad_quote)],
+        })
+        self.assertEqual(docs_a[0]["state"], "exception")
+        self.assertEqual(docs_a[0]["tiers"][0]["source_cells"], "Schedule!D2:J2")
+        exceptions_joined = " ".join(docs_a[0]["exceptions"])
+        for marker in ("unrecognized currency ZZZ", "invalid delivery term TBD", "short by 600/mo", "expired"):
+            self.assertIn(marker, exceptions_joined)
+        _, docs_b = incoming_files(self.db, case, {
+            "from_email": "bea@beta.example", "in_reply_to": "<rfq-b@takt>",
+            "attachments": [("rfq_b.xlsx", good_quote)],
+        })
+        self.assertEqual(docs_b[0]["state"], "matched")
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,parsed_update_json,timestamp)
+               VALUES (201,?,'inbound','hans@acmenew.example','buyer@acme.example','<rfq-a@takt>','Re: Volume RFQ',?,'2026-12-02T10:00:00Z'),
+                      (202,?,'inbound','bea@beta.example','buyer@acme.example','<rfq-b@takt>','Re: Volume RFQ',?,'2026-12-02T11:00:00Z')""",
+            (cid, json.dumps({"documents": docs_a}), cid, json.dumps({"documents": docs_b})),
+        )
+        case_row = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (cid,)).fetchone()
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            packet = pending_packet(self.db, case_row, lambda _: True)
+        self.assertIsNotNone(packet)
+        self.assertEqual(packet[0], "head@acme.example")
+        self.assertEqual(packet[1], "RFQ comparison | 2027 | CMP-001")
+        pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(packet[3][1])).pages)
+        self.assertIn("Acme New", pdf_text)
+        self.assertIn("Beta Supply", pdf_text)
+        self.assertIn("Schedule!D2:J2", pdf_text)
+
+    def test_manual_match_broken_chain_and_confirmation_list_filter(self):
+        rev_headers = ["PO", "Line", "Material", "Order date", "Open qty", "Revision", "Supplier units made"]
+        sent_rev = self._xlsx_bytes([rev_headers, ["4500099001", "1", "CMP-001", "2026-12-01", 100, "", ""]])
+        returned_rev = self._xlsx_bytes([rev_headers, ["4500099001", "1", "CMP-001", "2026-12-01", 100, "B", 25]])
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,body,message_id,timestamp)
+               VALUES (301,?,'outbound','buyer@acme.example','hans@acmenew.example','Revision scope | ECN-1 | CMP-001','Fill sheet','<rev-1@takt>','2026-12-01T10:00:00Z'),
+                      (302,?,'outbound','buyer@acme.example','hans@acmenew.example','Tooling alternatives | ECN-1 | CMP-001','Tooling','<tool-1@takt>','2026-12-02T10:00:00Z')""",
+            (self.cid, self.cid),
+        )
+        self.conn.execute(
+            "INSERT INTO case_documents(case_id,thread_id,kind,filename,content,created_at) VALUES (?,301,'sent','rev.xlsx',?,'2026-12-01')",
+            (self.cid, sent_rev),
+        )
+        case = dict(self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone())
+        # Same sender replies on secondary outbound (#302) without References back to #301 -> manual_match
+        files_chain, docs_chain = incoming_files(self.db, case, {
+            "from_email": "hans@acmenew.example", "in_reply_to": "<tool-1@takt>",
+            "attachments": [("filled.xlsx", returned_rev)],
+        })
+        self.assertEqual(len(files_chain), 1)
+        self.assertEqual(docs_chain[0]["state"], "manual_match")
+        self.assertEqual(docs_chain[0]["candidate_request_id"], 301)
+        # Headerless subject-only return from verified sender -> manual_match
+        files_nohdr, docs_nohdr = incoming_files(self.db, case, {
+            "from_email": "hans@acmenew.example", "attachments": [("filled.xlsx", returned_rev)],
+        })
+        self.assertEqual(len(files_nohdr), 1)
+        self.assertEqual(docs_nohdr[0]["state"], "manual_match")
+        # Packing list sharing PO suffix must be ignored when an OA PDF exists
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            self.add_pdf("suppliers/SUP-0099_Acme_New/PL_NHMU_4500099001.pdf", "order_confirmation",
+                         "PO 4500099001\n00010 CMP-001 1000 12.50 EUR 2026-12-01")
+            self.add_pdf("suppliers/SUP-0099_Acme_New/OA999_4500099001.pdf", "order_confirmation",
+                         "PO 4500099001\n00010 CMP-001 1000 12.50 EUR 2026-12-05")
+            line = self.conn.execute("SELECT * FROM purchase_orders WHERE po_number='4500099001'").fetchone()
+            confirmed = confirmation_date(self.db, line)
+            self.assertEqual(confirmed, (date(2026, 12, 5), "suppliers/SUP-0099_Acme_New/OA999_4500099001.pdf"))
+
+    def test_alternate_stock_opaque_ref_and_multi_turn_handoffs(self):
+        self.conn.execute("""INSERT INTO contacts(name,role,email) VALUES
+                          ('Elena Rostova','Head of Procurement','head@acme.example'),
+                          ('Alice Buyer','Buyer','buyer2@acme.example'),
+                          ('Casey Red','Logistics Planner','logistics@acme.example')""")
+        self.db.log_audit(None, "User", "internal_inboxes_configured",
+                          {"emails": ["head@acme.example", "buyer2@acme.example", "logistics@acme.example"]})
+        # 1. Alternate stock inquiry uses [Ref: TKT-...] and hides incumbent case_id; reply resolves back & triggers Alternate stock decision
+        self.conn.execute("""INSERT INTO suppliers(supplier_id,name,contact_name,contact_email,status,qualification_status)
+                          VALUES ('SUP-0077','Nordic Backup','Nora Nord','nora@nordic.example','active','qualified')""")
+        self.conn.execute("""INSERT OR IGNORE INTO supplier_components(supplier_id,component_id,lead_time_days,moq,unit_price,currency)
+                          VALUES ('SUP-0077','CMP-001',10,50,12,'EUR')""")
+        self.conn.execute("""UPDATE purchase_orders SET buyer='Alice Buyer',requested_date='2026-12-01',
+                          promised_date='2026-12-15' WHERE po_number='4500099001'""")
+        slip_cid = "delivery_slip:SUP-0099"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,created_at,updated_at)
+                          VALUES (?,'delivery_slip','high','agent_sent','SUP-0099','CMP-001','Slip','Slip','[]','[]','routine_oa_chase','2026-12-01','2026-12-01')""", (slip_cid,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,body,message_id,timestamp)
+               VALUES (401,?,'outbound','buyer@acme.example','buyer2@acme.example','Alternate capacity check | CMP-001','Check','<alt-chk@takt>','2026-12-01T10:00:00Z'),
+                      (402,?,'inbound','buyer2@acme.example','buyer@acme.example','Re: Alternate capacity check | CMP-001','Please ask them directly: Nordic Backup.','<alt-reply@ext>','2026-12-01T11:00:00Z')""",
+            (slip_cid, slip_cid),
+        )
+        self.conn.execute("UPDATE email_threads SET in_reply_to='<alt-chk@takt>' WHERE id=402")
+        slip_row = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (slip_cid,)).fetchone()
+        handoffs = list(next_handoffs(self.db, slip_row))
+        self.assertEqual(len(handoffs), 1)
+        to_alt, subj_alt, body_alt, _ = handoffs[0]
+        self.assertEqual(to_alt, "nora@nordic.example")
+        self.assertNotIn("SUP-0099", body_alt)
+        tag = opaque_ref_tag(slip_cid, "nora@nordic.example")
+        self.assertIn(tag, body_alt)
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,body,message_id,timestamp)
+               VALUES (403,?,'outbound','buyer@acme.example','nora@nordic.example',?,?,?,'2026-12-01T12:00:00Z')""",
+            (slip_cid, subj_alt, body_alt, "<stock-q@takt>"),
+        )
+        self.assertEqual(
+            agent._match_case_for_message(self.db, {"subject": "Stock quote", "body": f"Here is stock. {tag}"})["case_id"],
+            slip_cid,
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp)
+               VALUES (404,?,'inbound','nora@nordic.example','buyer@acme.example','<stock-q@takt>','Re: Stock','500 units ready 2026-12-10.',?,'2026-12-01T13:00:00Z')""",
+            (slip_cid, json.dumps({"summary_en": "500 units ready Dec 10."})),
+        )
+        dec_handoffs = list(next_handoffs(self.db, slip_row))
+        self.assertEqual((dec_handoffs[0][0], dec_handoffs[0][1]), ("buyer2@acme.example", "Alternate stock decision | CMP-001"))
+        # 2. line_stop Shipment reference | handoff
+        stop_cid = "line_stop:CMP-001:4500099001"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,po_number,days_of_cover_true,title,summary,options_json,evidence_json,autonomy_policy_key,created_at,updated_at)
+                          VALUES (?,'line_stop','critical','agent_sent','SUP-0099','CMP-001','4500099001',1.5,'Stop','Stop','[]','[]','routine_oa_chase','2026-12-01','2026-12-01')""",
+                          (stop_cid,))
+        self.conn.execute("INSERT INTO shipments(shipment_id,supplier_id,po_numbers,reference,status,eta,source_file,source_row) VALUES ('SHP-1','SUP-0099','4500099001','AWB-778','in_transit','2026-12-14','shipments.csv',1)")
+        self.conn.execute("INSERT INTO stock_batches(material_id,quantity,snapshot_date,source_file,source_row) VALUES ('CMP-001',250,'2026-12-01','stock.csv',1)")
+        old_ts = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (410,?,'outbound','buyer@acme.example','buyer2@acme.example','Contingency review | CMP-001','<c@takt>',?),
+                      (411,?,'outbound','buyer@acme.example','logistics@acme.example','Receiving window | CMP-001 | PO 4500099001','<rw@takt>',?)""",
+            (stop_cid, old_ts, stop_cid, old_ts),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,timestamp)
+               VALUES (412,?,'inbound','logistics@acme.example','buyer@acme.example','<rw@takt>','Re: Receiving window','Need shipment reference or AWB.',?)""",
+            (stop_cid, old_ts),
+        )
+        stop_handoffs = list(next_handoffs(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (stop_cid,)).fetchone()))
+        self.assertEqual((stop_handoffs[0][0], stop_handoffs[0][1]), ("logistics@acme.example", "Shipment reference | CMP-001 | PO 4500099001"))
+        self.assertIn("AWB-778", stop_handoffs[0][2])
+        # 3. price_drift Commercial counteroffer | escalation after supplier responds to Counterproposal |
+        self.conn.execute("""UPDATE purchase_orders SET unit_price=12.50,currency='EUR' WHERE po_number='4500099001'""")
+        self.conn.execute("""INSERT OR REPLACE INTO contract_terms(supplier_id,annex_prices_json,source_file)
+                          VALUES ('SUP-0099',?,'contract.pdf')""",
+                          (json.dumps([{"material_id": "CMP-001", "unit_price": 10, "currency": "EUR"}]),))
+        pd_cid = "price_drift:SUP-0099"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,po_number,title,summary,options_json,evidence_json,autonomy_policy_key,created_at,updated_at)
+                          VALUES (?,'price_drift','high','reply_received','SUP-0099','CMP-001','4500099001','Drift','Drift','[]','[]','routine_oa_chase','2026-12-01','2026-12-01')""", (pd_cid,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (420,?,'outbound','buyer@acme.example','hans@acmenew.example','Re: Interim protection for open orders','<ip@takt>','2026-12-01T10:00:00Z'),
+                      (422,?,'outbound','buyer@acme.example','hans@acmenew.example','Counterproposal | PO 4500099001 | CMP-001','<cp@takt>','2026-12-01T12:00:00Z')""",
+            (pd_cid, pd_cid),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp)
+               VALUES (421,?,'inbound','hans@acmenew.example','buyer@acme.example','<ip@takt>','Re: Interim','We propose to hold EUR 12.50 on PO 4500099001.',?,'2026-12-01T11:00:00Z'),
+                      (423,?,'inbound','hans@acmenew.example','buyer@acme.example','<cp@takt>','Re: Counterproposal','Best we can offer is EUR 11.80.',?,'2026-12-01T13:00:00Z')""",
+            (pd_cid, "{}", pd_cid, json.dumps({"summary_en": "Offered EUR 11.80 counter."})),
+        )
+        pd_handoffs = list(next_handoffs(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (pd_cid,)).fetchone()))
+        self.assertEqual((pd_handoffs[0][0], pd_handoffs[0][1]), ("head@acme.example", "Commercial counteroffer | PO 4500099001 | CMP-001"))
+        # 4. ecn_compliance Tooling review | & Engineering custodian needed | loop-breaker
+        self.conn.execute("""INSERT INTO contacts(name,role,email) VALUES ('Morgan Green','Quality Manager','quality@acme.example')""")
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {
+            "emails": ["head@acme.example", "buyer2@acme.example", "logistics@acme.example", "quality@acme.example"],
+        })
+        ecn_cid = "ecn_compliance:ECN-1:SUP-0099"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,created_at,updated_at)
+                          VALUES (?,'ecn_compliance','high','reply_received','SUP-0099','CMP-001','ECN','ECN','[]','[]','routine_oa_chase','2026-12-01','2026-12-01')""", (ecn_cid,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (430,?,'outbound','buyer@acme.example','quality@acme.example','Controlled release needed | ECN-1 | CMP-001','<q@takt>','2026-12-01T10:00:00Z'),
+                      (432,?,'outbound','buyer@acme.example','head@acme.example','Engineering owner needed | ECN-1 | CMP-001','<eo@takt>','2026-12-01T12:00:00Z'),
+                      (434,?,'outbound','buyer@acme.example','hans@acmenew.example','Tooling alternatives | ECN-1 | CMP-001','<ta@takt>','2026-12-01T14:00:00Z')""",
+            (ecn_cid, ecn_cid, ecn_cid),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp)
+               VALUES (431,?,'inbound','quality@acme.example','buyer@acme.example','<q@takt>','Re: Controlled release','We do not hold these files.',?,'2026-12-01T11:00:00Z'),
+                      (433,?,'inbound','head@acme.example','buyer@acme.example','<eo@takt>','Re: Engineering owner','Please check with Morgan in Quality.',?,'2026-12-01T13:00:00Z'),
+                      (435,?,'inbound','hans@acmenew.example','buyer@acme.example','<ta@takt>','Re: Tooling','Capped amortization EUR 15,000.',?,'2026-12-01T15:00:00Z')""",
+            (ecn_cid, "{}", ecn_cid, "{}", ecn_cid, json.dumps({"summary_en": "Capped amortization EUR 15,000."})),
+        )
+        ecn_row = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ecn_cid,)).fetchone()
+        ecn_handoffs = list(next_handoffs(self.db, ecn_row))
+        self.assertEqual((ecn_handoffs[0][0], ecn_handoffs[0][1]), ("head@acme.example", "Tooling review | ECN-1 | CMP-001"))
+        custodian = list(_escalate_release(self.db, ecn_row, "ECN-1", "Rev. B drawing"))
+        self.assertEqual((custodian[0][0], custodian[0][1]), ("head@acme.example", "Engineering custodian needed | ECN-1 | CMP-001"))
+
+    def test_task_supersede_deduplicate_and_main_db_lock(self):
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,body,message_id,parsed_update_json,timestamp) VALUES
+               (501,?,'outbound','buyer@acme.example','hans@acmenew.example','Planning recommendation | CMP-001','v1','<pr1@takt>','{}','2026-12-01T10:00:00Z'),
+               (502,?,'outbound','buyer@acme.example','hans@acmenew.example','Planning recommendation | CMP-001','Supersedes v1','<pr2@takt>','{}','2026-12-01T11:00:00Z'),
+               (503,?,'inbound','hans@acmenew.example','buyer@acme.example','Re: PR','Will return by Dec 20','<pr1@takt>',?,'2026-12-01T12:00:00Z'),
+               (504,?,'inbound','hans@acmenew.example','buyer@acme.example','Re: PR2','Updated commitment by Dec 20','<pr2@takt>',?,'2026-12-01T13:00:00Z')""",
+            (
+                self.cid, self.cid, self.cid,
+                json.dumps({"response_due_date": "2026-12-20", "commitment_made": True, "summary_en": "First promise"}),
+                self.cid,
+                json.dumps({"response_due_date": "2026-12-20", "commitment_made": True, "summary_en": "Updated promise"}),
+            ),
+        )
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        refresh_tasks(self.db, case)
+        open_tasks = pending_tasks(self.db, self.cid)
+        self.assertEqual(len(open_tasks), 1)
+        self.assertEqual(open_tasks[0]["note"], "Updated promise")
+        main_src = (Path(__file__).resolve().parents[1] / "app" / "api" / "main.py").read_text(encoding="utf-8")
+        self.assertIn("db_lock=app.state.db_lock", main_src)

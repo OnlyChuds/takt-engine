@@ -195,6 +195,7 @@ class ApiAndGuardrailsTests(unittest.TestCase):
             with db.conn:
                 for row in (
                     ("price_drift:SUP-1", "commercial_leakage", "high", "PD", "S", 1000.0, "price_dispute", "open"),
+                    ("aql_stock:GR-1", "erp_governance", "high", "AQL", "S", 305.0, "sap_correction", "open"),
                     ("ld_claim:SUP-1", "commercial_leakage", "high", "LD", "S", 500.0, "ld_claim", "open"),
                     ("amendment_trap:SUP-1", "commercial_leakage", "critical", "Trap", "S", 500.0, "contract_renewal", "open"),
                     ("contract_cliff:SUP-1", "commercial_leakage", "critical", "Cliff", "S", 10000.0, "contract_renewal", "open"),
@@ -214,6 +215,7 @@ class ApiAndGuardrailsTests(unittest.TestCase):
                     )
             m = compute_portfolio_metrics(db)
             self.assertEqual(m["recoverable_eur"], 1500.0)
+            self.assertEqual(m["stock_correction_eur"], 305.0)
             self.assertEqual(m["spend_at_risk_eur"], 10000.0)
             self.assertEqual(m["sourcing_savings_eur"], 2500.0)
             self.assertEqual(m["line_stop_exposure_eur"], 2000.0)

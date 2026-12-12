@@ -7,9 +7,7 @@ import {
   Cpu,
   Database,
   FileText,
-  Loader2,
   Mail,
-  RefreshCw,
   ScanSearch,
   Send,
   ShieldCheck,
@@ -40,8 +38,6 @@ export interface AgentTopologyViewProps {
   recentEvents: SseEvent[];
   onJumpToCase: (caseId: string) => void;
   onOpenTab: (tab: ActiveTab) => void;
-  onSync?: () => void;
-  onPollMail?: () => void;
 }
 
 type AgentId =
@@ -162,8 +158,6 @@ export function AgentTopologyView({
   recentEvents,
   onJumpToCase,
   onOpenTab,
-  onSync,
-  onPollMail,
 }: AgentTopologyViewProps) {
   const [selectedId, setSelectedId] = useState<AgentId>("reconcile");
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -669,41 +663,6 @@ export function AgentTopologyView({
             Autonomous ingestion, deterministic ground-truth reconciliation, and
             closed-loop supplier execution.
           </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="mr-1 hidden font-mono text-[11px] text-[#6E6E73] md:inline">
-            Select a node to inspect
-          </span>
-          {onPollMail && (
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={onPollMail}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white px-3 text-xs font-medium text-[#1D1D1F] shadow-sm ring-1 ring-black/[0.06] transition-colors hover:bg-[#F5F5F7] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {busyAction === "poll" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5856D6]" />
-              ) : (
-                <Mail className="h-3.5 w-3.5 text-[#6E6E73]" />
-              )}
-              <span>Check Replies</span>
-            </button>
-          )}
-          {onSync && (
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={onSync}
-              className="apple-pill-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${
-                  busyAction === "sync" ? "animate-spin" : ""
-                }`}
-              />
-              <span>Sync Portal</span>
-            </button>
-          )}
         </div>
       </header>
 

@@ -15,7 +15,7 @@ import re
 import smtplib
 import sqlite3
 import zipfile
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
 from xml.etree import ElementTree as ET
@@ -36,6 +36,7 @@ from backend.app.extract.gemini_client import GeminiClient
 from backend.app.store.db import DEFAULT_DB_PATH, TaktDB, utc_now_iso
 from backend.app.store.events import event_bus
 from backend.app.store.metrics import compute_portfolio_metrics
+from backend.app.agents.tasks import pending_tasks
 from backend.app.sync.portal_sync import sync_from_portal
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -181,6 +182,7 @@ def _get_case_detail(db: TaktDB, case_id: str) -> dict[str, Any]:
         **case_dict,
         **_import_action_agent().automation_summary(db, row),
         "closure_record": closure_record(db, case_id) if row["status"] == "resolved" else None,
+        "tasks": pending_tasks(db, case_id),
         "documents": [dict(row) for row in db.conn.execute(
             """SELECT id,thread_id,kind,filename,created_at FROM case_documents
                WHERE case_id=? ORDER BY id DESC""", (case_id,),
@@ -464,8 +466,9 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
     )
 
     resolved_cases = sum(1 for c in case_rows if c.get("status") == "resolved")
+    documented = {c["case_id"] for c in case_rows if c["status"] == "resolved" and closure_record(db, c["case_id"])}
     resolved_value_eur = round(
-        sum(float(c.get("impact_eur") or 0.0) for c in case_rows if c.get("status") == "resolved"),
+        sum(float(c.get("impact_eur") or 0.0) for c in case_rows if c["case_id"] in documented),
         2,
     )
     contacted_cases = db.conn.execute(
@@ -500,8 +503,7 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
     agent_performance = {
         "resolved_cases": resolved_cases,
         "resolved_value_eur": resolved_value_eur,
-        "documented_closures": sum(bool(closure_record(db, c["case_id"])) for c in case_rows
-                                   if c["status"] == "resolved"),
+        "documented_closures": len(documented),
         "commitment_flags": commitment_flags,
         "commitments_secured": len(quoted),
         "settlements_pending_review": db.conn.execute(

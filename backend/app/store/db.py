@@ -438,6 +438,18 @@ class TaktDB:
                 finding TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS case_tasks (
+                case_id TEXT NOT NULL,
+                request_id INTEGER NOT NULL REFERENCES email_threads(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL,
+                deliverable TEXT NOT NULL,
+                state TEXT NOT NULL,
+                due_date TEXT,
+                evidence_id INTEGER REFERENCES email_threads(id) ON DELETE SET NULL,
+                note TEXT NOT NULL,
+                PRIMARY KEY(case_id,request_id)
+            );
+
             CREATE TABLE IF NOT EXISTS case_documents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 case_id TEXT NOT NULL,

@@ -44,12 +44,11 @@ def _build_deterministic_commercial_summary(
     """Build exact Python-computed commercial recovery breakdown matching portfolio metrics."""
     price_drift_eur = round(float(metrics.get("price_drift_eur") or 0.0), 2)
     ld_claim_eur = round(float(metrics.get("ld_claim_eur") or 0.0), 2)
-    stock_correction_eur = round(float(metrics.get("stock_correction_eur") or 0.0), 2)
     total_recoverable_eur = round(
         float(
-            metrics.get("recoverable_eur")
+            metrics["recoverable_eur"]
             if metrics.get("recoverable_eur") is not None
-            else (price_drift_eur + ld_claim_eur + stock_correction_eur)
+            else (price_drift_eur + ld_claim_eur)
         ),
         2,
     )
@@ -80,7 +79,7 @@ def _build_deterministic_commercial_summary(
                 "amount_eur": price_drift_eur,
                 "action": _pick_action(
                     ("price", "drift"),
-                    "Issue formal credit-note demands and reset open PO prices to signed Annex A baselines.",
+                    "Reconcile billed prices and written price authority. Seek credits for verified differences.",
                 ),
             },
             {
@@ -88,15 +87,7 @@ def _build_deterministic_commercial_summary(
                 "amount_eur": ld_claim_eur,
                 "action": _pick_action(
                     ("ld", "liquidated", "damage"),
-                    "Enforce contractual late-delivery LD claims or apply as negotiation offset on LTA renewals.",
-                ),
-            },
-            {
-                "category": "ERP & Quality Stock Valuation",
-                "amount_eur": stock_correction_eur,
-                "action": _pick_action(
-                    ("erp", "quality", "stock", "migo", "aql"),
-                    "Post SAP MIGO reversals and block or re-inspect AQL-failed inventory lots.",
+                    "Reconcile delivery claims and exceptions before seeking a written settlement.",
                 ),
             },
         ],

@@ -55,6 +55,49 @@ def next_action(db: TaktDB, case: sqlite3.Row | dict) -> str | None:
     if not sent:
         return None
     ref = f"#{latest['id']}"
+    if subject.startswith("RFQ comparison |"):
+        return f"Review the RFQ comparison and feasibility exceptions with {recipient} ({ref}) before choosing any split."
+    if subject.startswith("Shipment reference |"):
+        return f"Await {recipient}’s dock-slot and shift-coverage confirmation against the booked shipment ({ref})."
+    if subject.startswith("Engineering custodian needed |"):
+        return f"Await the named Engineering custodian and transfer route from {recipient} ({ref}); do not re-ask Quality."
+    if subject.startswith("Tooling review |"):
+        return f"Verify recurring price, capacity ceiling, tooling ownership and cost cap with {recipient} ({ref}) before accepting share terms."
+    if subject.startswith("Alternate stock decision |"):
+        return f"Decide alternate stock quantities, freight approval and arrival window with {recipient} ({ref})."
+    if subject.startswith("Commercial counteroffer |"):
+        return f"Review supplier price counteroffer with {recipient} ({ref}); keep separate from tooling and prior invoices."
+    if subject.startswith("Volume RFQ |"):
+        return ("Reconcile each returned quotation with its own volume tiers. Compare freight, duty, capacity "
+                "and approval conditions before making any allocation proposal.")
+    if subject.startswith("Tooling alternatives |"):
+        return ("Verify tooling cost, ownership and lead time separately from the unit price. Track the "
+                "revision workbook and Engineering release independently. No production change authorized.")
+    if subject.startswith(("Revision pricing gate |", "Engineering owner needed |")):
+        return f"Obtain the controlled release owner and transfer reference from {recipient} ({ref}). Do not use an old-revision quote."
+    if subject.startswith(("Consumption check |", "Order coverage check |")):
+        return "Combine the buyer's open balances with Logistics' dated demand and stock. Prepare a one-page procurement recommendation."
+    if subject.startswith("Planning recommendation |"):
+        return f"Review the planning recommendation with {recipient} ({ref}); request only a verified incremental shortfall."
+    if subject.startswith("Buyer waiver check |"):
+        return f"Await the dated buyer exception record from {recipient} ({ref}). Preserve the supplier's review deadline."
+    if subject.startswith("Counterproposal |"):
+        return f"Compare {recipient}’s written counteroffer against the signed rate and unbilled quantities. No credit inferred."
+    if subject.startswith("Receiving window |"):
+        return f"Verify the actual uncovered shift and inbound slot with {recipient} ({ref}) before expediting."
+    if subject.startswith("Stock availability |"):
+        return f"Compare {recipient}’s uncommitted stock and arrival date against existing allocation. Do not count open orders twice."
+    if subject.startswith("Qualification and pricing correction |"):
+        return "Disregard the earlier savings estimate. Obtain comparable price tiers, capacity and the signed quality release."
+    if subject.startswith("Controlled release needed |"):
+        return (f"Await the controlled file and supplier release route from {recipient} ({ref}). "
+                "Verify the revision and written approval before transmitting technical files.")
+    if subject.startswith("Revision scope |"):
+        return (f"Scope summary sent to {recipient} ({ref}). Obtain the controlled revision file and release "
+                "before requesting production confirmation. Preserve prior-order run-out rights.")
+    if subject.startswith("Sourcing decision brief |"):
+        return (f"Options sent to {recipient} ({ref}). Verify qualification, landed costs and capacity "
+                "through the controlled award process. No commitment made.")
     if subject.startswith("Alternate capacity check |"):
         return f"Await {recipient}’s alternate capacity, earliest arrival and cost ({ref}). Compare against supplier recovery before switching."
     if subject.startswith("Planning input needed |"):

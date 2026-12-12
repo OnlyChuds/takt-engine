@@ -10,7 +10,6 @@ import {
   Inbox,
   Loader2,
   PlugZap,
-  RefreshCw,
   Reply,
   Send,
 } from "lucide-react";
@@ -44,9 +43,7 @@ export interface CaseWorkbenchProps {
   onRefreshCase: (caseId: string) => Promise<void>;
   onNotify: (kind: "success" | "error" | "info", message: string) => void;
   totalCases?: number;
-  busyAction?: string | null;
   onOpenOnboard?: () => void;
-  onSync?: () => void;
 }
 
 function severityDotClass(severity: string): string {
@@ -301,9 +298,7 @@ export function CaseWorkbench({
   onRefreshCase,
   onNotify,
   totalCases = 0,
-  busyAction = null,
   onOpenOnboard,
-  onSync,
 }: CaseWorkbenchProps) {
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [draftTo, setDraftTo] = useState("");
@@ -422,8 +417,8 @@ export function CaseWorkbench({
             contract leakage, and policy-governed supplier outreach.
           </p>
 
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-            {onOpenOnboard && (
+          {onOpenOnboard && (
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
                 onClick={onOpenOnboard}
@@ -432,23 +427,8 @@ export function CaseWorkbench({
                 <PlugZap className="h-4 w-4" />
                 <span>Connect Plant</span>
               </button>
-            )}
-            {onSync && (
-              <button
-                type="button"
-                disabled={busyAction !== null}
-                onClick={onSync}
-                className="inline-flex h-9 items-center gap-2 rounded-md bg-[#F5F5F7] px-5 text-[13px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-4 w-4 text-[#6E6E73] ${
-                    busyAction === "sync" ? "animate-spin" : ""
-                  }`}
-                />
-                <span>Sync Portal</span>
-              </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </section>
     );
@@ -755,6 +735,21 @@ export function CaseWorkbench({
           </section>
         )}
 
+        {!isClosedCase && !!caseDetail.tasks?.length && (
+          <details className="rounded-lg border border-black/[0.08] p-4 text-xs">
+            <summary className="cursor-pointer text-sm font-semibold">
+              Outstanding work ({caseDetail.tasks.length})
+            </summary>
+            {caseDetail.tasks.map((task) => (
+              <div key={task.request_id} className="mt-3 border-t border-black/[0.06] pt-2 leading-relaxed">
+                <strong>{task.owner} · {task.state}</strong>
+                {task.due_date && ` · Due ${task.due_date}`}
+                <p>#{task.request_id} · {task.deliverable}</p>
+                <p className="text-[#555560]">{task.note}{task.evidence_id && ` (#${task.evidence_id})`}</p>
+              </div>
+            ))}
+          </details>
+        )}
         {!!caseDetail.documents?.length && (
           <section className="rounded-lg border border-black/[0.08] p-4">
             <h2 className="mb-2 text-sm font-semibold">Case documents</h2>
@@ -762,7 +757,7 @@ export function CaseWorkbench({
               <DocumentLink
                 key={doc.id}
                 file={doc}
-                recipient={caseDetail.threads.find((msg) => msg.id === doc.thread_id)?.to_email}
+                recipient={caseDetail.threads.find((msg) => msg.id === doc.thread_id)?.[doc.kind === "received" ? "from_email" : "to_email"]}
               />
             ))}
           </section>
@@ -996,10 +991,10 @@ export function CaseWorkbench({
                       {msg.body}
                     </div>
 
-                    {!isInbound && caseDetail.documents?.filter(
-                      (doc) => doc.kind === "sent" && doc.thread_id === msg.id
+                    {caseDetail.documents?.filter(
+                      (doc) => doc.kind === (isInbound ? "received" : "sent") && doc.thread_id === msg.id
                     ).map((doc) => (
-                      <DocumentLink key={doc.id} file={doc} recipient={msg.to_email} />
+                      <DocumentLink key={doc.id} file={doc} recipient={isInbound ? msg.from_email : msg.to_email} />
                     ))}
 
                     {msg.parsed_update && (

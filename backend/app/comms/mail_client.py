@@ -69,6 +69,29 @@ def _decode_bytes(payload: bytes, charset: str | None) -> str:
         return payload.decode("utf-8", errors="replace")
 
 
+def _extract_attachments(msg: email.message.Message) -> list[tuple[str, bytes]]:
+    """Bound incoming files before handing them to the case verifier. Never unpack forwarded mail."""
+    files: list[tuple[str, bytes]] = []
+    remaining = 12_000_000
+    for part in msg.walk():
+        if part.get_content_maintype() == "message":
+            break
+        name = part.get_filename() or ""
+        if not name and part.get_content_disposition() == "attachment":
+            name = {"application/pdf": "document.pdf",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "return.xlsx"}.get(
+                        part.get_content_type(), "")
+        if not name.lower().endswith((".pdf", ".xlsx")):
+            continue
+        data = part.get_payload(decode=True)
+        if isinstance(data, bytes) and 0 < len(data) <= min(remaining, 6_000_000):
+            files.append((name, data))
+            remaining -= len(data)
+            if len(files) >= 8:
+                break
+    return files
+
+
 def _extract_body(msg: email.message.Message) -> str:
     if msg.is_multipart():
         plain_parts: list[str] = []
@@ -300,7 +323,7 @@ class MailClient:
         limit: int = 50,
         include_junk: bool = True,
         skip_message_ids: set[str] | None = None,
-    ) -> list[dict[str, str]]:
+    ) -> list[dict[str, Any]]:
         """Fetch matching emails from INBOX (and Junk/Spam folders) over IMAP4_SSL, deduplicated.
 
         When ``skip_message_ids`` is given, only headers are fetched first and full bodies are
@@ -309,7 +332,7 @@ class MailClient:
         skip_keys = {s.strip().lower() for s in (skip_message_ids or set()) if s}
         self._require_credentials()
         context = ssl.create_default_context()
-        results: list[dict[str, str]] = []
+        results: list[dict[str, Any]] = []
         seen_message_ids: set[str] = set()
         seen_fallback_keys: set[tuple[str, str, str]] = set()
         criteria = f'(FROM "{from_filter}")' if from_filter else "ALL"
@@ -391,6 +414,7 @@ class MailClient:
                             "subject": record.subject,
                             "date": record.date,
                             "body": record.body,
+                            "attachments": _extract_attachments(parsed),
                         }
                     )
         if limit > 0 and len(results) > limit:

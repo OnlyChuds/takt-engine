@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from backend.app.agents.progress import next_action
 from backend.app.comms.recipients import align_greeting, recipient_identity
 from backend.app.detect.confirmations import confirmation_date, verified_text
 from backend.app.store.db import TaktDB, utc_now_iso
@@ -2902,6 +2901,10 @@ def _detect_commercial_leakage(
                     nej = _loads_json(ndoc.get("extracted_json"), {})
                     if not isinstance(nej, dict):
                         continue
+                    expiry = _parse_date(nej.get("cutoff_datetime") or ndoc.get("expiry_date"))
+                    if expiry and expiry < ctx.as_of_date:
+                        continue
+                    targets = [(ecn, rev) for (part, ecn), rev in ecn_rev_warnings.items() if part == mat_id]
                     for pch in (nej.get("price_changes") or []):
                         if not isinstance(pch, dict):
                             continue
@@ -2915,14 +2918,25 @@ def _detect_commercial_leakage(
                         np_eur = _to_eur(np, ncur, ctx.fx_to_eur)
                         reason_txt = f"{pch.get('description') or ''} {pch.get('reason') or ''}"
                         sh_m = re.search(r"(\d+(?:\.\d+)?)\s*%", reason_txt)
-                        t_share = float(sh_m.group(1)) if sh_m else cur_share
+                        # A general price increase (e.g. +4%) is not a volume tier.
+                        if not sh_m or not re.search(r"\b(?:share|volume|allocation|demand|or more)\b", reason_txt, re.I):
+                            continue
+                        t_share = float(sh_m.group(1))
                         open_ended = bool(re.search(r"(?:or\s+more|>=|\+|above|minimum)", reason_txt, re.I))
+                        if targets:
+                            raw = verified_text(db, sid, ndoc["source_file"], "notice")
+                            # A revision on another product in the same quote cannot qualify this part.
+                            refs = set(re.findall(
+                                rf"\b{re.escape(pcode)}\b[^.\n]{{0,75}}\brev(?:ision)?\.?\s*([\w-]+)",
+                                raw, re.I,
+                            ))
+                            if any({v.upper() for v in refs} != {target.upper()} for _, target in targets):
+                                required = ", ".join(f"{ecn} Rev. {rev}" for ecn, rev in targets)
+                                stale_rev_note = (f"{np:,.2f} {ncur} at {t_share:g}%"
+                                                  f"{'+' if open_ended else ''} is not verified for {required}. "
+                                                  "Obtain revision-specific pricing, tooling and capacity")
+                                continue
                         tier_offers.append((t_share, open_ended, np_eur, f"{np:,.2f} {ncur}", ndoc["source_file"]))
-                    n_sum = f"{nej.get('summary') or ''} {ndoc.get('verbatim_quotes_json') or ''}"
-                    for (ecn_mat, ecn_i), target_r in ecn_rev_warnings.items():
-                        if ecn_mat == mat_id and re.search(r"\b(?:rev(?:ision)?\.?\s*)[A-Z]\b", n_sum, re.I):
-                            if not re.search(rf"\b(?:rev(?:ision)?\.?\s*){re.escape(target_r)}\b", n_sum, re.I):
-                                stale_rev_note = f"Quote {ndoc['source_file'].rsplit('/', 1)[-1]} references older rev vs {ecn_i} Rev. {target_r}"
 
                 base_eur = _to_eur(base_p, base_cur, ctx.fx_to_eur)
                 cur_tier_eur = base_eur
@@ -2932,18 +2946,18 @@ def _detect_commercial_leakage(
                 best_tier_share = 100.0 - min_share
                 best_tier_src = ct.get("source_file") or mdoc["source_file"]
                 if tier_offers:
-                    matching_cur = [t for t in tier_offers if abs(t[0] - cur_share) <= 5.0]
+                    matching_cur = [t for t in tier_offers if t[0] == cur_share or (t[1] and cur_share >= t[0])]
                     if matching_cur:
                         cur_tier_eur = matching_cur[0][2]
                         cur_tier_lbl = matching_cur[0][3]
                     valid_tiers = [t for t in tier_offers if min_share <= t[0] <= (100.0 - min_share)]
                     if valid_tiers:
                         best_t = min(valid_tiers, key=lambda t: (t[2], t[0]))
-                        if best_t[2] < best_tier_eur:
-                            best_tier_eur = best_t[2]
-                            best_tier_lbl = best_t[3]
-                            best_tier_share = (100.0 - min_share) if best_t[1] else max(best_t[0], min_share)
-                            best_tier_src = best_t[4]
+                        best_tier_eur = best_t[2]
+                        best_tier_lbl = best_t[3]
+                        best_tier_share = (100.0 - min_share) if best_t[1] else max(best_t[0], min_share)
+                        best_tier_src = best_t[4]
+                        stale_rev_note = ""
 
                 qual_status = (sup.get("qualification_status") or "qualified").strip().lower()
                 supplier_profiles.append(
@@ -2957,6 +2971,7 @@ def _detect_commercial_leakage(
                         "best_lbl": best_tier_lbl,
                         "best_share": best_tier_share,
                         "best_src": best_tier_src,
+                        "has_tier": any(min_share <= t[0] <= 100.0 - min_share for t in tier_offers),
                         "qual_status": qual_status,
                         "incoterm": ct.get("incoterm") or sup.get("incoterm") or "",
                         "stale_rev_note": stale_rev_note,
@@ -2971,6 +2986,10 @@ def _detect_commercial_leakage(
             opt_backup_share = max(min_share, 100.0 - opt_primary_share)
             opt_spend_eur = ann_vol * ((opt_primary_share / 100.0) * primary_opt["best_eur"] + (opt_backup_share / 100.0) * backup_opt["cur_eur"])
             savings_eur = round(max(0.0, cur_spend_eur - opt_spend_eur), 2)
+            priced = (primary_opt["has_tier"] and all(sp["qual_status"] == "qualified"
+                      and not sp["stale_rev_note"] for sp in supplier_profiles))
+            if not priced:
+                savings_eur = 0.0
 
             owner_name, owner_email = owners.resolve_for_supplier(primary_opt["sid"], prefer_buyer=False, escalate_on_vacancy=True)
             comp_desc = str(ctx.components.get(mat_id, {}).get("description") or pitem.get("description") or mat_id)
@@ -2987,7 +3006,9 @@ def _detect_commercial_leakage(
                     m_loc,
                     f"{award_year} Volume Award Rules ({mat_id}: {ann_vol:,.0f} pcs/yr)",
                     ", ".join(f"{sp['name']} {sp['cur_share']:.0f}% (€{sp['cur_eur']:.2f})" for sp in supplier_profiles),
-                    f"Min source share {min_share:.0f}%; target {primary_opt['name']} {opt_primary_share:.0f}% / {backup_opt['name']} {opt_backup_share:.0f}%",
+                    f"Min source share {min_share:.0f}%; " + (
+                        f"scenario {primary_opt['name']} {opt_primary_share:.0f}% / {backup_opt['name']} {opt_backup_share:.0f}%"
+                        if priced else "no priced split recommended"),
                     m_quote or f"Dual-source {award_year} award for {mat_id} ({ann_vol:,.0f} pcs/yr).",
                     float(mdoc.get("confidence") or 0.95),
                 )
@@ -2999,7 +3020,8 @@ def _detect_commercial_leakage(
                         f"supplier_id={sp['sid']} · {mat_id}",
                         f"{sp['name']} Offer & Qualification ({sp['qual_status']})",
                         f"Current {sp['cur_share']:.0f}% @ {sp['cur_lbl']} (€{sp['cur_eur']:.2f}, {sp['incoterm']})",
-                        f"Best tier {sp['best_share']:.0f}% @ {sp['best_lbl']} (€{sp['best_eur']:.2f})",
+                        (f"Best tier {sp['best_share']:.0f}% @ {sp['best_lbl']} (€{sp['best_eur']:.2f})"
+                         if sp["has_tier"] else "No verified volume tier"),
                         sp["stale_rev_note"] or f"Qualification status: {sp['qual_status']}. Landed baseline vs best volume tier.",
                         1.0,
                     )
@@ -3008,8 +3030,8 @@ def _detect_commercial_leakage(
 
             if savings_eur > 500.0:
                 impact_eur = savings_eur
-                impact_lbl = f"€{savings_eur:,.0f}/yr savings (€{cur_spend_eur:,.0f} spend)"
-                title_str = f"{award_year} Sourcing Award Arbitrage: {mat_id} ({primary_opt['name']} {opt_primary_share:.0f}% saves €{savings_eur:,.0f}/yr)"
+                impact_lbl = f"€{savings_eur:,.0f}/yr indicative difference before landed costs"
+                title_str = f"{award_year} Sourcing scenario: {mat_id} ({primary_opt['name']} {opt_primary_share:.0f}% · €{savings_eur:,.0f}/yr estimate)"
             else:
                 impact_eur = savings_eur
                 impact_lbl = f"€{cur_spend_eur:,.0f}/yr competitive award ({ann_vol:,.0f} pcs)"
@@ -3035,6 +3057,8 @@ def _detect_commercial_leakage(
                 },
             ]
 
+            if not priced:
+                options = [dict(options[1], recommended=True)]
             cases.append(
                 {
                     "case_id": f"sourcing_award:{mat_id}",
@@ -3044,7 +3068,7 @@ def _detect_commercial_leakage(
                     "summary": (
                         f"Sourcing memo {mdoc['source_file']} launches {award_year} dual-source award for {mat_id} ({comp_desc}, {ann_vol:,.0f} pcs/yr, €{cur_spend_eur:,.0f}/yr): "
                         + " vs. ".join(f"{sp['name']} ({sp['cur_share']:.0f}% @ {sp['cur_lbl']})" for sp in supplier_profiles)
-                        + (f". Shifting to {primary_opt['name']} ({opt_primary_share:.0f}% @ {primary_opt['best_lbl']}) yields €{savings_eur:,.0f}/yr." if savings_eur > 500 else ".")
+                        + (f". {primary_opt['name']} ({opt_primary_share:.0f}% @ {primary_opt['best_lbl']}) models €{savings_eur:,.0f}/yr before landed costs." if savings_eur > 500 else ". No verified saving.")
                         + (f" Prerequisites: {'; '.join(gates)}." if gates else "")
                     ),
                     "supplier_id": primary_opt["sid"],
@@ -3065,7 +3089,9 @@ def _detect_commercial_leakage(
                     "draft_body": (
                         f"Hi {owner_name},\n\n"
                         f"Per {mdoc['source_file']}, here is the {award_year} dual-source comparison for {mat_id} ({ann_vol:,.0f} pcs/yr, min share {min_share:.0f}%):\n"
-                        + "".join(f"- {sp['name']}: current {sp['cur_share']:.0f}% @ {sp['cur_lbl']} | best quoted {sp['best_share']:.0f}% @ {sp['best_lbl']} ({sp['qual_status']})\n" for sp in supplier_profiles)
+                        + "".join(f"- {sp['name']}: baseline {sp['cur_share']:.0f}% @ {sp['cur_lbl']} | "
+                                  + (f"tier {sp['best_share']:.0f}% @ {sp['best_lbl']}" if sp["has_tier"] else "tier quote needed")
+                                  + f" ({sp['qual_status']})\n" for sp in supplier_profiles)
                         + ("\nPrerequisites before award confirmation:\n- " + "\n- ".join(gates) + "\n" if gates else "")
                         + f"\nRecommended action: {options[0]['label']}.\n\n"
                         f"Regards,\nTakt Sourcing Engine"
@@ -3755,6 +3781,8 @@ def _detect_erp_governance(
 
 
 def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from backend.app.agents.progress import next_action
+
     now = utc_now_iso()
     existing_rows = {
         r["case_id"]: dict(r)
