@@ -798,6 +798,7 @@ def _detect_line_stop_risk(
     # 3. Stock adjustments from Failed AQL inspection_report & receiving_scan corrections
     adjustments: dict[str, float] = defaultdict(float)
     adj_evidence: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    adj_suppliers: dict[str, set[str]] = defaultdict(set)
 
     for doc in ctx.extracted_docs:
         doc_type = (doc.get("doc_type") or "").strip().lower()
@@ -814,14 +815,19 @@ def _detect_line_stop_risk(
                 mat = batch.get("material_id")
                 if b_qty > 0 and mat:
                     adjustments[mat] += b_qty
+                    batch_sid = str(doc.get("supplier_id") or by_gr.get(gr_no, {}).get("supplier_id") or "").strip()
+                    batch_sup_name = ctx.suppliers.get(batch_sid, {}).get("name") or (batch_sid or "another supplier")
+                    if batch_sid:
+                        adj_suppliers[mat].add(batch_sid)
+                    sup_tag = f" (from {batch_sup_name} / {batch_sid})" if batch_sid else ""
                     loc, quote = _extract_quote(doc.get("verbatim_quotes_json"), ("aql", "fail", "leak", "reject"))
                     adj_evidence[mat].append(
                         _make_evidence(
                             doc["source_file"],
                             loc,
-                            f"Failed AQL lot {gr_no} in unrestricted stock",
+                            f"Failed AQL lot {gr_no}{sup_tag} in unrestricted stock",
                             f"{b_qty:,.0f} pcs unrestricted",
-                            f"AQL FAILED ({b_qty:,.0f} pcs unusable)",
+                            f"AQL FAILED{sup_tag} ({b_qty:,.0f} pcs unusable)",
                             quote,
                             float(doc.get("confidence") or 0.95),
                         )
@@ -838,12 +844,17 @@ def _detect_line_stop_risk(
                 if mat and eff_qty is not None and (has_hw or abs(qty_rec - eff_qty) > 1.0) and qty_rec > eff_qty:
                     delta = qty_rec - eff_qty
                     adjustments[mat] += delta
+                    scan_sid = str(gr.get("supplier_id") or doc.get("supplier_id") or "").strip()
+                    scan_sup_name = ctx.suppliers.get(scan_sid, {}).get("name") or (scan_sid or "supplier")
+                    if scan_sid:
+                        adj_suppliers[mat].add(scan_sid)
+                    sup_tag = f" ({scan_sup_name} / {scan_sid})" if scan_sid else ""
                     loc, quote = _extract_quote(doc.get("verbatim_quotes_json"), ("qty", "hand", "cross", "sign"))
                     adj_evidence[mat].append(
                         _make_evidence(
                             doc["source_file"],
                             loc,
-                            f"Receiving scan correction on GR {gr_no}",
+                            f"Receiving scan correction on GR {gr_no}{sup_tag}",
                             f"{qty_rec:,.0f} pcs booked in SAP",
                             f"{eff_qty:,.0f} pcs effective (-{delta:,.0f} phantom)",
                             quote,
@@ -1075,6 +1086,16 @@ def _detect_line_stop_risk(
         ]
         if adj > 0:
             summary_parts.append(f"SAP overstates stock by {adj:,.0f} pcs ({cov_erp:.1f}d ERP cover).")
+            other_sids = [s for s in sorted(adj_suppliers.get(mat, set())) if s != (primary_sid or "")]
+            if other_sids:
+                other_labels = ", ".join(
+                    f"{ctx.suppliers.get(s, {}).get('name') or s} ({s})" for s in other_sids
+                )
+                summary_parts.append(
+                    f"Note: stock discrepancy originates from secondary supplier {other_labels}; "
+                    f"contact primary supplier {sup_name} ({primary_sid}) for expedite replenishment only "
+                    f"(do not attribute the defect to {primary_sid})."
+                )
         if sup_downtimes:
             dt0 = sup_downtimes[0]
             summary_parts.append(f"Primary supplier {sup_name} has scheduled downtime {dt0['start']} to {dt0['end']}.")
@@ -2602,7 +2623,7 @@ def _detect_erp_governance(
                     "options_json": json.dumps(options, ensure_ascii=False),
                     "evidence_json": json.dumps(evidence, ensure_ascii=False),
                     "autonomy_policy_key": "sap_correction",
-                    "draft_to": it_email or plant_email,
+                    "draft_to": plant_email or it_email,
                     "draft_subject": f"Written SAP Stock Correction Request: GR {gr_no} ({mat}) — {qty_rec:,.0f} vs {eff_label} pcs",
                     "draft_body": (
                         f"Hi {it_name},\n\n"
@@ -2696,7 +2717,7 @@ def _detect_erp_governance(
                 "options_json": json.dumps(options, ensure_ascii=False),
                 "evidence_json": json.dumps(evidence, ensure_ascii=False),
                 "autonomy_policy_key": "sap_correction",
-                "draft_to": it_email or qual_email,
+                "draft_to": qual_email or it_email,
                 "draft_subject": f"URGENT QM Block Request: Failed-AQL Batch {gr_no} ({mat}, {b_qty:,.0f} pcs)",
                 "draft_body": (
                     f"Hi {it_name},\n\n"
@@ -2949,12 +2970,18 @@ def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str,
     existing_rows = {
         r["case_id"]: dict(r)
         for r in db.conn.execute(
-            "SELECT case_id, status, draft_to, draft_subject, draft_body, evidence_json, recommended_action, created_at FROM cases"
+            "SELECT case_id, status, owner_name, owner_email, draft_to, draft_subject, draft_body, evidence_json, recommended_action, created_at FROM cases"
         ).fetchall()
     }
     drafted_case_ids = {
         r["case_id"]
         for r in db.conn.execute("SELECT DISTINCT case_id FROM audit_log WHERE action = 'draft_generated' AND case_id IS NOT NULL").fetchall()
+    }
+    escalated_case_ids = {
+        r["case_id"]
+        for r in db.conn.execute(
+            "SELECT DISTINCT case_id FROM audit_log WHERE action IN ('auto_escalated_ooo', 'auto_redirected_recipient') AND case_id IS NOT NULL"
+        ).fetchall()
     }
     placeholders = ",".join("?" for _ in ACTIVE_PRESERVED_STATUSES)
     detected_ids = {c["case_id"] for c in detected}
@@ -2985,6 +3012,10 @@ def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str,
                     c["draft_to"] = prev.get("draft_to") or c["draft_to"]
                     c["draft_subject"] = prev.get("draft_subject") or c["draft_subject"]
                     c["draft_body"] = prev["draft_body"]
+                if cid in escalated_case_ids:
+                    c["draft_to"] = prev.get("draft_to") or c["draft_to"]
+                    c["owner_name"] = prev.get("owner_name") or c["owner_name"]
+                    c["owner_email"] = prev.get("owner_email") or c["owner_email"]
                 if prev["status"] in ("reply_received", "resolved"):
                     c["recommended_action"] = prev.get("recommended_action") or c["recommended_action"]
                     prev_ev = _loads_json(prev.get("evidence_json"), [])
@@ -3024,6 +3055,10 @@ def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str,
                     c["draft_to"] = prev.get("draft_to") or c["draft_to"]
                     c["draft_subject"] = prev.get("draft_subject") or c["draft_subject"]
                     c["draft_body"] = prev["draft_body"]
+                if prev and cid in escalated_case_ids:
+                    c["draft_to"] = prev.get("draft_to") or c["draft_to"]
+                    c["owner_name"] = prev.get("owner_name") or c["owner_name"]
+                    c["owner_email"] = prev.get("owner_email") or c["owner_email"]
                 db.conn.execute(
                     """
                     INSERT INTO cases (

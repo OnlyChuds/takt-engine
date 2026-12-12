@@ -846,6 +846,9 @@ async def sync_from_portal(
 
     discovered = _upsert_synced_files(db, root)
     table_counts = _reload_canonical_tables(db, discovered)
+    from backend.app.agents.action_agent import replay_po_updates_from_threads
+
+    replayed = replay_po_updates_from_threads(db)
     db.log_audit(
         case_id=None,
         actor="sync_worker",
@@ -854,6 +857,7 @@ async def sync_from_portal(
             "fetch_remote": fetch_remote,
             "files_seen": len(discovered),
             "downloaded": downloaded,
+            "po_updates_replayed": replayed,
             "tables": table_counts,
         },
     )

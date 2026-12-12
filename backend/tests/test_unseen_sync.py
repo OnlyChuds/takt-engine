@@ -792,6 +792,236 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_ooo_auto_escalation_and_internal_redirect(self) -> None:
+        class _RedirectMailClient:
+            address = "desk@acme.example"
+
+            def __init__(self, msgs: list[dict[str, str]]) -> None:
+                self._msgs = msgs
+
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100) -> list[dict[str, str]]:
+                return list(self._msgs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/context/contacts.csv",
+                "name,role,email,department,site,note\n"
+                "Anna Weber,Head of Procurement,anna@acme.example,Procurement,HQ,\n"
+                "Max Klein,Plant Manager,max@acme.example,Operations,PLT-1,\n"
+                "Tobias Lead,Category Lead Electronics,tobias@acme.example,Procurement,HQ,\n"
+                "Nils IT,IT & Systems Lead,nils@acme.example,IT,HQ,\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    for cid in ("contract_cliff:SUP-0099", "amendment_trap:SUP-0099"):
+                        db.conn.execute(
+                            """
+                            INSERT INTO cases (
+                                case_id, case_type, severity, title, summary, supplier_id,
+                                options_json, evidence_json, status, autonomy_policy_key,
+                                draft_to, draft_subject, draft_body, created_at, updated_at
+                            ) VALUES (?, 'commercial_leakage', 'critical', ?, ?, 'SUP-0099', '[]', '[]', 'reply_received', 'contract_renewal', 'tobias@acme.example', ?, '', '2026-12-12T10:00:00+01:00', '2026-12-12T10:00:00+01:00')
+                            """,
+                            (cid, cid, cid, cid),
+                        )
+                    db.conn.execute(
+                        """
+                        INSERT INTO cases (
+                            case_id, case_type, severity, title, summary, supplier_id,
+                            options_json, evidence_json, status, autonomy_policy_key,
+                            draft_to, draft_subject, draft_body, created_at, updated_at
+                        ) VALUES ('scan_mismatch:500001', 'erp_governance', 'critical', 'Scan Mismatch', 'Scan Mismatch', 'SUP-0099', '[]', '[]', 'reply_received', 'sap_correction', 'nils@acme.example', 'MIGO Reversal', '', '2026-12-12T10:00:00+01:00', '2026-12-12T10:00:00+01:00')
+                        """
+                    )
+
+                ooo_mail = _RedirectMailClient([
+                    {
+                        "uid": "10",
+                        "message_id": "<ooo-1@acme.example>",
+                        "in_reply_to": "",
+                        "references": "",
+                        "from_raw": "Tobias Lead <tobias@acme.example>",
+                        "from_email": "tobias@acme.example",
+                        "subject": "Automatic reply: Urgent [Ref: contract_cliff:SUP-0099]",
+                        "date": "Sat, 12 Dec 2026 11:00:00 +0100",
+                        "body": "I am out of the office until 2026-12-21 with no access to email.",
+                    }
+                ])
+                ooo_gemini = _FakeGeminiClient(
+                    payload={
+                        "summary_en": "Tobias is out of the office until 2026-12-21.",
+                        "sentiment": "delayed",
+                        "commitment_made": False,
+                        "sender_out_of_office": True,
+                        "redirect_to_role_or_person": None,
+                        "next_recommended_action": "Escalate to Head of Procurement",
+                        "resolves_case": False,
+                    }
+                )
+                asyncio.run(poll_and_process_replies(db, ooo_mail, ooo_gemini, data_dir=portal_dir))
+
+                c1 = db.conn.execute("SELECT draft_to FROM cases WHERE case_id = 'contract_cliff:SUP-0099'").fetchone()
+                c2 = db.conn.execute("SELECT draft_to FROM cases WHERE case_id = 'amendment_trap:SUP-0099'").fetchone()
+                self.assertEqual(c1["draft_to"], "anna@acme.example")
+                self.assertEqual(c2["draft_to"], "anna@acme.example")
+
+                redir_mail = _RedirectMailClient([
+                    {
+                        "uid": "11",
+                        "message_id": "<redir-1@acme.example>",
+                        "in_reply_to": "",
+                        "references": "",
+                        "from_raw": "Nils IT <nils@acme.example>",
+                        "from_email": "nils@acme.example",
+                        "subject": "Re: MIGO Reversal [Ref: scan_mismatch:500001]",
+                        "date": "Sat, 12 Dec 2026 11:05:00 +0100",
+                        "body": "IT cannot do MIGO reversals. Contact the Plant Manager.",
+                    }
+                ])
+                redir_gemini = _FakeGeminiClient(
+                    payload={
+                        "summary_en": "Nils pushed back; Plant Manager must initiate MIGO reversal.",
+                        "sentiment": "pushback",
+                        "commitment_made": False,
+                        "sender_out_of_office": False,
+                        "redirect_to_role_or_person": "Plant Manager",
+                        "next_recommended_action": "Route to Plant Manager",
+                        "resolves_case": False,
+                    }
+                )
+                asyncio.run(poll_and_process_replies(db, redir_mail, redir_gemini, data_dir=portal_dir))
+
+                c3 = db.conn.execute("SELECT draft_to FROM cases WHERE case_id = 'scan_mismatch:500001'").fetchone()
+                self.assertEqual(c3["draft_to"], "max@acme.example")
+            finally:
+                db.close()
+
+    def test_po_updates_persist_across_portal_resync(self) -> None:
+        class _PoMailClient:
+            address = "desk@acme.example"
+
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100) -> list[dict[str, str]]:
+                return [
+                    {
+                        "uid": "1",
+                        "message_id": "<msg-persist@supplier.example>",
+                        "in_reply_to": "",
+                        "references": "",
+                        "from_raw": "Hans <hans@acmenew.example>",
+                        "from_email": "hans@acmenew.example",
+                        "subject": "Re: Schedule Update [Ref: missing_oa:SUP-0099:4500099001]",
+                        "date": "Sat, 12 Dec 2026 12:00:00 +0100",
+                        "body": "PO 4500099001 confirmed 2026-12-22.",
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                run_detectors(db)
+                fake_gemini = _FakeGeminiClient(
+                    payload={
+                        "summary_en": "Confirmed PO 4500099001 for 2026-12-22.",
+                        "sentiment": "cooperative",
+                        "commitment_made": True,
+                        "new_promised_date": "2026-12-22",
+                        "po_updates": [
+                            {"po_number": "4500099001", "material_id": "CMP-001", "confirmed_date": "2026-12-22", "qty": 1000, "delivery_status": "confirmed"}
+                        ],
+                        "next_recommended_action": "Track shipment",
+                        "resolves_case": False,
+                    }
+                )
+                asyncio.run(poll_and_process_replies(db, _PoMailClient(), fake_gemini, data_dir=portal_dir))
+
+                # Resync portal (reloads purchase_orders CSV) and verify confirmed date persists without duplicate note
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                po_row = db.conn.execute("SELECT promised_date, note FROM purchase_orders WHERE po_number = '4500099001'").fetchone()
+                self.assertEqual(po_row["promised_date"], "2026-12-22")
+                self.assertEqual(po_row["note"].count("Reply confirmed:"), 1)
+            finally:
+                db.close()
+
+    def test_line_stop_multi_supplier_attribution(self) -> None:
+        class _AqlGeminiClient(_FakeGeminiClient):
+            async def generate_json(
+                self,
+                prompt: str,
+                files: list[str | Path] | None = None,
+                reasoning: bool = False,
+                max_output_tokens: int = 4096,
+                temperature: float = 0.0,
+            ) -> tuple[dict[str, Any], str]:
+                return (
+                    {
+                        "gr_number": "GR-2002",
+                        "po_number": "4500088001",
+                        "supplier_id": "SUP-0088",
+                        "material_id": "CMP-001",
+                        "lot_size": 4500,
+                        "sample_size": 125,
+                        "defective_count": 9,
+                        "aql_passed": False,
+                        "booked_status": "unrestricted",
+                        "required_action": "Block lot GR-2002",
+                        "verbatim_quotes": [{"locator": "p.1", "quote": "AQL FAILED 9/125 leaks"}],
+                        "language": "en",
+                        "confidence": 0.98,
+                    },
+                    "mock-gemini",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "suppliers/SUP-0088_Alt_Works/profile.csv",
+                "supplier_id,name,category,country,city,currency,payment_terms,incoterm,status,qualification_status,contact_name,contact_email,preferred_language\n"
+                "SUP-0088,Alt Castings Ltd,Castings,IN,Pune,EUR,NET30,FOB,active,conditional,Rajesh,rajesh@alt.example,en\n",
+            )
+            _write_csv(
+                portal_dir / "suppliers/SUP-0088_Alt_Works/components.csv",
+                "supplier_id,component_id,description,share,unit_price,currency,lead_time_days,moq,is_primary\n"
+                "SUP-0088,CMP-001,Housing Cast,0.2,13.00,EUR,21,100,N\n",
+            )
+            _write_csv(
+                portal_dir / "acme/erp/goods_receipts.csv",
+                "gr_number,gr_date,po_number,po_line,supplier_id,material_id,plant,qty_ordered,qty_received,delivery_note,inspector,remark\n"
+                "GR-2002,2026-12-08,4500088001,1,SUP-0088,CMP-001,PLT-1,4500,4500,DN-2002,Max Klein,\n",
+            )
+            _write_csv(
+                portal_dir / "acme/erp/stock_snapshot.csv",
+                "snapshot_date,site,material_id,batch,quantity,uom,safety_stock,days_of_cover,last_count\n"
+                "2026-12-11,PLT-1,CMP-001,GR-2002,4500,pcs,1000,22,2026-12-08\n"
+                "2026-12-11,PLT-1,CMP-001,GR-1001,500,pcs,1000,2,2026-12-01\n",
+            )
+            (portal_dir / "acme/receiving/PLT-HAM").mkdir(parents=True, exist_ok=True)
+            (portal_dir / "acme/receiving/PLT-HAM/inspection_report_GR-2002.pdf").write_bytes(b"%PDF-1.4 aql fail")
+
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                asyncio.run(extract_priority_documents(db, _AqlGeminiClient(), data_dir=portal_dir))
+                cases = run_detectors(db)
+                ls = next(c for c in cases if c["case_id"] == "line_stop:CMP-001")
+                self.assertIn("SUP-0088", ls["summary"])
+                self.assertIn("do not attribute the defect to SUP-0099", ls["summary"])
+                ev_labels = [ev["label"] for ev in json.loads(ls["evidence_json"])]
+                self.assertTrue(any("SUP-0088" in lbl for lbl in ev_labels))
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
