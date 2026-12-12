@@ -155,6 +155,39 @@ class TestAgentControls(unittest.TestCase):
         self.assertIn(f"reply #{source}", item["agent_reason"])
         self.assertIn(due, item["agent_reason"])
 
+    def test_renewal_decision_remains_on_hold_after_restart(self):
+        due = (date.today() + timedelta(days=28)).isoformat()
+        body = f"We will send you our written decision on the renewal by {due}."
+        self.conn.execute("UPDATE cases SET draft_to='hans@acmenew.example',status='reply_received'")
+        self.message("inbound", {"response_due_date": response_date(due, body, body, absent=False),
+                                 "commitment_made": True}, body)
+        with closing(TaktDB(self.db.db_path)) as reopened:
+            case = reopened.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+            summary = agent.automation_summary(reopened, case)
+            self.assertEqual(summary["autopilot_state"], "contact_hold")
+            self.assertIn(due, summary["agent_reason"])
+
+    def test_response_deadline_needs_current_sender_promise_and_matching_date(self):
+        due = "2027-01-09"
+        sent = "Fri, 8 Jan 2027 22:30:00 -0500"
+        for body in (
+            "We are reviewing this.",
+            "We will report by 2027-01-19.",
+            "Please send your report by 2027-01-09.",
+            "We will reply. We want the agreement signed by 2027-01-09.",
+            "We will reply and ship by 2027-01-09.",
+            "We will respond by January 9, 2028.",
+            "We will respond tomorrow.",
+        ):
+            with self.subTest(body=body):
+                received = "2027-01-07" if "tomorrow" in body else sent
+                self.assertIsNone(response_date(due, body, body, absent=False, sent_at=received))
+        for body in ("We will reply by tomorrow.", "We will provide the reconciliation by January 9."):
+            self.assertEqual(response_date(due, body, body, absent=False, sent_at=sent), due)
+            self.assertIsNone(response_date(due, body, "Not yet.\n> " + body, absent=False, sent_at=sent))
+        absence = "I am out of the office until 2027-01-09."
+        self.assertEqual(response_date(due, absence, absence, absent=True, sent_at=sent), due)
+
     def test_queue_matches_dispatch_for_reopened_and_due_mail(self):
         def queue_item():
             cases = asyncio.run(list_cases(None, None, None, None, self.db))
