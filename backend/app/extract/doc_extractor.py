@@ -692,7 +692,7 @@ async def extract_priority_documents(
     db: TaktDB,
     gemini: GeminiClient,
     data_dir: str | Path = "acme-data",
-    concurrency: int = 4,
+    concurrency: int = 2,
 ) -> dict[str, Any]:
     """Extract priority multimodal/multilingual documents once (checksum-gated) and index RAG chunks."""
     root = Path(data_dir)

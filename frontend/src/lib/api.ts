@@ -106,17 +106,41 @@ export function updateCaseStatus(
   );
 }
 
+export function fetchAutopilotStatus(): Promise<{
+  enabled: boolean;
+  running: boolean;
+}> {
+  return apiFetch("/api/agents/autopilot");
+}
+
+export function setAutopilotEnabled(enabled: boolean): Promise<{
+  enabled: boolean;
+  running: boolean;
+}> {
+  return apiFetch("/api/agents/autopilot", {
+    method: "POST",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
 export function runAutopilot(
   dryRun = false,
-  limit = 3
+  limit?: number
 ): Promise<{
   eligible: number;
   processed: Array<Record<string, unknown>>;
   dry_run: boolean;
+  queued?: boolean;
+  already_running?: boolean;
+  message?: string;
 }> {
+  const payload: { dry_run: boolean; limit?: number } = { dry_run: dryRun };
+  if (typeof limit === "number") {
+    payload.limit = limit;
+  }
   return apiFetch("/api/agents/run-autopilot", {
     method: "POST",
-    body: JSON.stringify({ dry_run: dryRun, limit }),
+    body: JSON.stringify(payload),
   });
 }
 

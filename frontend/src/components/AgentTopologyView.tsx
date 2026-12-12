@@ -120,12 +120,15 @@ export function AgentTopologyView({
       downloaded?: number;
       tables?: Record<string, number>;
     };
-    const filesSynced = syncDetails.files_seen ?? 0;
-    const tables = syncDetails.tables || {};
-    const erpRows = Object.values(tables).reduce(
-      (acc, n) => acc + (typeof n === "number" ? n : 0),
-      0
-    );
+    const lastSync = dashboard?.last_sync;
+    const filesSynced = lastSync?.files_seen ?? syncDetails.files_seen ?? 0;
+    const tables = lastSync?.tables ?? syncDetails.tables ?? {};
+    const erpRows =
+      lastSync?.erp_rows ??
+      Object.values(tables).reduce(
+        (acc, n) => acc + (typeof n === "number" ? n : 0),
+        0
+      );
 
     const uniqueSourceFiles = new Set<string>();
     let totalCitations = 0;
@@ -157,7 +160,7 @@ export function AgentTopologyView({
       filesSynced,
       erpRows,
       tables,
-      lastSyncAt: syncEntry?.timestamp || null,
+      lastSyncAt: lastSync?.timestamp ?? syncEntry?.timestamp ?? null,
       uniqueEvidenceFiles: uniqueSourceFiles.size,
       totalCitations,
       totalCases: dashboard?.total_cases ?? cases.length,
@@ -351,27 +354,70 @@ export function AgentTopologyView({
   }, [recentEvents, dashboard?.recent_audit]);
 
   const pipeState = useMemo(() => {
-    const syncHot = busyAction === "sync";
-    const mailHot = busyAction === "autopilot" || busyAction === "poll";
+    const recentActions = new Set<string>([
+      ...(dashboard?.recent_audit || []).map((a) => a.action),
+      ...recentEvents.map((e) => e.type),
+    ]);
+    const syncHot =
+      busyAction === "sync" ||
+      recentActions.has("portal_sync") ||
+      recentActions.has("sync_completed") ||
+      recentActions.has("resolved_by_erp_sync") ||
+      selectedId === "sync";
+    const extractHot =
+      busyAction === "sync" ||
+      recentActions.has("extract_priority_documents") ||
+      recentActions.has("sync_completed") ||
+      selectedId === "extractor";
+    const reconcileHot =
+      syncHot ||
+      extractHot ||
+      recentActions.has("case_status_changed") ||
+      selectedId === "reconcile";
+    const guardrailHot =
+      busyAction === "autopilot" ||
+      recentActions.has("policy_updated") ||
+      recentActions.has("case_draft_generated") ||
+      recentActions.has("draft_generated") ||
+      recentActions.has("approved_and_sent") ||
+      recentActions.has("email_sent") ||
+      selectedId === "guardrail";
+    const mailHot =
+      busyAction === "autopilot" ||
+      busyAction === "poll" ||
+      recentActions.has("case_draft_generated") ||
+      recentActions.has("draft_generated") ||
+      recentActions.has("approved_and_sent") ||
+      recentActions.has("email_sent") ||
+      selectedId === "autopilot";
+    const replyHot =
+      busyAction === "poll" ||
+      recentActions.has("reply_ingested") ||
+      recentActions.has("email_reply_received") ||
+      selectedId === "autopilot" ||
+      selectedId === "reconcile";
+    const briefHot = selectedId === "brief";
     const hasData = stats.totalCases > 0 || stats.filesSynced > 0;
     return {
       syncToReconcile: syncHot ? "hot" : hasData ? "active" : "idle",
-      extractToReconcile: syncHot ? "hot" : hasData ? "active" : "idle",
-      reconcileToGuardrail: syncHot ? "hot" : hasData ? "active" : "idle",
-      reconcileToBrief: hasData ? "active" : "idle",
-      guardrailToAutopilot: mailHot ? "hot" : hasData ? "active" : "idle",
-      guardrailToBrief: hasData ? "active" : "idle",
-      closedLoopReturn: mailHot
+      extractToReconcile: extractHot ? "hot" : hasData ? "active" : "idle",
+      reconcileToGuardrail:
+        reconcileHot || guardrailHot ? "hot" : hasData ? "active" : "idle",
+      reconcileToBrief: briefHot ? "hot" : hasData ? "active" : "idle",
+      guardrailToAutopilot:
+        mailHot || guardrailHot ? "hot" : hasData ? "active" : "idle",
+      guardrailToBrief: briefHot ? "hot" : hasData ? "active" : "idle",
+      closedLoopReturn: replyHot
         ? "hot"
         : stats.activeThreads > 0
         ? "active"
         : "idle",
     };
-  }, [busyAction, stats]);
+  }, [busyAction, dashboard?.recent_audit, recentEvents, selectedId, stats]);
 
   const pipeStroke = (state: string) => {
     if (state === "hot") return "#5856D6";
-    if (state === "active") return "rgba(88, 86, 214, 0.42)";
+    if (state === "active") return "rgba(88, 86, 214, 0.28)";
     return "rgba(29, 29, 31, 0.12)";
   };
 
@@ -437,7 +483,8 @@ export function AgentTopologyView({
               d="M 282 152 C 345 152, 375 140, 438 140"
               fill="none"
               stroke={pipeStroke(pipeState.syncToReconcile)}
-              strokeWidth={pipeState.syncToReconcile === "hot" ? 2.5 : 1.75}
+              strokeWidth={pipeState.syncToReconcile === "hot" ? 2.75 : 1.5}
+              filter={pipeState.syncToReconcile === "hot" ? "url(#indigoGlow)" : undefined}
               className={
                 pipeState.syncToReconcile === "hot"
                   ? "agent-flow-line-fast"
@@ -453,7 +500,8 @@ export function AgentTopologyView({
               d="M 282 346 C 365 346, 355 166, 438 166"
               fill="none"
               stroke={pipeStroke(pipeState.extractToReconcile)}
-              strokeWidth={pipeState.extractToReconcile === "hot" ? 2.5 : 1.75}
+              strokeWidth={pipeState.extractToReconcile === "hot" ? 2.75 : 1.5}
+              filter={pipeState.extractToReconcile === "hot" ? "url(#indigoGlow)" : undefined}
               className={
                 pipeState.extractToReconcile === "hot"
                   ? "agent-flow-line-fast"
@@ -469,7 +517,8 @@ export function AgentTopologyView({
               d="M 560 210 L 560 288"
               fill="none"
               stroke={pipeStroke(pipeState.reconcileToGuardrail)}
-              strokeWidth={pipeState.reconcileToGuardrail === "hot" ? 2.5 : 1.75}
+              strokeWidth={pipeState.reconcileToGuardrail === "hot" ? 2.75 : 1.5}
+              filter={pipeState.reconcileToGuardrail === "hot" ? "url(#indigoGlow)" : undefined}
               className={
                 pipeState.reconcileToGuardrail === "hot"
                   ? "agent-flow-line-fast"
@@ -485,9 +534,14 @@ export function AgentTopologyView({
               d="M 682 164 C 760 164, 760 334, 838 334"
               fill="none"
               stroke={pipeStroke(pipeState.reconcileToBrief)}
-              strokeWidth={1.75}
+              strokeWidth={pipeState.reconcileToBrief === "hot" ? 2.75 : 1.5}
+              filter={pipeState.reconcileToBrief === "hot" ? "url(#indigoGlow)" : undefined}
               className={
-                pipeState.reconcileToBrief === "active" ? "agent-flow-line" : ""
+                pipeState.reconcileToBrief === "hot"
+                  ? "agent-flow-line-fast"
+                  : pipeState.reconcileToBrief === "active"
+                  ? "agent-flow-line"
+                  : ""
               }
             />
 
@@ -497,7 +551,8 @@ export function AgentTopologyView({
               d="M 682 338 C 760 338, 760 156, 838 156"
               fill="none"
               stroke={pipeStroke(pipeState.guardrailToAutopilot)}
-              strokeWidth={pipeState.guardrailToAutopilot === "hot" ? 2.5 : 1.75}
+              strokeWidth={pipeState.guardrailToAutopilot === "hot" ? 2.75 : 1.5}
+              filter={pipeState.guardrailToAutopilot === "hot" ? "url(#indigoGlow)" : undefined}
               className={
                 pipeState.guardrailToAutopilot === "hot"
                   ? "agent-flow-line-fast"
@@ -513,9 +568,14 @@ export function AgentTopologyView({
               d="M 682 356 L 838 356"
               fill="none"
               stroke={pipeStroke(pipeState.guardrailToBrief)}
-              strokeWidth={1.5}
+              strokeWidth={pipeState.guardrailToBrief === "hot" ? 2.75 : 1.5}
+              filter={pipeState.guardrailToBrief === "hot" ? "url(#indigoGlow)" : undefined}
               className={
-                pipeState.guardrailToBrief === "active" ? "agent-flow-line" : ""
+                pipeState.guardrailToBrief === "hot"
+                  ? "agent-flow-line-fast"
+                  : pipeState.guardrailToBrief === "active"
+                  ? "agent-flow-line"
+                  : ""
               }
             />
 
@@ -528,10 +588,11 @@ export function AgentTopologyView({
                 pipeState.closedLoopReturn === "hot"
                   ? "#34C759"
                   : pipeState.closedLoopReturn === "active"
-                  ? "rgba(52, 199, 89, 0.55)"
-                  : "rgba(88, 86, 214, 0.25)"
+                  ? "rgba(52, 199, 89, 0.35)"
+                  : "rgba(88, 86, 214, 0.2)"
               }
-              strokeWidth={pipeState.closedLoopReturn === "hot" ? 2.5 : 1.75}
+              strokeWidth={pipeState.closedLoopReturn === "hot" ? 2.75 : 1.5}
+              filter={pipeState.closedLoopReturn === "hot" ? "url(#indigoGlow)" : undefined}
               className={
                 pipeState.closedLoopReturn === "hot"
                   ? "agent-flow-line-fast"
