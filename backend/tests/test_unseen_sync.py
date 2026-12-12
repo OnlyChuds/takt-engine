@@ -1022,6 +1022,130 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_policy_retroactive_window_and_lead_time_shock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "suppliers/SUP-0099_Acme_New/profile.csv",
+                "supplier_id,name,category,country,city,currency,payment_terms,incoterm,status,qualification_status,contact_name,contact_email,preferred_language\n"
+                "SUP-0099,Acme New GmbH,Castings,DE,Hamburg,EUR,NET30,DAP,active,conditional,Hans,hans@acmenew.example,de\n",
+            )
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099001,1,SUP-0099,CMP-001,PLT-1,1000,12.50,EUR,2026-12-01,2026-12-20,,,awaiting_approval,Anna Weber,DAP,\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        """
+                        INSERT INTO contract_terms (
+                            supplier_id, contract_no, effective_date, incoterm, payment_terms,
+                            conditional_release_date, conditional_days_limit, source_file
+                        ) VALUES ('SUP-0099', 'PC-0099', '2026-08-01', 'DAP', 'NET30', '2026-08-01', 90, 'contracts/c.pdf')
+                        """
+                    )
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (
+                            'acme/context/approval_policy_PP-07_v3.3_change_sheet.pdf', 'policy', NULL, ?, ?, 1.0, '2026-12-12T10:00:00+01:00'
+                        )
+                        """,
+                        (
+                            json.dumps({"doc_type": "policy", "conditional_release_days_limit": 60}),
+                            json.dumps([{"locator": "Sec 5", "quote": "A conditional release that has expired may be extended retroactively within 60 days of its expiry."}]),
+                        ),
+                    )
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, effective_date, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (
+                            'suppliers/SUP-0099_Acme_New/notices/Lead_time_notice_2026-12-12.pdf', 'notice', 'SUP-0099', '2027-01-01', ?, ?, 1.0, '2026-12-12T10:00:00+01:00'
+                        )
+                        """,
+                        (
+                            json.dumps({
+                                "notice_kind": "other",
+                                "effective_date": "2027-01-01",
+                                "affected_lines": ["CMP-001"],
+                                "summary": "Lead time for CMP-001 increases from 63 days to 77 days from 2027-01-01.",
+                            }),
+                            json.dumps([{"locator": "p.1", "quote": "lead time for CMP-001 is therefore 77 days instead of 63."}]),
+                        ),
+                    )
+                cases = run_detectors(db)
+                gov = next(c for c in cases if c["case_id"] == "governance_block:SUP-0099")
+                # 2026-08-01 + 90d = 2026-10-30 -> 42d past expiry on 2026-12-11 (within 60d retro window, 18d left)
+                self.assertIn("42d past expiry", gov["summary"])
+                self.assertIn("60d retroactive extension window", gov["summary"])
+                lt = next(c for c in cases if c["case_id"] == "lead_time_shock:SUP-0099")
+                self.assertEqual(lt["case_type"], "line_stop_risk")
+                self.assertIn("63d -> 77d", lt["title"])
+            finally:
+                db.close()
+
+    def test_po_updates_delivered_material_does_not_stamp_open_sibling(self) -> None:
+        class _FakeMailClient:
+            address = "desk@acme.example"
+
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100) -> list[dict[str, str]]:
+                return [
+                    {
+                        "uid": "1",
+                        "message_id": "<msg-sibling@supplier.example>",
+                        "in_reply_to": "",
+                        "references": "",
+                        "from_raw": "Hans <hans@acmenew.example>",
+                        "from_email": "hans@acmenew.example",
+                        "subject": "Re: Status [Ref: missing_oa:SUP-0099:4500099001]",
+                        "date": "Sat, 12 Dec 2026 12:00:00 +0100",
+                        "body": "CMP-001 delivered 2026-12-08; CMP-002 ETA 2026-12-20.",
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099001,1,SUP-0099,CMP-001,PLT-1,500,12.50,EUR,2026-12-01,2026-12-08,2026-12-08,2026-12-08,delivered,Anna Weber,DAP,\n"
+                "4500099001,2,SUP-0099,CMP-002,PLT-1,500,5.00,EUR,2026-12-01,2026-12-20,,,open,Anna Weber,DAP,\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                run_detectors(db)
+                fake_gemini = _FakeGeminiClient(
+                    payload={
+                        "summary_en": "CMP-001 delivered Dec 8; CMP-002 confirmed Dec 20.",
+                        "sentiment": "cooperative",
+                        "commitment_made": True,
+                        "po_updates": [
+                            {"po_number": "4500099001", "material_id": "CMP-001", "confirmed_date": "2026-12-08", "delivery_status": "delivered"},
+                            {"po_number": "4500099001", "material_id": "CMP-002", "confirmed_date": "2026-12-20", "delivery_status": "in_transit"},
+                        ],
+                        "next_recommended_action": "Track CMP-002",
+                        "resolves_case": False,
+                    }
+                )
+                asyncio.run(poll_and_process_replies(db, _FakeMailClient(), fake_gemini, data_dir=portal_dir))
+                sib = db.conn.execute(
+                    "SELECT promised_date, note FROM purchase_orders WHERE po_number = '4500099001' AND material_id = 'CMP-002'"
+                ).fetchone()
+                self.assertEqual(sib["promised_date"], "2026-12-20")
+                self.assertNotIn("Supplier reported delivered", sib["note"] or "")
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

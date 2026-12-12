@@ -946,15 +946,11 @@ def _project_po_updates(
                 continue
 
             if mat_id:
-                matched = db.conn.execute(
-                    """
-                    SELECT COUNT(*) FROM purchase_orders
-                    WHERE po_number = ? AND material_id = ?
-                      AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
-                    """,
+                any_mat_match = db.conn.execute(
+                    "SELECT COUNT(*) FROM purchase_orders WHERE po_number = ? AND material_id = ?",
                     (po_no, mat_id),
                 ).fetchone()[0]
-                if matched:
+                if any_mat_match:
                     if deliv_status == "delivered":
                         db.conn.execute(
                             """

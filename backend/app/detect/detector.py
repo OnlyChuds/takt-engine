@@ -415,6 +415,7 @@ class _ContextData:
     synced_files: list[dict[str, Any]]
     vacant_roles: list[str]
     conditional_days_limit: int
+    retroactive_extension_days: int | None = None
 
 
 class _OwnerResolver:
@@ -533,6 +534,7 @@ def _load_context(db: TaktDB, fx_to_eur: dict[str, float]) -> _ContextData:
 
     vacant_roles: list[str] = []
     conditional_days_limit = 90
+    retroactive_extension_days: int | None = None
     for doc in extracted_docs:
         ej = _loads_json(doc.get("extracted_json"), {})
         if not isinstance(ej, dict):
@@ -548,8 +550,16 @@ def _load_context(db: TaktDB, fx_to_eur: dict[str, float]) -> _ContextData:
                         if role_txt:
                             vacant_roles.append(role_txt)
         if doc.get("doc_type") == "policy":
-            lim = _as_float(_pick(ej, "conditional_days_limit", "conditional_release_max_days"))
-            if lim and lim > 0:
+            src_low = str(doc.get("source_file") or "").lower()
+            quotes_raw = str(doc.get("verbatim_quotes_json") or "")
+            retro_m = re.search(r"retroactively\s+within\s+(\d+)\s+days?", quotes_raw, flags=re.IGNORECASE)
+            is_change_sheet = any(k in src_low for k in ("change_sheet", "change-sheet", "amendment", "v3.")) or bool(retro_m)
+            lim = _as_float(_pick(ej, "conditional_release_days_limit", "conditional_days_limit", "conditional_release_max_days"))
+            if retro_m:
+                retroactive_extension_days = int(retro_m.group(1))
+            elif is_change_sheet and lim and lim > 0:
+                retroactive_extension_days = int(lim)
+            elif lim and lim > 0:
                 conditional_days_limit = int(lim)
 
     for ct in contracts.values():
@@ -570,6 +580,7 @@ def _load_context(db: TaktDB, fx_to_eur: dict[str, float]) -> _ContextData:
         synced_files=synced_files,
         vacant_roles=vacant_roles,
         conditional_days_limit=conditional_days_limit,
+        retroactive_extension_days=retroactive_extension_days,
     )
 
 
@@ -1262,6 +1273,148 @@ def _detect_line_stop_risk(
             }
         )
 
+    # 7. Lead-Time Extension Shocks from Supplier Notices
+    for doc in ctx.extracted_docs:
+        if (doc.get("doc_type") or "").strip().lower() != "notice":
+            continue
+        ej = _loads_json(doc.get("extracted_json"), {})
+        if not isinstance(ej, dict):
+            continue
+        n_kind = str(_pick(ej, "notice_kind", "kind", default="")).strip().lower()
+        if n_kind in ("downtime", "price_list"):
+            continue
+        summary_txt = str(ej.get("summary") or "")
+        quotes_txt = str(doc.get("verbatim_quotes_json") or "")
+        hay = f"{summary_txt}\n{quotes_txt}"
+        lt_m = re.search(
+            r"lead\s*time.{0,80}?(?:from\s+(\d+)\s*days?\s*to\s+(\d+)\s*days?|(\d+)\s*days?\s+instead\s+of\s+(\d+))",
+            hay,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not lt_m:
+            continue
+        if lt_m.group(1) and lt_m.group(2):
+            old_lt, new_lt = int(lt_m.group(1)), int(lt_m.group(2))
+        else:
+            new_lt, old_lt = int(lt_m.group(3)), int(lt_m.group(4))
+        if new_lt <= old_lt:
+            continue
+
+        sid = doc.get("supplier_id") or _pick(ej, "supplier_id")
+        if not sid:
+            continue
+        sup_name = ctx.suppliers.get(sid, {}).get("name") or sid
+        owner_name, owner_email = owners.resolve_for_supplier(sid, prefer_buyer=False, escalate_on_vacancy=True)
+        sup_contact, sup_email = owners.supplier_email(sid)
+
+        ct = ctx.contracts.get(sid, {})
+        xref = _loads_json(ct.get("part_xref_json"), {})
+        if not isinstance(xref, dict):
+            xref = {}
+        raw_affected = ej.get("affected_lines") if isinstance(ej.get("affected_lines"), list) else []
+        mapped_mats: list[str] = []
+        for code in raw_affected:
+            c_str = str(code).strip()
+            if c_str in ctx.components:
+                mapped_mats.append(c_str)
+            elif c_str in xref and str(xref[c_str]) in ctx.components:
+                mapped_mats.append(str(xref[c_str]))
+        if not mapped_mats:
+            for sc in ctx.supplier_components:
+                if sc.get("supplier_id") == sid and sc.get("component_id") in daily_use:
+                    mapped_mats.append(str(sc["component_id"]))
+                    break
+
+        mat0 = mapped_mats[0] if mapped_mats else None
+        du0 = daily_use.get(mat0 or "", 0.0)
+        unit_eur = _component_unit_price_eur(ctx, mat0, sid)
+        delta_days = new_lt - old_lt
+        impact_eur = round(
+            max(delta_days * du0 * unit_eur, daily_output_eur_by_mat.get(mat0 or "", 0.0) * 0.25),
+            2,
+        )
+        eff_d = _parse_date(_pick(ej, "effective_date") or doc.get("effective_date"))
+        eff_str = eff_d.isoformat() if eff_d else "upcoming orders"
+        loc, quote = _extract_quote(doc.get("verbatim_quotes_json"), ("lead time", "days", "instead"))
+
+        evidence = [
+            _make_evidence(
+                doc["source_file"],
+                loc,
+                f"Lead-time extension notice ({old_lt}d -> {new_lt}d)",
+                f"ERP planning lead time: {old_lt}d",
+                f"New lead time: {new_lt}d effective {eff_str} (+{delta_days}d)",
+                quote or summary_txt[:300],
+                float(doc.get("confidence") or 0.95),
+            )
+        ]
+        if mat0 and mat0 in erp_stock:
+            cov_t = max(0.0, erp_stock.get(mat0, 0.0) - adjustments.get(mat0, 0.0)) / du0 if du0 > 0 else 0.0
+            evidence.append(
+                _make_evidence(
+                    stock_source_by_mat.get(mat0) or "stock_snapshot",
+                    f"material_id={mat0}",
+                    f"Current cover vs. +{delta_days}d lead-time expansion",
+                    f"{cov_t:.1f}d cover ({erp_stock.get(mat0, 0.0):,.0f} pcs)",
+                    f"Need +{delta_days * du0:,.0f} pcs pipeline buffer",
+                    f"Daily BOM demand {du0:,.0f} pcs/day; safety stock {safety_stock.get(mat0, 0.0):,.0f} pcs.",
+                    1.0,
+                )
+            )
+        evidence.extend(_match_market_news(ctx, sid, mat0, limit=1))
+
+        options = [
+            {
+                "id": "pull_forward_pre_effective_orders",
+                "label": f"Pull forward Q1 POs for {mat0 or sup_name} before {eff_str} & secure pre-holiday buffer allocation",
+                "cost_or_impact": f"Locks {old_lt}d lead time & protects {delta_days}d supply gap (€{impact_eur:,.0f})",
+                "trade_off": "Increases near-term working capital and requires supplier capacity confirmation.",
+                "recommended": True,
+            },
+            {
+                "id": "update_erp_mrp_lead_time",
+                "label": f"Update SAP MRP planned delivery time ({old_lt}d -> {new_lt}d) and raise safety stock",
+                "cost_or_impact": "Prevents MRP from releasing late POs after effective date",
+                "trade_off": "Does not cover orders already near cutoff unless pulled forward.",
+                "recommended": False,
+            },
+        ]
+
+        cases.append(
+            {
+                "case_id": f"lead_time_shock:{sid}",
+                "case_type": "line_stop_risk",
+                "severity": "high",
+                "title": f"Lead-Time Extension Shock: {sup_name} ({mat0 or 'component'} {old_lt}d -> {new_lt}d)",
+                "summary": (
+                    f"{sup_name} issued {doc['source_file']} extending lead time from {old_lt} days to {new_lt} days "
+                    f"(+{delta_days}d) effective {eff_str}. {summary_txt}"
+                ).strip(),
+                "supplier_id": sid,
+                "material_id": mat0,
+                "po_number": None,
+                "impact_eur": impact_eur,
+                "impact_label": f"+{delta_days}d lead time ({old_lt}d -> {new_lt}d) from {eff_str}",
+                "days_of_cover_erp": round(erp_stock.get(mat0, 0.0) / du0, 2) if (mat0 and du0 > 0) else None,
+                "days_of_cover_true": round(max(0.0, erp_stock.get(mat0, 0.0) - adjustments.get(mat0, 0.0)) / du0, 2) if (mat0 and du0 > 0) else None,
+                "owner_name": owner_name,
+                "owner_email": owner_email,
+                "recommended_action": options[0]["label"],
+                "options_json": json.dumps(options, ensure_ascii=False),
+                "evidence_json": json.dumps(evidence, ensure_ascii=False),
+                "autonomy_policy_key": "rush_order",
+                "draft_to": sup_email or owner_email,
+                "draft_subject": f"Supply Buffer & Q1 Allocation Review: {mat0 or sup_name} Lead-Time Increase ({old_lt}d -> {new_lt}d)",
+                "draft_body": (
+                    f"Dear {sup_contact},\n\n"
+                    f"Regarding your notice ({doc['source_file']}) extending lead time for {mat0 or ', '.join(raw_affected)} "
+                    f"from {old_lt} to {new_lt} days effective {eff_str}, please confirm that all existing open POs retain their promised dates "
+                    f"and advise available pre-holiday buffer capacity for Q1 orders.\n\n"
+                    f"Best regards,\n{owner_name}"
+                ),
+            }
+        )
+
     return cases
 
 
@@ -1922,8 +2075,11 @@ def _detect_commercial_leakage(
         )
 
     # 1b. Adverse Draft / Redline Contract Amendment Traps
+    _draft_stem_re = re.compile(r"(?:^|[_\-\s.])(redline|draft|proposed|markup)(?:$|[_\-\s.])", re.IGNORECASE)
     for doc in ctx.extracted_docs:
-        if (doc.get("doc_type") or "").strip().lower() != "contract_amendment_draft":
+        d_type = (doc.get("doc_type") or "").strip().lower()
+        src_name = str(doc.get("source_file") or "").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if d_type != "contract_amendment_draft" and not (d_type == "contract" and _draft_stem_re.search(src_name)):
             continue
         sid = doc.get("supplier_id")
         if not sid or sid not in ctx.contracts:
@@ -2851,7 +3007,8 @@ def _detect_erp_governance(
         ]
         if qual_status == "qualified" and not held_pos and elapsed_days <= limit_days:
             continue
-        if elapsed_days <= limit_days and not held_pos:
+        is_expired = elapsed_days > limit_days
+        if not is_expired and not held_pos:
             continue
 
         sup_name = sup.get("name") or sid
@@ -2865,13 +3022,28 @@ def _detect_erp_governance(
         )
         po_str = ", ".join(sorted({p["po_number"] for p in held_pos}))
 
+        days_past_expiry = max(0, elapsed_days - limit_days) if is_expired else 0
+        expiry_date_val = (cond_date + timedelta(days=limit_days)) if cond_date else None
+        retro_days = ctx.retroactive_extension_days
+        in_retro_window = bool(is_expired and retro_days and days_past_expiry <= retro_days)
+        retro_remaining = (retro_days - days_past_expiry) if in_retro_window and retro_days is not None else None
+
+        status_phrase = (
+            f"Conditional release {cond_date or 'unspecified'} ({elapsed_days}d elapsed; expired {days_past_expiry}d ago)"
+            if is_expired
+            else f"Conditional qualification active ({len(held_pos)} POs awaiting_approval)"
+        )
         evidence = [
             _make_evidence(
                 sup.get("source_file") or "supplier_profile",
                 f"supplier_id={sid}",
                 f"Supplier qualification: {sup.get('qualification_status')}",
-                f"Conditional release {cond_date or 'unspecified'} ({elapsed_days}d elapsed)",
-                f"Max {limit_days}d limit exceeded ({len(held_pos)} POs awaiting_approval)",
+                status_phrase,
+                (
+                    f"Within {retro_days}d retroactive window ({retro_remaining}d left)"
+                    if in_retro_window
+                    else f"Max {limit_days}d limit {'exceeded' if is_expired else 'active'} ({len(held_pos)} POs awaiting_approval)"
+                ),
                 f"Blocked POs: {po_str or 'none'} (€{held_eur:,.0f})",
                 1.0,
             )
@@ -2883,8 +3055,8 @@ def _detect_erp_governance(
                     ct["source_file"],
                     loc,
                     f"Conditional release terms ({ct.get('contract_no') or ''})",
-                    f"{elapsed_days}d since {cond_date}",
-                    f"Limit {limit_days}d",
+                    f"{elapsed_days}d since {cond_date}" if cond_date else "Conditional status",
+                    f"Release limit {limit_days}d" + (f" + {retro_days}d retro window" if retro_days else ""),
                     quote,
                     1.0,
                 )
@@ -2903,12 +3075,17 @@ def _detect_erp_governance(
                 )
             )
 
+        retro_label = (
+            f"Execute PP-07 retroactive extension with {owner_name} + {qual_name} ({retro_remaining}d left in {retro_days}d window)"
+            if in_retro_window
+            else f"Escalate to {owner_name} for written exception & fast-track PPAP review with {qual_name}"
+        )
         options = [
             {
                 "id": "head_of_procurement_exception",
-                "label": f"Escalate to {owner_name} for written exception & fast-track PPAP review with {qual_name}",
+                "label": retro_label,
                 "cost_or_impact": f"Unblocks €{held_eur:,.0f} ({len(held_pos)} held POs) under audit-compliant sign-off",
-                "trade_off": "Requires formal Head of Procurement exception while Category Lead seat is vacant.",
+                "trade_off": "Requires formal Head of Procurement + Supplier Quality joint signature while Category Lead seat is vacant.",
                 "recommended": True,
             },
             {
@@ -2920,22 +3097,35 @@ def _detect_erp_governance(
             },
         ]
 
+        if is_expired:
+            title_str = f"Governance Deadlock: {sup_name} conditional release expired ({days_past_expiry}d past {limit_days}d limit)"
+            summary_str = (
+                f"{sup_name} conditional release ({cond_date}) expired on {expiry_date_val} after {limit_days} days ({days_past_expiry}d past expiry"
+                + (f", within {retro_days}d retroactive extension window with {retro_remaining}d remaining" if in_retro_window else "")
+                + f"), holding {len(held_pos)} PO(s) ({po_str or 'none'}, €{held_eur:,.0f}) in awaiting_approval."
+            )
+        else:
+            title_str = f"Governance Block: {sup_name} ({len(held_pos)} PO(s) awaiting approval)"
+            summary_str = f"{sup_name} has {len(held_pos)} PO(s) ({po_str}, €{held_eur:,.0f}) held in awaiting_approval under conditional qualification."
+        if cat_vacant:
+            summary_str += f" Category Lead {sup_cat} is vacant, creating a dual-signature deadlock."
+
         cases.append(
             {
                 "case_id": f"governance_block:{sid}",
                 "case_type": "erp_governance",
                 "severity": "critical" if (held_pos or cat_vacant) else "high",
-                "title": f"Governance Deadlock: {sup_name} conditional release expired ({elapsed_days}d > {limit_days}d)",
-                "summary": (
-                    f"{sup_name} conditional release ({cond_date}) expired after {limit_days} days ({elapsed_days}d elapsed), "
-                    f"holding {len(held_pos)} PO(s) ({po_str or 'none'}, €{held_eur:,.0f}) in awaiting_approval."
-                    + (f" Category Lead {sup_cat} is vacant, creating a dual-signature deadlock." if cat_vacant else "")
-                ),
+                "title": title_str,
+                "summary": summary_str,
                 "supplier_id": sid,
                 "material_id": held_pos[0].get("material_id") if held_pos else None,
                 "po_number": held_pos[0].get("po_number") if held_pos else None,
                 "impact_eur": held_eur,
-                "impact_label": f"{len(held_pos)} POs blocked (€{held_eur:,.0f}) · {elapsed_days}d/{limit_days}d",
+                "impact_label": (
+                    f"{len(held_pos)} POs blocked (€{held_eur:,.0f}) · {days_past_expiry}d/{retro_days}d retro window"
+                    if in_retro_window
+                    else f"{len(held_pos)} POs blocked (€{held_eur:,.0f}) · {elapsed_days}d/{limit_days}d"
+                ),
                 "days_of_cover_erp": None,
                 "days_of_cover_true": None,
                 "owner_name": owner_name,
@@ -2945,13 +3135,12 @@ def _detect_erp_governance(
                 "evidence_json": json.dumps(evidence, ensure_ascii=False),
                 "autonomy_policy_key": "contract_renewal",
                 "draft_to": owner_email,
-                "draft_subject": f"ESCALATION: {sup_name} Expired Conditional Release & {len(held_pos)} Blocked PO(s)",
+                "draft_subject": f"ESCALATION: {sup_name} Conditional Release & {len(held_pos)} Blocked PO(s)",
                 "draft_body": (
                     f"Hi {owner_name},\n\n"
-                    f"{sup_name}'s conditional release ({cond_date}) has exceeded the {limit_days}-day policy limit ({elapsed_days} days elapsed), "
-                    f"blocking {len(held_pos)} PO(s) ({po_str}, €{held_eur:,.0f}) in awaiting_approval.\n"
-                    + (f"Because Category Lead {sup_cat} is currently vacant, a dual signature with Supplier Quality Lead ({qual_name}) cannot be completed without your exception.\n\n" if cat_vacant else "\n")
-                    + f"Recommended action: grant a time-boxed written extension or expedite PPAP closure with Quality.\n\n"
+                    f"{summary_str}\n"
+                    + (f"Because Category Lead {sup_cat} is currently vacant, a dual signature with Supplier Quality Lead ({qual_name}) requires your interim joint sign-off.\n\n" if cat_vacant else "\n")
+                    + f"Recommended action: {options[0]['label']}.\n\n"
                     f"Regards,\nTakt Governance Engine"
                 ),
             }
