@@ -225,6 +225,11 @@ export default function TaktCommandCenter() {
         if (evt.type === "autopilot_toggled" && typeof evt.payload?.enabled === "boolean") {
           setAutopilotEnabledState(evt.payload.enabled);
         }
+        if (evt.type === "brief_generated" && evt.payload?.regenerated) {
+          fetchBrief(false)
+            .then((fresh) => setBrief(fresh))
+            .catch(() => undefined);
+        }
         if (
           [
             "sync_completed",

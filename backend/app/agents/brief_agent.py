@@ -193,6 +193,31 @@ def _compute_deterministic_brief_context(
     return metrics, line_stop_cases, commercial_cases, contacts, latest_updated_at, latest_thread_ts
 
 
+def read_cached_brief(db: TaktDB) -> tuple[dict[str, Any] | None, bool]:
+    """Return (cached_brief, is_fresh) without calling the LLM. Brief is None if no cache exists."""
+    if not DEFAULT_BRIEF_CACHE_PATH.exists():
+        return None, False
+    try:
+        payload = json.loads(DEFAULT_BRIEF_CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, False
+    if not isinstance(payload.get("brief"), dict):
+        return None, False
+    metrics, _, _, _, latest_updated_at, latest_thread_ts = _compute_deterministic_brief_context(db)
+    cache_key = {
+        "db_path": str(db.db_path),
+        "total_cases": metrics["total_cases"],
+        "latest_updated_at": latest_updated_at,
+        "latest_thread_ts": latest_thread_ts,
+    }
+    fresh = payload.get("_cache_key") == cache_key
+    result = dict(payload["brief"])
+    if fresh:
+        result["metrics"] = metrics
+    result["cached"] = True
+    return result, fresh
+
+
 async def generate_executive_brief(
     db: TaktDB,
     gemini: GeminiClient,

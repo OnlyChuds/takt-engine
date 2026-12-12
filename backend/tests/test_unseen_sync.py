@@ -523,7 +523,7 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
         class _FakeMailClient:
             address = "desk@acme.example"
 
-            def fetch_messages(self, from_filter: str | None = None, limit: int = 100) -> list[dict[str, str]]:
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100, skip_message_ids: set[str] | None = None) -> list[dict[str, str]]:
                 return [
                     {
                         "uid": "1",
@@ -804,7 +804,7 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
             def __init__(self, msgs: list[dict[str, str]]) -> None:
                 self._msgs = msgs
 
-            def fetch_messages(self, from_filter: str | None = None, limit: int = 100) -> list[dict[str, str]]:
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100, skip_message_ids: set[str] | None = None) -> list[dict[str, str]]:
                 return list(self._msgs)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -910,7 +910,7 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
         class _PoMailClient:
             address = "desk@acme.example"
 
-            def fetch_messages(self, from_filter: str | None = None, limit: int = 100) -> list[dict[str, str]]:
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100, skip_message_ids: set[str] | None = None) -> list[dict[str, str]]:
                 return [
                     {
                         "uid": "1",
@@ -1100,7 +1100,7 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
         class _FakeMailClient:
             address = "desk@acme.example"
 
-            def fetch_messages(self, from_filter: str | None = None, limit: int = 100) -> list[dict[str, str]]:
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100, skip_message_ids: set[str] | None = None) -> list[dict[str, str]]:
                 return [
                     {
                         "uid": "1",

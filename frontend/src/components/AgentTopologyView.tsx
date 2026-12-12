@@ -113,6 +113,7 @@ export function AgentTopologyView({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [planeFlying, setPlaneFlying] = useState(false);
   const motionRef = useRef<SVGAnimateMotionElement | null>(null);
+  const replyMotionRef = useRef<SVGAnimateMotionElement | null>(null);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
@@ -233,6 +234,45 @@ export function AgentTopologyView({
     }, 760);
     return () => clearTimeout(timer);
   }, [liveEmailDispatch.active, liveEmailDispatch.key]);
+
+  const liveInboundReply = useMemo(() => {
+    const HOT_WINDOW_MS = 12_000;
+    const isFresh = (ts: string | null | undefined) => {
+      if (!ts) return false;
+      const parsed = Date.parse(ts);
+      if (Number.isNaN(parsed)) return false;
+      const age = nowMs - parsed;
+      return age >= -5000 && age <= HOT_WINDOW_MS;
+    };
+    for (const evt of recentEvents) {
+      if (evt.type === "email_reply_received" && isFresh(evt.timestamp)) {
+        const from = typeof evt.payload?.from === "string" ? evt.payload.from : null;
+        return { active: true, sender: from, key: `rsse-${evt.id}-${evt.timestamp}` };
+      }
+    }
+    for (const audit of dashboard?.recent_audit || []) {
+      if (audit.action === "reply_ingested" && isFresh(audit.timestamp)) {
+        return {
+          active: true,
+          sender: audit.actor || null,
+          key: `raudit-${audit.id}-${audit.timestamp}`,
+        };
+      }
+    }
+    return { active: false, sender: null as string | null, key: "" };
+  }, [dashboard?.recent_audit, nowMs, recentEvents]);
+
+  useEffect(() => {
+    if (!liveInboundReply.active || !liveInboundReply.key) return;
+    const raf = requestAnimationFrame(() => {
+      try {
+        replyMotionRef.current?.beginElement();
+      } catch {
+        // ignore if SMIL element not yet attached
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [liveInboundReply.active, liveInboundReply.key]);
 
   const nodes: AgentNodeSpec[] = useMemo(() => {
     const syncWorking = busyAction === "sync";
@@ -885,6 +925,61 @@ export function AgentTopologyView({
                 />
               </g>
             </svg>
+          )}
+
+          {/* Inbound Reply Envelope gliding along the closed-loop arc into Reconciliation Engine */}
+          {liveInboundReply.active && (
+            <svg
+              key={`reply-${liveInboundReply.key}`}
+              viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
+              preserveAspectRatio="none"
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-30 h-full w-full overflow-hidden"
+            >
+              <defs>
+                <filter id="replyShadow" x="-50%" y="-50%" width="200%" height="200%">
+                  <feDropShadow dx="0" dy="4" stdDeviation="4" floodColor="#34C759" floodOpacity="0.35" />
+                </filter>
+              </defs>
+              <g filter="url(#replyShadow)" className="agent-reply-fade">
+                <animateMotion
+                  ref={replyMotionRef}
+                  begin="indefinite"
+                  dur="1.7s"
+                  repeatCount="1"
+                  fill="freeze"
+                  calcMode="spline"
+                  keyTimes="0;1"
+                  keySplines="0.4 0 0.2 1"
+                  path="M 960 94 C 960 22, 560 22, 560 94"
+                />
+                <rect x="-14" y="-9" width="28" height="18" rx="4" fill="#FFFFFF" stroke="#34C759" strokeWidth="1.4" />
+                <polyline
+                  points="-13,-7 0,2 13,-7"
+                  fill="none"
+                  stroke="#34C759"
+                  strokeWidth="1.4"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                />
+              </g>
+            </svg>
+          )}
+
+          {/* Transient inbound reply pill, top-left empty corner */}
+          {liveInboundReply.active && (
+            <div
+              key={`reply-toast-${liveInboundReply.key}`}
+              style={{ left: "16px", top: "14px" }}
+              className="agent-reply-toast-in pointer-events-none absolute z-30 inline-flex items-center gap-1.5 rounded-full border border-[#34C759]/30 bg-white/95 px-3 py-1 font-sans text-[11px] font-medium text-[#1D1D1F] shadow-[0_6px_18px_rgba(52,199,89,0.2)] backdrop-blur-sm"
+            >
+              <Mail className="h-3 w-3 text-[#34C759]" />
+              <span>
+                {liveInboundReply.sender
+                  ? `Reply from ${liveInboundReply.sender.split("@")[0]}`
+                  : "Reply received"}
+              </span>
+            </div>
           )}
 
           {/* Post-Exit "Sent to ..." Popup in Empty Top-Right Corner */}

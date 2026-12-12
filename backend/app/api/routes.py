@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import mimetypes
 import os
 import sqlite3
@@ -41,6 +42,8 @@ MEDIA_TYPE_MAP: dict[str, str] = {
 }
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+_BRIEF_REFRESH_STATE: dict[str, bool] = {"running": False}
 
 
 # ---------------------------------------------------------------------------
@@ -69,6 +72,14 @@ def get_db_lock(request: Request) -> asyncio.Lock:
     if lock is None:
         lock = asyncio.Lock()
         request.app.state.db_lock = lock
+    return lock
+
+
+def get_autopilot_lock(request: Request) -> asyncio.Lock:
+    lock: asyncio.Lock | None = getattr(request.app.state, "autopilot_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app.state.autopilot_lock = lock
     return lock
 
 
@@ -661,7 +672,7 @@ async def get_case(case_id: str, db: TaktDB = Depends(get_db)) -> dict[str, Any]
 @router.get("/agents/autopilot")
 async def get_autopilot_status(
     request: Request,
-    db_lock: asyncio.Lock = Depends(get_db_lock),
+    db_lock: asyncio.Lock = Depends(get_autopilot_lock),
 ) -> dict[str, Any]:
     enabled = getattr(request.app.state, "autopilot_enabled", None)
     if enabled is None:
@@ -679,7 +690,7 @@ async def get_autopilot_status(
 async def set_autopilot_status(
     request: Request,
     payload: AutopilotToggleRequest,
-    db_lock: asyncio.Lock = Depends(get_db_lock),
+    db_lock: asyncio.Lock = Depends(get_autopilot_lock),
 ) -> dict[str, Any]:
     request.app.state.autopilot_enabled = bool(payload.enabled)
     if payload.enabled:
@@ -695,7 +706,7 @@ async def run_autopilot(
     request: Request,
     payload: AutopilotRequest = Body(default_factory=AutopilotRequest),
     db: TaktDB = Depends(get_db),
-    db_lock: asyncio.Lock = Depends(get_db_lock),
+    db_lock: asyncio.Lock = Depends(get_autopilot_lock),
 ) -> dict[str, Any]:
     agent = _import_action_agent()
     mail = get_mail()
@@ -755,15 +766,15 @@ async def poll_mail(
     agent = _import_action_agent()
     mail = get_mail()
     gemini = get_gemini()
-    async with db_lock:
-        result = await _maybe_await(
-            agent.poll_and_process_replies(
-                db,
-                mail,
-                gemini,
-                data_dir=str(get_data_dir()),
-            )
+    result = await _maybe_await(
+        agent.poll_and_process_replies(
+            db,
+            mail,
+            gemini,
+            data_dir=str(get_data_dir()),
+            db_lock=db_lock,
         )
+    )
     return result if isinstance(result, dict) else {"result": result}
 
 
@@ -803,6 +814,30 @@ async def get_brief(
 ) -> dict[str, Any]:
     agent = _import_brief_agent()
     gemini = get_gemini()
+
+    # Stale-while-revalidate: serve cached brief instantly, regenerate in background.
+    if not refresh and hasattr(agent, "read_cached_brief"):
+        cached, fresh = agent.read_cached_brief(db)
+        if cached is not None:
+            if fresh:
+                return cached
+            if not _BRIEF_REFRESH_STATE["running"]:
+                _BRIEF_REFRESH_STATE["running"] = True
+
+                async def _regen() -> None:
+                    try:
+                        await _maybe_await(
+                            agent.generate_executive_brief(db, gemini, force_refresh=True)
+                        )
+                        event_bus.publish("brief_generated", {"refresh": True, "regenerated": True})
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Background brief regeneration failed")
+                    finally:
+                        _BRIEF_REFRESH_STATE["running"] = False
+
+                asyncio.create_task(_regen())
+            return {**cached, "refreshing": True}
+
     result = await _maybe_await(
         agent.generate_executive_brief(db, gemini, force_refresh=refresh)
     )

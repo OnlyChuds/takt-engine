@@ -264,13 +264,39 @@ class MailClient:
                 folders.append(mailbox)
         return folders
 
+    @staticmethod
+    def _filter_unseen_uids(imap: imaplib.IMAP4_SSL, uids: list[bytes], skip_keys: set[str]) -> list[bytes]:
+        """Batch-fetch Message-ID headers only and drop UIDs already known."""
+        status, hdr_data = imap.uid(
+            "fetch", b",".join(uids), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
+        )
+        if status != "OK" or not hdr_data:
+            return uids
+        known: dict[bytes, str] = {}
+        for item in hdr_data:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            m = re.search(rb"UID\s+(\d+)", item[0])
+            if not m:
+                continue
+            parsed = email.message_from_bytes(item[1])
+            known[m.group(1)] = (parsed.get("Message-ID") or "").strip().lower()
+        # UIDs lacking a header (no Message-ID) are kept so they use the fallback key path.
+        return [u for u in uids if not (known.get(u) and known[u] in skip_keys)]
+
     def fetch_messages(
         self,
         from_filter: str | None = "suppliers.juliansibbing.de",
         limit: int = 50,
         include_junk: bool = True,
+        skip_message_ids: set[str] | None = None,
     ) -> list[dict[str, str]]:
-        """Fetch matching emails from INBOX (and Junk/Spam folders) over IMAP4_SSL, deduplicated."""
+        """Fetch matching emails from INBOX (and Junk/Spam folders) over IMAP4_SSL, deduplicated.
+
+        When ``skip_message_ids`` is given, only headers are fetched first and full bodies are
+        downloaded exclusively for messages whose Message-ID is not in that set.
+        """
+        skip_keys = {s.strip().lower() for s in (skip_message_ids or set()) if s}
         self._require_credentials()
         context = ssl.create_default_context()
         results: list[dict[str, str]] = []
@@ -299,6 +325,9 @@ class MailClient:
                 if limit > 0:
                     uids = uids[-limit:]
 
+                if skip_keys and uids:
+                    uids = self._filter_unseen_uids(imap, uids, skip_keys)
+
                 for uid_bytes in uids:
                     uid_str = uid_bytes.decode("ascii", errors="replace")
                     f_status, msg_data = imap.uid("fetch", uid_bytes, "(RFC822)")
@@ -320,7 +349,7 @@ class MailClient:
 
                     if msg_id:
                         msg_id_key = msg_id.lower()
-                        if msg_id_key in seen_message_ids:
+                        if msg_id_key in seen_message_ids or msg_id_key in skip_keys:
                             continue
                         seen_message_ids.add(msg_id_key)
                     else:

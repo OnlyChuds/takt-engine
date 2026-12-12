@@ -1315,15 +1315,49 @@ def replay_po_updates_from_threads(db: TaktDB) -> int:
     return db.conn.total_changes - before
 
 
+# Message-IDs already fetched but unmatched to any case: don't re-download every poll.
+_UNMATCHED_MESSAGE_IDS: set[str] = set()
+
+
+async def _fetch_new_messages(
+    db: TaktDB,
+    mail: MailClient,
+    data_dir: str | Path,
+) -> list[dict[str, str]]:
+    load_env()
+    inbound_filter = (os.getenv("MAIL_INBOUND_FILTER") or "").strip() or None
+    ignored_ids = _load_ignored_message_ids(db, data_dir)
+    return await asyncio.to_thread(
+        mail.fetch_messages,
+        from_filter=inbound_filter,
+        limit=100,
+        skip_message_ids=set(ignored_ids) | _UNMATCHED_MESSAGE_IDS,
+    )
+
+
 async def poll_and_process_replies(
     db: TaktDB,
     mail: MailClient,
     gemini: GeminiClient,
     data_dir: str | Path = "acme-data",
+    db_lock: asyncio.Lock | None = None,
 ) -> dict[str, Any]:
-    """Poll IMAP inbox for unseen supplier/stakeholder replies, parse them, and update cases + live DB state."""
-    load_env()
-    inbound_filter = (os.getenv("MAIL_INBOUND_FILTER") or "").strip() or None
+    """Poll IMAP (slow network I/O runs WITHOUT db_lock), then ingest new replies under db_lock."""
+    messages = await _fetch_new_messages(db, mail, data_dir)
+    if db_lock is None:
+        return await _ingest_replies(db, mail, gemini, data_dir, messages)
+    async with db_lock:
+        return await _ingest_replies(db, mail, gemini, data_dir, messages)
+
+
+async def _ingest_replies(
+    db: TaktDB,
+    mail: MailClient,
+    gemini: GeminiClient,
+    data_dir: str | Path,
+    messages: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Parse fetched replies, update cases + live DB state."""
     ignored_ids = _load_ignored_message_ids(db, data_dir)
     internal_by_email = {
         str(r["email"]).strip().lower(): {"name": r["name"], "role": r["role"]}
@@ -1333,12 +1367,6 @@ async def poll_and_process_replies(
         str(r["contact_email"]).strip().lower()
         for r in db.conn.execute("SELECT contact_email FROM suppliers WHERE COALESCE(contact_email, '') != ''").fetchall()
     }
-    messages = await asyncio.to_thread(
-        mail.fetch_messages,
-        from_filter=inbound_filter,
-        limit=100,
-    )
-
     processed_list: list[dict[str, Any]] = []
     skipped = 0
 
@@ -1351,6 +1379,8 @@ async def poll_and_process_replies(
         case = _match_case_for_message(db, msg)
         if case is None:
             skipped += 1
+            if msg_id:
+                _UNMATCHED_MESSAGE_IDS.add(msg_id)
             logger.info(
                 "Skipped unmatched/ignored inbound email uid=%s from=%s subject=%r",
                 msg.get("uid"),

@@ -84,8 +84,8 @@ async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> N
             mail = MailClient()
             if mail.address and mail.app_password and (os.getenv("GEMINI_API_KEY") or "").strip():
                 gemini = GeminiClient()
-                db_lock: asyncio.Lock = app.state.db_lock
-                async with db_lock:
+                autopilot_lock: asyncio.Lock = app.state.autopilot_lock
+                async with autopilot_lock:
                     db: TaktDB | None = getattr(app.state, "db", None)
                     if db is not None:
                         poll_res = await poll_and_process_replies(
@@ -93,6 +93,7 @@ async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> N
                             mail,
                             gemini,
                             data_dir=get_data_dir(),
+                            db_lock=app.state.db_lock,
                         )
                         if poll_res.get("processed", 0) > 0:
                             logger.info(
@@ -153,6 +154,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.db = TaktDB(db_path)
     if getattr(app.state, "db_lock", None) is None:
         app.state.db_lock = asyncio.Lock()
+    if getattr(app.state, "autopilot_lock", None) is None:
+        app.state.autopilot_lock = asyncio.Lock()
     if getattr(app.state, "autopilot_wake", None) is None:
         app.state.autopilot_wake = asyncio.Event()
     if getattr(app.state, "autopilot_enabled", None) is None:
