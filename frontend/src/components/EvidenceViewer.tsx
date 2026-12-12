@@ -33,12 +33,6 @@ function detectSourceKind(sourceFile: string): SourceKind {
   return "tabular";
 }
 
-function formatConfidence(val: number | null | undefined): string {
-  if (val == null || Number.isNaN(val)) return "";
-  const pct = val <= 1 ? val * 100 : val;
-  return `${Math.round(pct)}% verified`;
-}
-
 function shortFileName(sourceFile: string): string {
   if (!sourceFile) return "Source";
   if (sourceFile.startsWith("email:")) return sourceFile;
@@ -69,6 +63,7 @@ export function EvidenceViewer({
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [inlineZoom, setInlineZoom] = useState(1);
   const [lightboxZoom, setLightboxZoom] = useState(1);
+  const [imgError, setImgError] = useState(false);
 
   const evidenceList: EvidenceItem[] = caseDetail?.evidence ?? [];
 
@@ -77,10 +72,12 @@ export function EvidenceViewer({
     setLightboxOpen(false);
     setInlineZoom(1);
     setLightboxZoom(1);
+    setImgError(false);
   }, [caseDetail?.case_id]);
 
   useEffect(() => {
     setInlineZoom(1);
+    setImgError(false);
   }, [selectedIndex]);
 
   useEffect(() => {
@@ -100,21 +97,21 @@ export function EvidenceViewer({
     : null;
 
   return (
-    <aside className="apple-card flex h-full w-full xl:w-[400px] shrink-0 flex-col overflow-hidden">
+    <aside className="flex h-full w-full lg:w-[320px] xl:w-[380px] shrink-0 flex-col bg-white">
       {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-black/[0.06] px-4 py-3.5">
+      <div className="flex items-center justify-between gap-2 border-b border-black/[0.06] px-4 py-3">
         <div className="flex items-baseline gap-2">
-          <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+          <h2 className="font-display text-[14px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
             Source Proof
           </h2>
           {caseDetail && (
-            <span className="font-mono text-[11px] tabular-nums text-[#86868B]">
+            <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
               {evidenceList.length}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           {onOpenSearch && caseDetail && (
             <button
               type="button"
@@ -127,7 +124,7 @@ export function EvidenceViewer({
                     ""
                 )
               }
-              className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF]"
+              className="inline-flex items-center gap-1 rounded-md bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35"
             >
               <Search className="h-3 w-3 text-[#6E6E73]" />
               <span>Clauses</span>
@@ -138,7 +135,7 @@ export function EvidenceViewer({
               type="button"
               onClick={onClose}
               aria-label="Close source proof drawer"
-              className="rounded-full p-1 text-[#86868B] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+              className="rounded-md p-1 text-[#6E6E73] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35"
             >
               <X className="h-4 w-4" />
             </button>
@@ -148,11 +145,8 @@ export function EvidenceViewer({
 
       {!caseDetail ? (
         <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center">
-          <p className="text-[13px] font-semibold text-[#1D1D1F]">
+          <p className="font-display text-[13px] font-semibold text-[#1D1D1F]">
             No case selected
-          </p>
-          <p className="mt-1 text-[12px] text-[#86868B]">
-            Select a case to inspect scans, contract PDFs, and verbatim quotes.
           </p>
         </div>
       ) : evidenceList.length === 0 ? (
@@ -164,17 +158,24 @@ export function EvidenceViewer({
       ) : (
         <div className="flex-1 overflow-y-auto">
           {evidenceList.length > 1 && (
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-black/[0.06] bg-[#F5F5F7]/70 px-3.5 py-2.5">
+            <div
+              role="tablist"
+              aria-label="Attached evidence files"
+              className="flex flex-wrap items-center gap-2 border-b border-black/[0.06] bg-[#F5F5F7]/60 px-4 py-2"
+            >
               {evidenceList.map((ev, idx) => {
                 const selected = idx === selectedIndex;
                 return (
                   <button
                     key={`${ev.source_file}-${ev.locator}-${idx}`}
                     type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    title={ev.source_file}
                     onClick={() => setSelectedIndex(idx)}
-                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-all ${
+                    className={`inline-flex shrink-0 items-center gap-2 rounded-md px-3 py-1 text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35 ${
                       selected
-                        ? "bg-white text-[#1D1D1F] shadow-sm ring-1 ring-black/[0.06]"
+                        ? "border border-[#5856D6]/20 bg-[#5856D6]/[0.09] text-[#5856D6]"
                         : "text-[#6E6E73] hover:bg-white/60 hover:text-[#1D1D1F]"
                     }`}
                   >
@@ -190,23 +191,34 @@ export function EvidenceViewer({
 
           {activeEvidence && activeKind && (
             <div className="space-y-4 p-4">
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <SourceIcon kind={activeKind} />
-                  <h3 className="text-[13px] font-semibold text-[#1D1D1F]">
-                    {activeEvidence.label}
-                  </h3>
+              {/* Single Consistent Source Header + Open raw */}
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <SourceIcon kind={activeKind} />
+                    <h3 className="truncate font-display text-[14px] font-semibold text-[#1D1D1F]">
+                      {activeEvidence.label}
+                    </h3>
+                  </div>
+                  <p className="mt-1 break-words font-mono text-[11px] text-[#6E6E73]">
+                    {shortFileName(activeEvidence.source_file)} ·{" "}
+                    {activeEvidence.locator}
+                  </p>
                 </div>
-                <p className="mt-1 break-all font-mono text-[11px] text-[#86868B]">
-                  {activeEvidence.source_file} · {activeEvidence.locator}
-                  {formatConfidence(activeEvidence.confidence)
-                    ? ` · ${formatConfidence(activeEvidence.confidence)}`
-                    : ""}
-                </p>
+
+                <a
+                  href={rawFileUrl(activeEvidence.source_file)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#5856D6] transition-colors hover:bg-[#5856D6]/10"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  Open raw
+                </a>
               </div>
 
               {activeKind === "image" && (
-                <div className="space-y-2.5">
+                <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1">
                       <button
@@ -218,11 +230,11 @@ export function EvidenceViewer({
                         }
                         disabled={inlineZoom <= 1}
                         aria-label="Zoom out preview"
-                        className="rounded-full bg-[#F5F5F7] p-1.5 text-[#1D1D1F] hover:bg-[#EAEAEF] disabled:opacity-40"
+                        className="rounded-md bg-[#F5F5F7] p-2 text-[#1D1D1F] hover:bg-[#EAEAEF] disabled:opacity-40"
                       >
                         <ZoomOut className="h-3.5 w-3.5" />
                       </button>
-                      <span className="px-1.5 font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                      <span className="px-2 font-mono text-[11px] tabular-nums text-[#6E6E73]">
                         {Math.round(inlineZoom * 100)}%
                       </span>
                       <button
@@ -234,111 +246,69 @@ export function EvidenceViewer({
                         }
                         disabled={inlineZoom >= 3}
                         aria-label="Zoom in preview"
-                        className="rounded-full bg-[#F5F5F7] p-1.5 text-[#1D1D1F] hover:bg-[#EAEAEF] disabled:opacity-40"
+                        className="rounded-md bg-[#F5F5F7] p-2 text-[#1D1D1F] hover:bg-[#EAEAEF] disabled:opacity-40"
                       >
                         <ZoomIn className="h-3.5 w-3.5" />
                       </button>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <a
-                        href={rawFileUrl(activeEvidence.source_file)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F] hover:bg-[#EAEAEF]"
-                      >
-                        <ExternalLink className="h-3 w-3 text-[#6E6E73]" />
-                        Open raw
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setLightboxZoom(1);
-                          setLightboxOpen(true);
-                        }}
-                        className="inline-flex items-center gap-1 rounded-full bg-[#1D1D1F] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#333336]"
-                      >
-                        <Maximize2 className="h-3 w-3" />
-                        Quick Look
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLightboxZoom(1);
+                        setLightboxOpen(true);
+                      }}
+                      className="inline-flex items-center gap-2 rounded-md bg-[#5856D6]/10 px-3 py-1 text-[11px] font-medium text-[#5856D6] transition-colors hover:bg-[#5856D6]/15"
+                    >
+                      <Maximize2 className="h-3 w-3" />
+                      Quick Look
+                    </button>
                   </div>
 
-                  <div className="max-h-72 overflow-auto rounded-2xl border border-black/[0.06] bg-[#F5F5F7] p-2.5">
-                    <img
-                      src={rawFileUrl(activeEvidence.source_file)}
-                      alt={activeEvidence.label}
-                      style={{
-                        transform: `scale(${inlineZoom})`,
-                        transformOrigin: "top left",
-                      }}
-                      className="h-auto w-full rounded-xl object-contain transition-transform duration-150"
-                    />
+                  <div className="max-h-72 overflow-auto rounded-lg border border-black/[0.06] bg-[#F5F5F7] p-2">
+                    {imgError ? (
+                      <div className="flex h-36 flex-col items-center justify-center gap-2 text-center text-xs text-[#6E6E73]">
+                        <span>Preview unavailable for this scan.</span>
+                      </div>
+                    ) : (
+                      <img
+                        src={rawFileUrl(activeEvidence.source_file)}
+                        alt={activeEvidence.label}
+                        onError={() => setImgError(true)}
+                        style={{
+                          transform: `scale(${inlineZoom})`,
+                          transformOrigin: "top left",
+                        }}
+                        className="h-auto w-full rounded-md object-contain transition-transform duration-150"
+                      />
+                    )}
                   </div>
                 </div>
               )}
 
               {activeKind === "pdf" && (
-                <div className="space-y-2">
-                  <div className="overflow-hidden rounded-2xl border border-black/[0.06] bg-[#F5F5F7] p-1.5">
-                    <iframe
-                      src={rawFileUrl(activeEvidence.source_file)}
-                      title={activeEvidence.label}
-                      className="h-72 w-full rounded-xl bg-white"
-                    />
-                  </div>
-                  <div className="flex justify-end">
-                    <a
-                      href={rawFileUrl(activeEvidence.source_file)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#0071E3] transition-colors hover:bg-[#EAEAEF]"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      Open PDF in new tab
-                    </a>
-                  </div>
+                <div className="overflow-hidden rounded-lg border border-black/[0.06] bg-[#F5F5F7] p-1">
+                  <iframe
+                    src={rawFileUrl(activeEvidence.source_file)}
+                    title={activeEvidence.label}
+                    className="h-72 w-full rounded-md bg-white"
+                  />
                 </div>
               )}
 
-              {activeKind === "tabular" && (
-                <div className="flex items-center justify-between gap-2 rounded-2xl border border-black/[0.06] bg-[#F5F5F7] p-3.5">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <FileSpreadsheet className="h-4 w-4 shrink-0 text-[#6E6E73]" />
-                    <div className="min-w-0">
-                      <div className="truncate font-mono text-xs font-medium text-[#1D1D1F]">
-                        {shortFileName(activeEvidence.source_file)}
-                      </div>
-                      <div className="font-mono text-[11px] text-[#86868B]">
-                        {activeEvidence.locator}
-                      </div>
-                    </div>
-                  </div>
-                  <a
-                    href={rawFileUrl(activeEvidence.source_file)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white px-3 py-1 text-[11px] font-medium text-[#0071E3] shadow-sm transition-colors hover:bg-black/[0.03]"
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                    Open raw
-                  </a>
-                </div>
-              )}
-
-              {/* Side-by-Side ERP Value vs Document Truth */}
+              {/* Flat Hairline-Divided ERP vs Ground Truth (No Extra Box) */}
               {(activeEvidence.erp_value || activeEvidence.doc_value) && (
-                <div className="grid grid-cols-2 divide-x divide-black/[0.06] overflow-hidden rounded-2xl border border-black/[0.06] bg-[#F5F5F7]">
-                  <div className="px-3.5 py-2.5">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
-                      ERP Value
+                <div className="grid grid-cols-2 divide-x divide-black/[0.06] border-y border-black/[0.06] py-3">
+                  <div className="pr-3">
+                    <div className="font-display text-[11px] font-semibold text-[#6E6E73]">
+                      ERP
                     </div>
                     <div className="mt-1 break-words font-mono text-xs font-medium tabular-nums text-[#6E6E73]">
                       {activeEvidence.erp_value || "—"}
                     </div>
                   </div>
-                  <div className="bg-white px-3.5 py-2.5">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
-                      Document Truth
+                  <div className="pl-3">
+                    <div className="font-display text-[11px] font-semibold text-[#1D1D1F]">
+                      Ground Truth
                     </div>
                     <div className="mt-1 break-words font-mono text-xs font-semibold tabular-nums text-[#1D1D1F]">
                       {activeEvidence.doc_value || "—"}
@@ -347,69 +317,15 @@ export function EvidenceViewer({
                 </div>
               )}
 
-              {/* Verbatim Quote Block */}
+              {/* Verbatim Quote */}
               {activeEvidence.verbatim_quote && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#86868B]">
-                    Verbatim Quote
+                <div className="space-y-2">
+                  <div className="font-display text-[11px] font-semibold text-[#6E6E73]">
+                    Quote
                   </div>
-                  <blockquote className="rounded-2xl border-l-[3px] border-[#0071E3] bg-[#F5F5F7] px-3.5 py-3 font-mono text-xs leading-relaxed text-[#1D1D1F] whitespace-pre-wrap break-words">
+                  <blockquote className="rounded-lg bg-[#5856D6]/[0.045] px-4 py-3 font-mono text-xs leading-relaxed text-[#1D1D1F] whitespace-pre-wrap break-words">
                     {activeEvidence.verbatim_quote}
                   </blockquote>
-                </div>
-              )}
-
-              {onOpenSearch && activeEvidence.verbatim_quote && (
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOpenSearch(
-                        activeEvidence.doc_value ||
-                          activeEvidence.label ||
-                          activeEvidence.source_file
-                      )
-                    }
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[#0071E3] hover:underline"
-                  >
-                    <Search className="h-3 w-3" />
-                    Search related clauses
-                  </button>
-                </div>
-              )}
-
-              {evidenceList.length > 1 && (
-                <div className="space-y-2 border-t border-black/[0.06] pt-3.5">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#86868B]">
-                    All Attached Sources ({evidenceList.length})
-                  </div>
-                  <div className="divide-y divide-black/[0.06] overflow-hidden rounded-2xl border border-black/[0.06]">
-                    {evidenceList.map((ev, idx) => {
-                      const selected = idx === selectedIndex;
-                      return (
-                        <button
-                          key={`${ev.source_file}-${ev.locator}-${idx}`}
-                          type="button"
-                          onClick={() => setSelectedIndex(idx)}
-                          className={`flex w-full items-start gap-2.5 px-3.5 py-2.5 text-left transition-colors ${
-                            selected
-                              ? "bg-[#0071E3]/[0.07]"
-                              : "bg-white hover:bg-[#F5F5F7]"
-                          }`}
-                        >
-                          <SourceIcon kind={detectSourceKind(ev.source_file)} />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-medium text-[#1D1D1F]">
-                              {ev.label}
-                            </div>
-                            <div className="truncate font-mono text-[10px] text-[#86868B]">
-                              {shortFileName(ev.source_file)} · {ev.locator}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
                 </div>
               )}
             </div>
@@ -420,19 +336,22 @@ export function EvidenceViewer({
       {/* Apple Quick Look Lightbox Modal */}
       {lightboxOpen && activeEvidence && activeKind === "image" && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeEvidence.label}
           className="fixed inset-0 z-50 flex flex-col bg-black/45 p-6 backdrop-blur-xl"
           onClick={() => setLightboxOpen(false)}
         >
           <div
-            className="animate-apple-scale mx-auto flex h-full w-full max-w-6xl flex-col overflow-hidden rounded-[22px] border border-white/20 bg-white shadow-[0_24px_70px_rgba(0,0,0,0.3)]"
+            className="animate-apple-scale mx-auto flex h-full w-full max-w-6xl flex-col overflow-hidden rounded-lg border border-white/20 bg-white shadow-[0_24px_70px_rgba(0,0,0,0.3)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-3 border-b border-black/[0.06] bg-white/90 px-5 py-3 backdrop-blur-xl">
               <div className="min-w-0">
-                <div className="truncate text-[13px] font-semibold text-[#1D1D1F]">
+                <div className="truncate font-display text-[14px] font-semibold text-[#1D1D1F]">
                   {activeEvidence.label}
                 </div>
-                <div className="truncate font-mono text-[11px] text-[#86868B]">
+                <div className="truncate font-mono text-[11px] text-[#6E6E73]">
                   {activeEvidence.source_file} · {activeEvidence.locator}
                 </div>
               </div>
@@ -445,7 +364,7 @@ export function EvidenceViewer({
                     )
                   }
                   aria-label="Zoom out full scan"
-                  className="rounded-full bg-[#F5F5F7] p-1.5 text-[#1D1D1F] hover:bg-[#EAEAEF]"
+                  className="rounded-md bg-[#F5F5F7] p-2 text-[#1D1D1F] hover:bg-[#EAEAEF]"
                 >
                   <ZoomOut className="h-4 w-4" />
                 </button>
@@ -458,7 +377,7 @@ export function EvidenceViewer({
                     setLightboxZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))
                   }
                   aria-label="Zoom in full scan"
-                  className="rounded-full bg-[#F5F5F7] p-1.5 text-[#1D1D1F] hover:bg-[#EAEAEF]"
+                  className="rounded-md bg-[#F5F5F7] p-2 text-[#1D1D1F] hover:bg-[#EAEAEF]"
                 >
                   <ZoomIn className="h-4 w-4" />
                 </button>
@@ -466,7 +385,7 @@ export function EvidenceViewer({
                   href={rawFileUrl(activeEvidence.source_file)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-3 py-1.5 text-xs font-medium text-[#0071E3] hover:bg-[#EAEAEF]"
+                  className="inline-flex items-center gap-1 rounded-md bg-[#F5F5F7] px-3 py-2 text-xs font-medium text-[#5856D6] hover:bg-[#5856D6]/10"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   Open raw
@@ -475,7 +394,7 @@ export function EvidenceViewer({
                   type="button"
                   onClick={() => setLightboxOpen(false)}
                   aria-label="Close lightbox"
-                  className="rounded-full bg-[#F5F5F7] p-1.5 text-[#6E6E73] hover:bg-[#EAEAEF] hover:text-[#1D1D1F]"
+                  className="rounded-md bg-[#F5F5F7] p-2 text-[#6E6E73] hover:bg-[#EAEAEF] hover:text-[#1D1D1F]"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -490,7 +409,7 @@ export function EvidenceViewer({
                   transform: `scale(${lightboxZoom})`,
                   transformOrigin: "top left",
                 }}
-                className="mx-auto max-w-none rounded-xl border border-black/[0.06] bg-white shadow-sm transition-transform duration-150"
+                className="mx-auto max-w-none rounded-lg border border-black/[0.06] bg-white shadow-sm transition-transform duration-150"
               />
             </div>
           </div>

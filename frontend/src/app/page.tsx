@@ -29,6 +29,7 @@ import { TopBar, type ActiveTab } from "@/components/TopBar";
 import { PriorityQueue } from "@/components/PriorityQueue";
 import { CaseWorkbench } from "@/components/CaseWorkbench";
 import { EvidenceViewer } from "@/components/EvidenceViewer";
+import { AgentTopologyView } from "@/components/AgentTopologyView";
 import { ExecutiveBriefView } from "@/components/ExecutiveBriefView";
 import { PolicyGuardrailsView } from "@/components/PolicyGuardrailsView";
 import { ClauseSearchModal } from "@/components/ClauseSearchModal";
@@ -56,11 +57,13 @@ export default function TaktCommandCenter() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [evidenceOpen, setEvidenceOpen] = useState<boolean>(true);
 
+  const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [briefLoading, setBriefLoading] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const [sseConnected, setSseConnected] = useState<boolean>(false);
+  const [recentEvents, setRecentEvents] = useState<SseEvent[]>([]);
 
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [searchInitialQuery, setSearchInitialQuery] = useState<string>("");
@@ -116,6 +119,8 @@ export default function TaktCommandCenter() {
         "error",
         err instanceof Error ? err.message : "Failed to load Takt backend"
       );
+    } finally {
+      setInitialLoading(false);
     }
   }, [notify]);
 
@@ -207,6 +212,7 @@ export default function TaktCommandCenter() {
     const unsubscribe = subscribeEvents(
       (evt: SseEvent) => {
         if (!initialDone) return;
+        setRecentEvents((prev) => [evt, ...prev].slice(0, 25));
         if (
           [
             "sync_completed",
@@ -339,7 +345,7 @@ export default function TaktCommandCenter() {
   const hasAtRisk = Boolean(dashboard?.at_risk_parts && dashboard.at_risk_parts > 0);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F5F5F7] text-[#1D1D1F]">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F5F5F9] text-[#1D1D1F]">
       <TopBar
         activeTab={activeTab}
         onTabChange={setActiveTab}
@@ -359,72 +365,61 @@ export default function TaktCommandCenter() {
 
       <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
         {activeTab === "inbox" && (
-          <div className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col">
-            {/* Apple Bento 4-Card KPI Strip */}
-            <div className="shrink-0 px-5 pt-4 pb-3">
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div className="rounded-2xl border border-black/[0.05] bg-white px-5 py-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_4px_14px_rgba(0,0,0,0.025)]">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-medium tracking-[-0.005em] text-[#6E6E73]">
-                      Line-Stop Risks
-                    </span>
-                    <span
-                      className={`h-2 w-2 rounded-full ${
-                        hasAtRisk ? "bg-[#FF3B30]" : "bg-[#34C759]"
-                      }`}
-                    />
-                  </div>
-                  <div
-                    className={`mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums ${
-                      hasAtRisk ? "text-[#D70015]" : "text-[#1D1D1F]"
-                    }`}
-                  >
-                    {dashboard?.at_risk_parts ?? "—"}
-                  </div>
+          <div className="mx-auto flex w-full max-w-[1440px] flex-1 min-h-0 flex-col gap-4 px-6 py-4">
+            {/* 4-Card KPI Strip */}
+            <div className="shrink-0 grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <div className="apple-card px-5 py-4">
+                <div className="font-display text-[12px] font-medium text-[#6E6E73]">
+                  Line-Stop
                 </div>
-
-                <div className="rounded-2xl border border-black/[0.05] bg-white px-5 py-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_4px_14px_rgba(0,0,0,0.025)]">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-medium tracking-[-0.005em] text-[#6E6E73]">
-                      Hard Recoverable
-                    </span>
-                    <span className="h-2 w-2 rounded-full bg-[#34C759]" />
-                  </div>
-                  <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D8348]">
-                    {formatEur(dashboard?.recoverable_eur)}
-                  </div>
+                <div
+                  className={`mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums ${
+                    hasAtRisk ? "text-[#D70015]" : "text-[#1D1D1F]"
+                  }`}
+                >
+                  {dashboard?.at_risk_parts ?? "—"}
                 </div>
+              </div>
 
-                <div className="rounded-2xl border border-black/[0.05] bg-white px-5 py-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_4px_14px_rgba(0,0,0,0.025)]">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-medium tracking-[-0.005em] text-[#6E6E73]">
-                      Spend at Risk
-                    </span>
-                    <span className="h-2 w-2 rounded-full bg-[#FF9500]" />
-                  </div>
-                  <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D1D1F]">
-                    {formatEur(dashboard?.spend_at_risk_eur)}
-                  </div>
+              <div className="apple-card px-5 py-4">
+                <div className="font-display text-[12px] font-medium text-[#6E6E73]">
+                  Recoverable
                 </div>
+                <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D8348]">
+                  {formatEur(dashboard?.recoverable_eur)}
+                </div>
+              </div>
 
-                <div className="rounded-2xl border border-black/[0.05] bg-white px-5 py-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_4px_14px_rgba(0,0,0,0.025)]">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-medium tracking-[-0.005em] text-[#6E6E73]">
-                      Active Threads
-                    </span>
-                    <span className="h-2 w-2 rounded-full bg-[#0071E3]" />
-                  </div>
-                  <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D1D1F]">
-                    {dashboard?.active_threads ?? "—"}
-                  </div>
+              <div className="apple-card px-5 py-4">
+                <div className="font-display text-[12px] font-medium text-[#6E6E73]">
+                  At Risk
+                </div>
+                <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D1D1F]">
+                  {formatEur(dashboard?.spend_at_risk_eur)}
+                </div>
+              </div>
+
+              <div className="apple-card px-5 py-4">
+                <div className="font-display text-[12px] font-medium text-[#6E6E73]">
+                  Threads
+                </div>
+                <div
+                  className={`mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums ${
+                    dashboard?.active_threads && dashboard.active_threads > 0
+                      ? "text-[#5856D6]"
+                      : "text-[#1D1D1F]"
+                  }`}
+                >
+                  {dashboard?.active_threads ?? "—"}
                 </div>
               </div>
             </div>
 
-            {/* Floating Rounded Split-Pane Workspace */}
-            <div className="flex flex-1 min-h-0 w-full gap-4 overflow-hidden px-5 pb-5">
+            {/* Unified Single-Level 3-Pane Split Workspace (Zero Nested Cards) */}
+            <div className="apple-card flex flex-1 min-h-0 w-full flex-col lg:flex-row overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-black/[0.06]">
               <PriorityQueue
                 cases={cases}
+                loading={initialLoading}
                 selectedCaseId={selectedCaseId}
                 onSelectCase={setSelectedCaseId}
                 typeFilter={typeFilter}
@@ -436,7 +431,7 @@ export default function TaktCommandCenter() {
               />
               <CaseWorkbench
                 caseDetail={caseDetail}
-                loading={detailLoading}
+                loading={initialLoading || detailLoading}
                 evidenceOpen={evidenceOpen}
                 onToggleEvidence={() => setEvidenceOpen((prev) => !prev)}
                 onRefreshCase={async (cid) => {
@@ -447,12 +442,6 @@ export default function TaktCommandCenter() {
                 busyAction={busyAction}
                 onOpenOnboard={() => setOnboardOpen(true)}
                 onSync={handleSync}
-                onOpenBrief={() => setActiveTab("brief")}
-                onOpenSearch={() => {
-                  setSearchInitialQuery("");
-                  setSearchOpen(true);
-                }}
-                onOpenPolicies={() => setActiveTab("policies")}
               />
               {evidenceOpen && cases.length > 0 && (
                 <EvidenceViewer
@@ -465,6 +454,21 @@ export default function TaktCommandCenter() {
                 />
               )}
             </div>
+          </div>
+        )}
+
+        {activeTab === "agents" && (
+          <div className="h-full overflow-y-auto">
+            <AgentTopologyView
+              dashboard={dashboard}
+              cases={cases}
+              policies={policies}
+              workspace={workspace}
+              busyAction={busyAction}
+              recentEvents={recentEvents}
+              onJumpToCase={handleJumpToCase}
+              onOpenTab={setActiveTab}
+            />
           </div>
         )}
 
@@ -485,6 +489,7 @@ export default function TaktCommandCenter() {
           <div className="h-full overflow-y-auto">
             <PolicyGuardrailsView
               policies={policies}
+              loading={initialLoading}
               onUpdatePolicy={handleUpdatePolicy}
             />
           </div>
@@ -516,19 +521,19 @@ export default function TaktCommandCenter() {
 
       {/* Apple Notification Banners */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-5 right-5 z-50 flex max-w-sm flex-col gap-2">
+        <div className="fixed bottom-6 right-6 z-50 flex max-w-sm flex-col gap-2">
           {toasts.map((t) => (
             <div
               key={t.id}
-              className="animate-apple-fade flex items-start gap-2.5 rounded-2xl border border-black/[0.08] bg-white/92 px-4 py-3 text-xs text-[#1D1D1F] shadow-[0_12px_36px_rgba(0,0,0,0.12)] backdrop-blur-2xl"
+              className="animate-apple-fade flex items-start gap-3 rounded-lg border border-black/[0.08] bg-white/95 px-4 py-3 text-xs text-[#1D1D1F] shadow-[0_12px_36px_rgba(0,0,0,0.12)] backdrop-blur-2xl"
             >
               <span
-                className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
                   t.kind === "success"
                     ? "bg-[#34C759]"
                     : t.kind === "error"
                     ? "bg-[#FF3B30]"
-                    : "bg-[#0071E3]"
+                    : "bg-[#5856D6]"
                 }`}
               />
               <span className="flex-1 leading-relaxed text-[#1D1D1F]">
@@ -540,7 +545,7 @@ export default function TaktCommandCenter() {
                   setToasts((prev) => prev.filter((item) => item.id !== t.id))
                 }
                 aria-label="Dismiss notification"
-                className="rounded-full p-0.5 text-[#6E6E73] hover:bg-black/[0.06] hover:text-[#1D1D1F]"
+                className="rounded-md p-1 text-[#6E6E73] hover:bg-black/[0.06] hover:text-[#1D1D1F]"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

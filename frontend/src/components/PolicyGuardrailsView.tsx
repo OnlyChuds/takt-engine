@@ -1,12 +1,12 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Check, Loader2, ShieldCheck } from "lucide-react";
-import { formatTimeAgo } from "@/lib/api";
+import { Check, Loader2 } from "lucide-react";
 import type { PolicyItem } from "@/lib/types";
 
 interface PolicyGuardrailsViewProps {
   policies: PolicyItem[];
+  loading?: boolean;
   onUpdatePolicy: (
     policyKey: string,
     patch: { autonomy_mode?: string; threshold_eur?: number; enabled?: boolean }
@@ -73,43 +73,39 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
       }`}
     >
       <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
-        {/* Left: Title & Description */}
-        <div className="max-w-xl space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+        {/* Left: Apple Display Title & Description */}
+        <div className="max-w-xl space-y-1">
+          <div className="flex flex-wrap items-center gap-3">
+            <h3 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
               {policy.label}
             </h3>
             {savedFlash && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-[#34C759]/12 px-2 py-0.5 text-[11px] font-medium text-[#1D8348]">
+              <span className="inline-flex items-center gap-1 rounded bg-[#34C759]/12 px-2 py-0.5 text-[11px] font-medium text-[#1D8348]">
                 <Check className="h-3 w-3" />
                 Saved
               </span>
             )}
           </div>
-          <p className="text-[13px] leading-relaxed text-[#424245]">
+          <p className="text-[13px] leading-relaxed text-[#6E6E73]">
             {policy.description}
           </p>
-          {policy.updated_at && (
-            <div className="pt-0.5 font-mono text-[11px] text-[#6E6E73]">
-              Updated {formatTimeAgo(policy.updated_at)}
-            </div>
-          )}
         </div>
 
-        {/* Right: Apple Segmented Control + EUR Threshold + iOS Green Switch */}
+        {/* Right: Segmented Control + EUR Threshold + iOS Switch */}
         <div className="flex shrink-0 flex-wrap items-center gap-3">
           <div
             role="group"
             aria-label={`Autonomy mode for ${policy.label}`}
-            className="inline-flex rounded-full bg-black/[0.055] p-0.5"
+            className="inline-flex rounded-lg bg-black/[0.055] p-1"
           >
             <button
               type="button"
-              disabled={saving}
+              aria-pressed={policy.autonomy_mode === "auto_act"}
+              disabled={saving || !isEnabled}
               onClick={() => applyPatch({ autonomy_mode: "auto_act" })}
-              className={`rounded-full px-3.5 py-1 text-[12px] font-medium transition-all ${
+              className={`rounded-md px-3 py-1 text-[12px] font-medium transition-all disabled:cursor-not-allowed ${
                 policy.autonomy_mode === "auto_act"
-                  ? "bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                  ? "bg-white font-semibold text-[#5856D6] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
                   : "text-[#424245] hover:text-[#1D1D1F]"
               }`}
             >
@@ -117,11 +113,12 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
             </button>
             <button
               type="button"
-              disabled={saving}
+              aria-pressed={policy.autonomy_mode !== "auto_act"}
+              disabled={saving || !isEnabled}
               onClick={() => applyPatch({ autonomy_mode: "human_approve" })}
-              className={`rounded-full px-3.5 py-1 text-[12px] font-medium transition-all ${
+              className={`rounded-md px-3 py-1 text-[12px] font-medium transition-all disabled:cursor-not-allowed ${
                 policy.autonomy_mode === "human_approve"
-                  ? "bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                  ? "bg-white font-semibold text-[#5856D6] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
                   : "text-[#424245] hover:text-[#1D1D1F]"
               }`}
             >
@@ -129,7 +126,7 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <div className="relative">
               <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs text-[#6E6E73]">
                 €
@@ -140,6 +137,7 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
                 type="number"
                 min={0}
                 step={100}
+                disabled={saving || !isEnabled}
                 value={thresholdInput}
                 onChange={(e) => setThresholdInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -148,21 +146,16 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
                     void handleSaveThreshold();
                   }
                 }}
-                onBlur={() => {
-                  if (isDirty && !saving) {
-                    void handleSaveThreshold();
-                  }
-                }}
-                className="w-28 rounded-xl border border-black/[0.08] bg-[#F5F5F7] py-1.5 pl-7 pr-2.5 font-mono text-xs tabular-nums text-[#1D1D1F] transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
+                className="w-28 rounded-md border border-black/[0.08] bg-[#F5F5F7] py-2 pl-8 pr-3 font-mono text-xs tabular-nums text-[#1D1D1F] transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12 disabled:cursor-not-allowed"
               />
             </div>
 
-            {isDirty && (
+            {isDirty && isEnabled && (
               <button
                 type="button"
                 disabled={saving}
                 onClick={() => void handleSaveThreshold()}
-                className="apple-pill-primary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                className="apple-pill-primary inline-flex items-center gap-1 px-3 py-2 text-xs font-medium disabled:opacity-50"
               >
                 {saving && <Loader2 className="h-3 w-3 animate-spin" />}
                 Save
@@ -170,7 +163,6 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
             )}
           </div>
 
-          {/* Authentic iOS Green Toggle Switch */}
           <button
             type="button"
             role="switch"
@@ -192,7 +184,7 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
       </div>
 
       {error && (
-        <div className="mt-3 rounded-xl border border-[#FF3B30]/20 bg-[#FF3B30]/[0.06] px-3.5 py-2 text-xs text-[#D70015]">
+        <div className="mt-3 rounded-lg border border-black/[0.06] bg-[#F5F5F7] px-4 py-2 text-xs text-[#D70015]">
           {error}
         </div>
       )}
@@ -202,28 +194,32 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
 
 export function PolicyGuardrailsView({
   policies,
+  loading = false,
   onUpdatePolicy,
 }: PolicyGuardrailsViewProps) {
   return (
-    <div className="mx-auto max-w-5xl space-y-5 px-6 py-7">
-      <header className="space-y-1">
-        <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#0071E3]">
-          <ShieldCheck className="h-3.5 w-3.5" />
-          <span>Governance</span>
-        </div>
-        <h1 className="text-[28px] font-semibold tracking-[-0.025em] text-[#1D1D1F]">
+    <div className="mx-auto max-w-5xl space-y-6 px-6 py-6">
+      <header className="space-y-1 px-1">
+        <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
           Autonomy Policies
         </h1>
-        <p className="max-w-2xl text-[14px] leading-relaxed text-[#6E6E73]">
-          Configure per-category execution rules and EUR escalation caps. Cases
-          at or below the threshold in Auto-Act mode dispatch automatically;
-          all other cases pause in the Inbox for human approval.
+        <p className="text-[14px] text-[#6E6E73]">
+          Set execution rules and EUR escalation thresholds per category.
         </p>
       </header>
 
-      {policies.length === 0 ? (
+      {loading && policies.length === 0 ? (
+        <div className="apple-card divide-y divide-black/[0.06] overflow-hidden">
+          {Array.from({ length: 4 }).map((_, idx) => (
+            <div key={idx} className="animate-pulse space-y-2 px-6 py-4">
+              <div className="h-4 w-48 rounded bg-[#F5F5F7]" />
+              <div className="h-3 w-80 max-w-full rounded bg-[#F5F5F7]" />
+            </div>
+          ))}
+        </div>
+      ) : policies.length === 0 ? (
         <div className="apple-card p-10 text-center text-[13px] text-[#6E6E73]">
-          No autonomy policies configured in this workspace yet.
+          No autonomy policies configured yet.
         </div>
       ) : (
         <div className="apple-card divide-y divide-black/[0.06] overflow-hidden">

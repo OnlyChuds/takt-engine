@@ -1,0 +1,1025 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import {
+  Activity,
+  ArrowRight,
+  Cpu,
+  Database,
+  FileText,
+  Mail,
+  ScanSearch,
+  Send,
+  ShieldCheck,
+} from "lucide-react";
+import { formatEur, formatNumber, formatTimeAgo } from "@/lib/api";
+import type {
+  CaseSummary,
+  DashboardData,
+  PolicyItem,
+  SseEvent,
+  WorkspaceConfig,
+} from "@/lib/types";
+import type { ActiveTab } from "@/components/TopBar";
+
+export interface AgentTopologyViewProps {
+  dashboard: DashboardData | null;
+  cases: CaseSummary[];
+  policies: PolicyItem[];
+  workspace: WorkspaceConfig | null;
+  busyAction?: string | null;
+  recentEvents: SseEvent[];
+  onJumpToCase: (caseId: string) => void;
+  onOpenTab: (tab: ActiveTab) => void;
+}
+
+type AgentId =
+  | "sync"
+  | "extractor"
+  | "reconcile"
+  | "guardrail"
+  | "autopilot"
+  | "brief";
+
+interface AgentNodeSpec {
+  id: AgentId;
+  name: string;
+  stage: string;
+  role: string;
+  cx: number;
+  cy: number;
+  status: "working" | "active" | "standby";
+  statusLabel: string;
+  primaryMetricLabel: string;
+  primaryMetricValue: string;
+  secondaryMetricLabel: string;
+  secondaryMetricValue: string;
+  icon: React.ComponentType<{ className?: string }>;
+}
+
+const VIEW_W = 1120;
+const VIEW_H = 470;
+const NODE_W = 244;
+
+function summarizeAuditDetails(details: Record<string, unknown>): string {
+  if (!details || Object.keys(details).length === 0) return "";
+  if (typeof details.files_seen === "number") {
+    const tables = details.tables as Record<string, number> | undefined;
+    const poCount = tables?.purchase_orders;
+    return `${details.files_seen} files synced${
+      typeof poCount === "number" ? ` · ${poCount} POs` : ""
+    }`;
+  }
+  if (typeof details.new_status === "string") {
+    return `${String(details.old_status || "open")} → ${details.new_status}`;
+  }
+  if (typeof details.company_name === "string") {
+    return `Workspace "${details.company_name}" configured`;
+  }
+  if (typeof details.policy_key === "string") {
+    const nextPolicy = details.new as
+      | { autonomy_mode?: string; threshold_eur?: number }
+      | undefined;
+    const modeLabel =
+      nextPolicy?.autonomy_mode === "auto_act" ? "Auto-Act" : "Approval";
+    return nextPolicy?.autonomy_mode
+      ? `${details.policy_key} → ${modeLabel}`
+      : details.policy_key;
+  }
+  if (typeof details.to === "string") {
+    return `Dispatched to ${details.to}`;
+  }
+  return Object.entries(details)
+    .slice(0, 2)
+    .map(([k, v]) => {
+      const formatted =
+        typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
+      return `${k}: ${formatted}`;
+    })
+    .join(" · ");
+}
+
+export function AgentTopologyView({
+  dashboard,
+  cases,
+  policies,
+  workspace,
+  busyAction = null,
+  recentEvents,
+  onJumpToCase,
+  onOpenTab,
+}: AgentTopologyViewProps) {
+  const [selectedId, setSelectedId] = useState<AgentId>("reconcile");
+
+  const stats = useMemo(() => {
+    const syncEntry = dashboard?.recent_audit?.find(
+      (a) => a.action === "portal_sync"
+    );
+    const syncDetails = (syncEntry?.details || {}) as {
+      files_seen?: number;
+      downloaded?: number;
+      tables?: Record<string, number>;
+    };
+    const filesSynced = syncDetails.files_seen ?? 0;
+    const tables = syncDetails.tables || {};
+    const erpRows = Object.values(tables).reduce(
+      (acc, n) => acc + (typeof n === "number" ? n : 0),
+      0
+    );
+
+    const uniqueSourceFiles = new Set<string>();
+    let totalCitations = 0;
+    for (const c of cases) {
+      for (const ev of c.evidence || []) {
+        totalCitations += 1;
+        if (ev.source_file) uniqueSourceFiles.add(ev.source_file);
+      }
+    }
+
+    const enabledPolicies = policies.filter((p) => Boolean(p.enabled));
+    const autoActPolicies = enabledPolicies.filter(
+      (p) => p.autonomy_mode === "auto_act"
+    );
+    const humanPolicies = enabledPolicies.filter(
+      (p) => p.autonomy_mode !== "auto_act"
+    );
+    const autoActPolicyKeys = new Set(
+      autoActPolicies.map((p) => p.policy_key)
+    );
+
+    const eligibleAutoCases = cases.filter(
+      (c) =>
+        (c.status === "open" || c.status === "awaiting_approval") &&
+        autoActPolicyKeys.has(c.autonomy_policy_key)
+    );
+
+    return {
+      filesSynced,
+      erpRows,
+      tables,
+      lastSyncAt: syncEntry?.timestamp || null,
+      uniqueEvidenceFiles: uniqueSourceFiles.size,
+      totalCitations,
+      totalCases: dashboard?.total_cases ?? cases.length,
+      atRiskParts: dashboard?.at_risk_parts ?? 0,
+      autoActCount: autoActPolicies.length,
+      humanApproveCount: humanPolicies.length,
+      activeThreads: dashboard?.active_threads ?? 0,
+      totalMessages: dashboard?.total_thread_messages ?? 0,
+      eligibleAutoCases,
+      exposureEur: dashboard?.line_stop_exposure_eur ?? 0,
+      recoverableEur: dashboard?.recoverable_eur ?? 0,
+    };
+  }, [dashboard, cases, policies]);
+
+  const nodes: AgentNodeSpec[] = useMemo(() => {
+    const syncWorking = busyAction === "sync";
+    const mailWorking = busyAction === "autopilot" || busyAction === "poll";
+
+    return [
+      {
+        id: "sync",
+        name: "Portal Sync Agent",
+        stage: "Ingest",
+        role: "SHA-256 incremental portal polling & German/English ERP schema normalization.",
+        cx: 160,
+        cy: 152,
+        status: syncWorking
+          ? "working"
+          : stats.filesSynced > 0
+          ? "active"
+          : "standby",
+        statusLabel: syncWorking
+          ? "Syncing"
+          : stats.filesSynced > 0
+          ? "Synced"
+          : "Standby",
+        primaryMetricLabel: "Files",
+        primaryMetricValue: formatNumber(stats.filesSynced),
+        secondaryMetricLabel: "ERP Rows",
+        secondaryMetricValue: formatNumber(stats.erpRows),
+        icon: Database,
+      },
+      {
+        id: "extractor",
+        name: "Multimodal Extractor",
+        stage: "Parse & Index",
+        role: "Checksum-gated PDF, dock scan & multilingual notice parsing with Hybrid RAG indexing.",
+        cx: 160,
+        cy: 346,
+        status: syncWorking
+          ? "working"
+          : stats.totalCitations > 0
+          ? "active"
+          : "standby",
+        statusLabel: syncWorking
+          ? "Extracting"
+          : stats.totalCitations > 0
+          ? "Indexed"
+          : "Standby",
+        primaryMetricLabel: "Sources",
+        primaryMetricValue: formatNumber(stats.uniqueEvidenceFiles),
+        secondaryMetricLabel: "Citations",
+        secondaryMetricValue: formatNumber(stats.totalCitations),
+        icon: ScanSearch,
+      },
+      {
+        id: "reconcile",
+        name: "Reconciliation Engine",
+        stage: "Ground Truth",
+        role: "Deterministic BOM stock-cover math, contract price audits & 4-category anomaly detection.",
+        cx: 560,
+        cy: 152,
+        status: syncWorking || mailWorking
+          ? "working"
+          : stats.totalCases > 0
+          ? "active"
+          : "standby",
+        statusLabel: syncWorking || mailWorking
+          ? "Computing"
+          : stats.totalCases > 0
+          ? "Monitoring"
+          : "Standby",
+        primaryMetricLabel: "Cases",
+        primaryMetricValue: formatNumber(stats.totalCases),
+        secondaryMetricLabel: "At-Risk Parts",
+        secondaryMetricValue: formatNumber(stats.atRiskParts),
+        icon: Cpu,
+      },
+      {
+        id: "guardrail",
+        name: "Policy Guardrail Router",
+        stage: "Governance",
+        role: "Enforces customer-defined autonomy thresholds, routing routine chases vs. human sign-offs.",
+        cx: 560,
+        cy: 346,
+        status: policies.length > 0 ? "active" : "standby",
+        statusLabel: policies.length > 0 ? "Enforcing" : "Standby",
+        primaryMetricLabel: "Auto-Act",
+        primaryMetricValue: String(stats.autoActCount),
+        secondaryMetricLabel: "Approval",
+        secondaryMetricValue: String(stats.humanApproveCount),
+        icon: ShieldCheck,
+      },
+      {
+        id: "autopilot",
+        name: "Autopilot Mail Agent",
+        stage: "Closed Loop",
+        role: "Dispatches bilingual supplier chases via SMTP and projects IMAP replies back into PO schedules.",
+        cx: 960,
+        cy: 152,
+        status: mailWorking
+          ? "working"
+          : stats.activeThreads > 0 || stats.eligibleAutoCases.length > 0
+          ? "active"
+          : "standby",
+        statusLabel: mailWorking
+          ? "Executing"
+          : stats.activeThreads > 0
+          ? "Live Loop"
+          : stats.eligibleAutoCases.length > 0
+          ? "Ready"
+          : "Idle",
+        primaryMetricLabel: "Threads",
+        primaryMetricValue: formatNumber(stats.activeThreads),
+        secondaryMetricLabel: "Eligible",
+        secondaryMetricValue: formatNumber(stats.eligibleAutoCases.length),
+        icon: Mail,
+      },
+      {
+        id: "brief",
+        name: "Executive Brief Agent",
+        stage: "Synthesis",
+        role: "Synthesizes line-down priorities, Ask/Give tradeoffs, and commercial recovery exposure.",
+        cx: 960,
+        cy: 346,
+        status: stats.totalCases > 0 ? "active" : "standby",
+        statusLabel: stats.totalCases > 0 ? "Ready" : "Standby",
+        primaryMetricLabel: "Exposure",
+        primaryMetricValue: formatEur(stats.exposureEur),
+        secondaryMetricLabel: "Recoverable",
+        secondaryMetricValue: formatEur(stats.recoverableEur),
+        icon: FileText,
+      },
+    ];
+  }, [busyAction, policies.length, stats]);
+
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedId) || nodes[2],
+    [nodes, selectedId]
+  );
+
+  const feedItems = useMemo(() => {
+    const items: Array<{
+      id: string;
+      timestamp: string;
+      actor: string;
+      action: string;
+      summary: string;
+      caseId?: string | null;
+      isLive?: boolean;
+    }> = [];
+
+    for (const evt of recentEvents) {
+      const cid =
+        typeof evt.payload?.case_id === "string" ? evt.payload.case_id : null;
+      items.push({
+        id: `sse-${evt.id}`,
+        timestamp: evt.timestamp,
+        actor: "Live Stream",
+        action: evt.type,
+        summary: cid
+          ? `Case ${cid}`
+          : summarizeAuditDetails(evt.payload || {}),
+        caseId: cid,
+        isLive: true,
+      });
+    }
+
+    for (const audit of dashboard?.recent_audit || []) {
+      items.push({
+        id: `audit-${audit.id}`,
+        timestamp: audit.timestamp,
+        actor: audit.actor,
+        action: audit.action,
+        summary: summarizeAuditDetails(audit.details || {}),
+        caseId: audit.case_id,
+      });
+    }
+
+    return items.slice(0, 12);
+  }, [recentEvents, dashboard?.recent_audit]);
+
+  const pipeState = useMemo(() => {
+    const syncHot = busyAction === "sync";
+    const mailHot = busyAction === "autopilot" || busyAction === "poll";
+    const hasData = stats.totalCases > 0 || stats.filesSynced > 0;
+    return {
+      syncToReconcile: syncHot ? "hot" : hasData ? "active" : "idle",
+      extractToReconcile: syncHot ? "hot" : hasData ? "active" : "idle",
+      reconcileToGuardrail: syncHot ? "hot" : hasData ? "active" : "idle",
+      reconcileToBrief: hasData ? "active" : "idle",
+      guardrailToAutopilot: mailHot ? "hot" : hasData ? "active" : "idle",
+      guardrailToBrief: hasData ? "active" : "idle",
+      closedLoopReturn: mailHot
+        ? "hot"
+        : stats.activeThreads > 0
+        ? "active"
+        : "idle",
+    };
+  }, [busyAction, stats]);
+
+  const pipeStroke = (state: string) => {
+    if (state === "hot") return "#5856D6";
+    if (state === "active") return "rgba(88, 86, 214, 0.42)";
+    return "rgba(29, 29, 31, 0.12)";
+  };
+
+  return (
+    <div className="mx-auto max-w-[1440px] space-y-6 px-6 py-6">
+      {/* Open Canvas Header */}
+      <header className="flex flex-col justify-between gap-2 sm:flex-row sm:items-end">
+        <div className="space-y-1">
+          <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
+            Agent Orchestration
+          </h1>
+          <p className="text-[13px] text-[#6E6E73]">
+            {workspace?.company_name
+              ? `${workspace.company_name} · `
+              : ""}
+            Autonomous ingestion, deterministic ground-truth reconciliation, and
+            closed-loop supplier execution.
+          </p>
+        </div>
+        <span className="font-mono text-[11px] text-[#6E6E73]">
+          Select a node to inspect telemetry
+        </span>
+      </header>
+
+      {/* Interactive Multi-Agent Topology Stage */}
+      <section className="apple-card overflow-x-auto">
+        <div className="agent-dot-grid relative min-w-[980px] aspect-[1120/470] w-full overflow-hidden">
+          {/* Subtle Indigo Ambient Radial Glow behind Reconciliation Engine */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_35%,rgba(88,86,214,0.09),transparent_56%)]"
+          />
+
+          {/* Stage Column Headers */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-3 grid grid-cols-3 px-10 text-center font-display text-[11px] font-medium tracking-[0.04em] uppercase text-[#86868B]"
+          >
+            <span>1 · Ingest &amp; Extract</span>
+            <span>2 · Reconcile &amp; Govern</span>
+            <span>3 · Act &amp; Synthesize</span>
+          </div>
+
+          {/* Synchronized SVG Pipeline Layer */}
+          <svg
+            viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
+            className="pointer-events-none absolute inset-0 h-full w-full"
+            preserveAspectRatio="none"
+          >
+            <defs>
+              <filter id="indigoGlow" x="-40%" y="-40%" width="180%" height="180%">
+                <feGaussianBlur stdDeviation="2.5" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            </defs>
+
+            {/* 1. Portal Sync -> Reconciliation Engine */}
+            <path
+              id="pipe-sync-reconcile"
+              d="M 282 152 C 345 152, 375 140, 438 140"
+              fill="none"
+              stroke={pipeStroke(pipeState.syncToReconcile)}
+              strokeWidth={pipeState.syncToReconcile === "hot" ? 2.5 : 1.75}
+              className={
+                pipeState.syncToReconcile === "hot"
+                  ? "agent-flow-line-fast"
+                  : pipeState.syncToReconcile === "active"
+                  ? "agent-flow-line"
+                  : ""
+              }
+            />
+
+            {/* 2. Multimodal Extractor -> Reconciliation Engine */}
+            <path
+              id="pipe-extract-reconcile"
+              d="M 282 346 C 365 346, 355 166, 438 166"
+              fill="none"
+              stroke={pipeStroke(pipeState.extractToReconcile)}
+              strokeWidth={pipeState.extractToReconcile === "hot" ? 2.5 : 1.75}
+              className={
+                pipeState.extractToReconcile === "hot"
+                  ? "agent-flow-line-fast"
+                  : pipeState.extractToReconcile === "active"
+                  ? "agent-flow-line"
+                  : ""
+              }
+            />
+
+            {/* 3. Reconciliation Engine -> Policy Guardrail Router */}
+            <path
+              id="pipe-reconcile-guardrail"
+              d="M 560 210 L 560 288"
+              fill="none"
+              stroke={pipeStroke(pipeState.reconcileToGuardrail)}
+              strokeWidth={pipeState.reconcileToGuardrail === "hot" ? 2.5 : 1.75}
+              className={
+                pipeState.reconcileToGuardrail === "hot"
+                  ? "agent-flow-line-fast"
+                  : pipeState.reconcileToGuardrail === "active"
+                  ? "agent-flow-line"
+                  : ""
+              }
+            />
+
+            {/* 4. Reconciliation Engine -> Executive Brief Agent */}
+            <path
+              id="pipe-reconcile-brief"
+              d="M 682 164 C 760 164, 760 334, 838 334"
+              fill="none"
+              stroke={pipeStroke(pipeState.reconcileToBrief)}
+              strokeWidth={1.75}
+              className={
+                pipeState.reconcileToBrief === "active" ? "agent-flow-line" : ""
+              }
+            />
+
+            {/* 5. Policy Guardrail Router -> Autopilot Mail Agent */}
+            <path
+              id="pipe-guardrail-autopilot"
+              d="M 682 338 C 760 338, 760 156, 838 156"
+              fill="none"
+              stroke={pipeStroke(pipeState.guardrailToAutopilot)}
+              strokeWidth={pipeState.guardrailToAutopilot === "hot" ? 2.5 : 1.75}
+              className={
+                pipeState.guardrailToAutopilot === "hot"
+                  ? "agent-flow-line-fast"
+                  : pipeState.guardrailToAutopilot === "active"
+                  ? "agent-flow-line"
+                  : ""
+              }
+            />
+
+            {/* 6. Policy Guardrail Router -> Executive Brief Agent */}
+            <path
+              id="pipe-guardrail-brief"
+              d="M 682 356 L 838 356"
+              fill="none"
+              stroke={pipeStroke(pipeState.guardrailToBrief)}
+              strokeWidth={1.5}
+              className={
+                pipeState.guardrailToBrief === "active" ? "agent-flow-line" : ""
+              }
+            />
+
+            {/* 7. Closed-Loop Return Arc: Autopilot Mail -> Reconciliation Engine */}
+            <path
+              id="pipe-closed-loop"
+              d="M 960 94 C 960 22, 560 22, 560 94"
+              fill="none"
+              stroke={
+                pipeState.closedLoopReturn === "hot"
+                  ? "#34C759"
+                  : pipeState.closedLoopReturn === "active"
+                  ? "rgba(52, 199, 89, 0.55)"
+                  : "rgba(88, 86, 214, 0.25)"
+              }
+              strokeWidth={pipeState.closedLoopReturn === "hot" ? 2.5 : 1.75}
+              className={
+                pipeState.closedLoopReturn === "hot"
+                  ? "agent-flow-line-fast"
+                  : "agent-flow-line"
+              }
+            />
+
+            {/* Animated Signal Packets along Active Pipelines */}
+            {pipeState.syncToReconcile !== "idle" && (
+              <circle r="4" fill="#5856D6" filter="url(#indigoGlow)">
+                <animateMotion
+                  dur={pipeState.syncToReconcile === "hot" ? "1.1s" : "2.6s"}
+                  repeatCount="indefinite"
+                  path="M 282 152 C 345 152, 375 140, 438 140"
+                />
+              </circle>
+            )}
+
+            {pipeState.extractToReconcile !== "idle" && (
+              <circle r="4" fill="#5856D6" filter="url(#indigoGlow)">
+                <animateMotion
+                  dur={pipeState.extractToReconcile === "hot" ? "1.3s" : "3.1s"}
+                  repeatCount="indefinite"
+                  path="M 282 346 C 365 346, 355 166, 438 166"
+                />
+              </circle>
+            )}
+
+            {pipeState.reconcileToGuardrail !== "idle" && (
+              <circle r="3.5" fill="#5856D6" filter="url(#indigoGlow)">
+                <animateMotion
+                  dur="2.1s"
+                  repeatCount="indefinite"
+                  path="M 560 210 L 560 288"
+                />
+              </circle>
+            )}
+
+            {pipeState.guardrailToAutopilot !== "idle" && (
+              <circle r="4" fill="#5856D6" filter="url(#indigoGlow)">
+                <animateMotion
+                  dur={pipeState.guardrailToAutopilot === "hot" ? "1.2s" : "2.8s"}
+                  repeatCount="indefinite"
+                  path="M 682 338 C 760 338, 760 156, 838 156"
+                />
+              </circle>
+            )}
+
+            {pipeState.reconcileToBrief !== "idle" && (
+              <circle r="3.5" fill="#5856D6" filter="url(#indigoGlow)">
+                <animateMotion
+                  dur="3.4s"
+                  repeatCount="indefinite"
+                  path="M 682 164 C 760 164, 760 334, 838 334"
+                />
+              </circle>
+            )}
+
+            {pipeState.closedLoopReturn !== "idle" && (
+              <circle r="4" fill="#34C759" filter="url(#indigoGlow)">
+                <animateMotion
+                  dur={pipeState.closedLoopReturn === "hot" ? "1.6s" : "3.8s"}
+                  repeatCount="indefinite"
+                  path="M 960 94 C 960 22, 560 22, 560 94"
+                />
+              </circle>
+            )}
+
+            {/* Terminal Port Dots */}
+            {[
+              [282, 152],
+              [282, 346],
+              [438, 140],
+              [438, 166],
+              [560, 210],
+              [560, 288],
+              [682, 164],
+              [682, 338],
+              [682, 356],
+              [838, 156],
+              [838, 334],
+              [838, 356],
+              [560, 94],
+              [960, 94],
+            ].map(([px, py], i) => (
+              <circle
+                key={`port-${i}`}
+                cx={px}
+                cy={py}
+                r="3.2"
+                fill="#FFFFFF"
+                stroke="#5856D6"
+                strokeWidth="1.5"
+              />
+            ))}
+          </svg>
+
+          {/* Closed-Loop Return Arc Badge */}
+          <div
+            style={{ left: `${(760 / VIEW_W) * 100}%`, top: `${(34 / VIEW_H) * 100}%` }}
+            className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded border border-black/[0.06] bg-white/95 px-3 py-1 font-sans text-[11px] font-medium text-[#1D1D1F] shadow-sm backdrop-blur-sm"
+          >
+            IMAP Reply → PO Projection → Re-Detect
+          </div>
+
+          {/* Interactive Agent Nodes */}
+          {nodes.map((node) => {
+            const Icon = node.icon;
+            const selected = node.id === selectedId;
+            const isWorking = node.status === "working";
+            const isHero = node.id === "reconcile";
+
+            return (
+              <button
+                key={node.id}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => setSelectedId(node.id)}
+                style={{
+                  left: `${(node.cx / VIEW_W) * 100}%`,
+                  top: `${(node.cy / VIEW_H) * 100}%`,
+                  width: `${(NODE_W / VIEW_W) * 100}%`,
+                }}
+                className={`group absolute -translate-x-1/2 -translate-y-1/2 rounded-lg border bg-white p-4 text-left transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/45 ${
+                  selected
+                    ? "border-[#5856D6] shadow-[0_0_0_3px_rgba(88,86,214,0.14),0_8px_20px_rgba(88,86,214,0.1)]"
+                    : "border-black/[0.08] shadow-[0_2px_8px_rgba(0,0,0,0.04)] hover:border-[#5856D6]/50 hover:shadow-[0_6px_18px_rgba(0,0,0,0.07)]"
+                }`}
+              >
+                {/* Hero Radar Ring when Central Engine is Active/Working */}
+                {isHero && node.status !== "standby" && (
+                  <span
+                    aria-hidden="true"
+                    className="agent-radar-pulse pointer-events-none absolute -inset-1 rounded-lg border border-[#5856D6]/40"
+                  />
+                )}
+
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <div
+                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
+                        selected || isWorking
+                          ? "bg-[#5856D6] text-white"
+                          : "bg-[#5856D6]/10 text-[#5856D6]"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate font-display text-[13px] font-semibold leading-tight text-[#1D1D1F]">
+                        {node.name}
+                      </div>
+                      <div className="mt-1 text-[10px] font-medium text-[#6E6E73]">
+                        {node.stage}
+                      </div>
+                    </div>
+                  </div>
+
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium ${
+                      isWorking
+                        ? "bg-[#5856D6]/12 text-[#5856D6]"
+                        : node.status === "active"
+                        ? "bg-[#34C759]/12 text-[#1D8348]"
+                        : "bg-black/[0.05] text-[#6E6E73]"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        isWorking
+                          ? "animate-pulse bg-[#5856D6]"
+                          : node.status === "active"
+                          ? "bg-[#34C759]"
+                          : "bg-[#AEAEB2]"
+                      }`}
+                    />
+                    {node.statusLabel}
+                  </span>
+                </div>
+
+                {/* 2 Crisp Mono Metrics */}
+                <div className="mt-3 grid grid-cols-2 gap-2 border-t border-black/[0.06] pt-3">
+                  <div>
+                    <div className="text-[10px] font-medium text-[#6E6E73]">
+                      {node.primaryMetricLabel}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[13px] font-semibold tabular-nums text-[#1D1D1F]">
+                      {node.primaryMetricValue}
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[10px] font-medium text-[#6E6E73]">
+                      {node.secondaryMetricLabel}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[13px] font-semibold tabular-nums text-[#5856D6]">
+                      {node.secondaryMetricValue}
+                    </div>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Bottom 2-Column Live Telemetry: Inspector + Execution Feed */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {/* Selected Agent Inspector */}
+        <section className="apple-card flex flex-col justify-between p-6">
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex h-8 w-8 items-center justify-center rounded-md bg-[#5856D6]/10 text-[#5856D6]">
+                  <selectedNode.icon className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+                    {selectedNode.name}
+                  </h2>
+                  <p className="text-xs text-[#6E6E73]">{selectedNode.stage}</p>
+                </div>
+              </div>
+              <span className="rounded bg-[#5856D6]/10 px-2 py-0.5 text-[11px] font-medium text-[#5856D6]">
+                {selectedNode.statusLabel}
+              </span>
+            </div>
+
+            <p className="text-[13px] leading-relaxed text-[#6E6E73]">
+              {selectedNode.role}
+            </p>
+
+            {/* Live Contextual Breakdown for Selected Agent */}
+            {selectedNode.id === "reconcile" && (
+              <div className="space-y-3 border-t border-black/[0.06] pt-4">
+                <div className="font-display text-[12px] font-semibold text-[#1D1D1F]">
+                  Active Case Breakdown
+                </div>
+                <div className="grid grid-cols-2 divide-x divide-black/[0.06] rounded-lg bg-[#F5F5F7] sm:grid-cols-4">
+                  {[
+                    { key: "line_stop_risk", label: "Line-Stop" },
+                    { key: "erp_governance", label: "ERP Gov" },
+                    { key: "execution_gap", label: "Exec Gap" },
+                    { key: "commercial_leakage", label: "Leakage" },
+                  ].map((cat) => (
+                    <div key={cat.key} className="px-3 py-2">
+                      <div className="text-[11px] text-[#6E6E73]">
+                        {cat.label}
+                      </div>
+                      <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#1D1D1F]">
+                        {dashboard?.by_type?.[cat.key] ?? 0}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selectedNode.id === "sync" && (
+              <div className="space-y-3 border-t border-black/[0.06] pt-4">
+                <div className="flex items-center justify-between">
+                  <span className="font-display text-[12px] font-semibold text-[#1D1D1F]">
+                    Ingested ERP Tables
+                  </span>
+                  {stats.lastSyncAt && (
+                    <span className="font-mono text-[11px] text-[#6E6E73]">
+                      {formatTimeAgo(stats.lastSyncAt)}
+                    </span>
+                  )}
+                </div>
+                {Object.keys(stats.tables).length === 0 ? (
+                  <p className="text-xs text-[#6E6E73]">
+                    No portal sync recorded yet.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {Object.entries(stats.tables).map(([tbl, count]) => (
+                      <span
+                        key={tbl}
+                        className="rounded bg-[#F5F5F7] px-2 py-1 font-mono text-[11px] text-[#1D1D1F]"
+                      >
+                        {tbl}:{" "}
+                        <strong className="text-[#5856D6]">{count}</strong>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {selectedNode.id === "extractor" && (
+              <div className="space-y-2 border-t border-black/[0.06] pt-4">
+                <div className="font-display text-[12px] font-semibold text-[#1D1D1F]">
+                  Top Cited Cases
+                </div>
+                <div className="divide-y divide-black/[0.06]">
+                  {cases.slice(0, 3).map((c) => (
+                    <button
+                      key={c.case_id}
+                      type="button"
+                      onClick={() => onJumpToCase(c.case_id)}
+                      className="flex w-full items-center justify-between py-2 text-left text-xs transition-colors hover:text-[#5856D6]"
+                    >
+                      <span className="truncate font-medium text-[#1D1D1F]">
+                        {c.title}
+                      </span>
+                      <span className="ml-2 shrink-0 font-mono text-[11px] text-[#5856D6]">
+                        {c.evidence?.length ?? 0} proof
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selectedNode.id === "guardrail" && (
+              <div className="space-y-2 border-t border-black/[0.06] pt-4">
+                <div className="font-display text-[12px] font-semibold text-[#1D1D1F]">
+                  Active Policy Split
+                </div>
+                <div className="divide-y divide-black/[0.06]">
+                  {policies.slice(0, 4).map((p) => (
+                    <div
+                      key={p.policy_key}
+                      className="flex items-center justify-between py-2 text-xs"
+                    >
+                      <span className="truncate text-[#1D1D1F]">{p.label}</span>
+                      <span
+                        className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-medium ${
+                          p.autonomy_mode === "auto_act"
+                            ? "bg-[#5856D6]/10 text-[#5856D6]"
+                            : "bg-black/[0.05] text-[#6E6E73]"
+                        }`}
+                      >
+                        {p.autonomy_mode === "auto_act"
+                          ? "Auto-Act"
+                          : "Approval"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selectedNode.id === "autopilot" && (
+              <div className="space-y-2 border-t border-black/[0.06] pt-4">
+                <div className="font-display text-[12px] font-semibold text-[#1D1D1F]">
+                  Auto-Act Eligible Queue ({stats.eligibleAutoCases.length})
+                </div>
+                {stats.eligibleAutoCases.length === 0 ? (
+                  <p className="text-xs text-[#6E6E73]">
+                    No open cases currently under an Auto-Act policy.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-black/[0.06]">
+                    {stats.eligibleAutoCases.slice(0, 3).map((c) => (
+                      <button
+                        key={c.case_id}
+                        type="button"
+                        onClick={() => onJumpToCase(c.case_id)}
+                        className="flex w-full items-center justify-between py-2 text-left text-xs transition-colors hover:text-[#5856D6]"
+                      >
+                        <span className="truncate font-medium text-[#1D1D1F]">
+                          {c.title}
+                        </span>
+                        <span className="ml-2 shrink-0 text-[11px] font-medium text-[#5856D6]">
+                          Inspect →
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {selectedNode.id === "brief" && (
+              <div className="grid grid-cols-2 divide-x divide-black/[0.06] border-t border-black/[0.06] pt-4">
+                <div className="pr-4">
+                  <div className="text-[11px] text-[#6E6E73]">
+                    Line-Stop Exposure
+                  </div>
+                  <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#1D1D1F]">
+                    {formatEur(stats.exposureEur)}
+                  </div>
+                </div>
+                <div className="pl-4">
+                  <div className="text-[11px] text-[#6E6E73]">Recoverable</div>
+                  <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#1D8348]">
+                    {formatEur(stats.recoverableEur)}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="mt-6 flex items-center justify-between border-t border-black/[0.06] pt-4">
+            <span className="font-mono text-[11px] text-[#6E6E73]">
+              {selectedNode.primaryMetricLabel}:{" "}
+              {selectedNode.primaryMetricValue}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedNode.id === "guardrail") onOpenTab("policies");
+                else if (selectedNode.id === "brief") onOpenTab("brief");
+                else onOpenTab("inbox");
+              }}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#5856D6] hover:underline"
+            >
+              <span>
+                {selectedNode.id === "guardrail"
+                  ? "Configure Policies"
+                  : selectedNode.id === "brief"
+                  ? "Open Brief"
+                  : "Open Inbox"}
+              </span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </section>
+
+        {/* Live Execution Feed */}
+        <section className="apple-card flex flex-col overflow-hidden">
+          <div className="flex items-center justify-between border-b border-black/[0.06] px-6 py-4">
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-[#5856D6]" />
+              <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+                Live Execution Feed
+              </h2>
+            </div>
+            <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
+              {feedItems.length} events
+            </span>
+          </div>
+
+          {feedItems.length === 0 ? (
+            <div className="flex flex-1 items-center justify-center px-6 py-12 text-center text-xs text-[#6E6E73]">
+              Use the top workspace menu to sync the portal, check inbox, or run
+              Autopilot.
+            </div>
+          ) : (
+            <div className="max-h-[300px] divide-y divide-black/[0.05] overflow-y-auto">
+              {feedItems.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-start justify-between gap-3 px-6 py-3 text-xs transition-colors hover:bg-[#F5F5F7]/70"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`rounded px-2 py-0.5 font-mono text-[10px] font-medium ${
+                          item.isLive
+                            ? "bg-[#5856D6]/10 text-[#5856D6]"
+                            : "bg-[#F5F5F7] text-[#1D1D1F]"
+                        }`}
+                      >
+                        {item.action}
+                      </span>
+                      <span className="font-medium text-[#6E6E73]">
+                        {item.actor}
+                      </span>
+                    </div>
+                    {item.summary && (
+                      <div className="truncate text-[12px] text-[#1D1D1F]">
+                        {item.caseId ? (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToCase(item.caseId!)}
+                            className="text-left text-[#5856D6] hover:underline"
+                          >
+                            {item.summary}
+                          </button>
+                        ) : (
+                          item.summary
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                    {formatTimeAgo(item.timestamp)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+export default AgentTopologyView;

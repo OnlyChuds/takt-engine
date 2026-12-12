@@ -9,16 +9,16 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        canvas: "#F5F5F7",
+        canvas: "#F5F5F9",
         surface: "#FFFFFF",
         subtle: "#F5F5F7",
         hairline: "rgba(0, 0, 0, 0.06)",
         strong: "rgba(0, 0, 0, 0.14)",
         apple: {
-          blue: "#0071E3",
-          "blue-hover": "#0077ED",
-          "blue-active": "#0066CC",
-          titanium: "#F5F5F7",
+          accent: "#5856D6",
+          "accent-hover": "#4947C4",
+          "accent-active": "#3D3BB2",
+          titanium: "#F5F5F9",
         },
         ink: {
           primary: "#1D1D1F",
@@ -32,14 +32,21 @@ const config: Config = {
           "warning-text": "#B25000",
           success: "#34C759",
           "success-text": "#1D8348",
-          info: "#0071E3",
+          info: "#5856D6",
         },
       },
       fontFamily: {
-        sans: [
+        display: [
           "-apple-system",
           "BlinkMacSystemFont",
           "SF Pro Display",
+          "var(--font-display)",
+          "system-ui",
+          "sans-serif",
+        ],
+        sans: [
+          "-apple-system",
+          "BlinkMacSystemFont",
           "SF Pro Text",
           "var(--font-sans)",
           "system-ui",

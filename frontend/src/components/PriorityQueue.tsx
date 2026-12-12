@@ -7,6 +7,7 @@ import type { CaseSummary } from "@/lib/types";
 
 export interface PriorityQueueProps {
   cases: CaseSummary[];
+  loading?: boolean;
   selectedCaseId: string | null;
   onSelectCase: (caseId: string) => void;
   typeFilter: string;
@@ -20,8 +21,8 @@ export interface PriorityQueueProps {
 const CATEGORY_TABS: Array<{ key: string; label: string }> = [
   { key: "all", label: "All" },
   { key: "line_stop_risk", label: "Line-Stop" },
-  { key: "erp_governance", label: "ERP Gov" },
-  { key: "execution_gap", label: "Exec Gap" },
+  { key: "erp_governance", label: "ERP" },
+  { key: "execution_gap", label: "Exec" },
   { key: "commercial_leakage", label: "Leakage" },
 ];
 
@@ -68,7 +69,7 @@ function severityDotClass(severity: string): string {
     case "high":
       return "bg-[#FF9500]";
     case "medium":
-      return "bg-[#0071E3]";
+      return "bg-[#5856D6]";
     default:
       return "bg-[#AEAEB2]";
   }
@@ -77,17 +78,17 @@ function severityDotClass(severity: string): string {
 function formatStatusLabel(status: string): {
   label: string;
   pillClass: string;
-} {
+} | null {
   const s = (status || "").toLowerCase();
   switch (s) {
     case "reply_received":
       return {
-        label: "Reply received",
-        pillClass: "bg-[#0071E3]/10 text-[#0071E3]",
+        label: "Reply",
+        pillClass: "bg-[#5856D6]/10 text-[#5856D6]",
       };
     case "agent_sent":
       return {
-        label: "Agent sent",
+        label: "Sent",
         pillClass: "bg-black/[0.05] text-[#6E6E73]",
       };
     case "awaiting_approval":
@@ -111,15 +112,13 @@ function formatStatusLabel(status: string): {
         pillClass: "bg-black/[0.05] text-[#6E6E73]",
       };
     default:
-      return {
-        label: "Open",
-        pillClass: "bg-black/[0.05] text-[#6E6E73]",
-      };
+      return null;
   }
 }
 
 export function PriorityQueue({
   cases,
+  loading = false,
   selectedCaseId,
   onSelectCase,
   typeFilter,
@@ -183,34 +182,33 @@ export function PriorityQueue({
   }, [cases, typeFilter, statusFilter, searchQuery]);
 
   return (
-    <aside className="apple-card flex h-full w-full lg:w-[348px] shrink-0 flex-col overflow-hidden">
+    <aside className="flex h-full max-h-[36vh] lg:max-h-none w-full lg:w-[300px] xl:w-[336px] shrink-0 flex-col bg-white">
       {/* Filter Header */}
-      <div className="border-b border-black/[0.06] px-4 pt-3.5 pb-3 space-y-3">
+      <div className="space-y-3 border-b border-black/[0.06] px-4 py-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-baseline gap-2">
-            <span className="text-[13px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+            <span className="font-display text-[14px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
               Queue
             </span>
             <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
-              {filteredCases.length}/{cases.length}
+              {filteredCases.length}
             </span>
           </div>
 
-          {/* Custom Apple Pill Menu (no double native select triangles) */}
           <div ref={statusMenuRef} className="relative">
             <button
               type="button"
               aria-label="Filter by case status"
               aria-expanded={statusMenuOpen}
               onClick={() => setStatusMenuOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 py-1 text-[12px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF]"
+              className="inline-flex items-center gap-2 rounded-md bg-[#F5F5F7] px-3 py-1 text-[12px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35"
             >
               <span>{activeStatusLabel}</span>
               <ChevronDown className="h-3 w-3 text-[#6E6E73]" />
             </button>
 
             {statusMenuOpen && (
-              <div className="animate-apple-scale absolute right-0 z-30 mt-1.5 w-36 overflow-hidden rounded-2xl border border-black/[0.08] bg-white/95 p-1 shadow-[0_12px_36px_rgba(0,0,0,0.12)] backdrop-blur-2xl">
+              <div className="animate-apple-scale absolute right-0 z-30 mt-2 w-36 overflow-hidden rounded-lg border border-black/[0.08] bg-white/95 p-1 shadow-[0_12px_36px_rgba(0,0,0,0.12)] backdrop-blur-2xl">
                 {STATUS_OPTIONS.map((opt) => {
                   const selected = statusFilter === opt.key;
                   return (
@@ -221,9 +219,9 @@ export function PriorityQueue({
                         onStatusFilterChange(opt.key);
                         setStatusMenuOpen(false);
                       }}
-                      className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
+                      className={`flex w-full items-center justify-between rounded-md px-3 py-2 text-left text-[12px] font-medium transition-colors ${
                         selected
-                          ? "bg-[#0071E3] text-white"
+                          ? "bg-[#5856D6]/10 font-semibold text-[#5856D6]"
                           : "text-[#1D1D1F] hover:bg-[#F5F5F7]"
                       }`}
                     >
@@ -237,31 +235,31 @@ export function PriorityQueue({
           </div>
         </div>
 
-        {/* Apple-style Search Input */}
+        {/* Search Input */}
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6E6E73]" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchQueryChange(e.target.value)}
-            placeholder="Search supplier, part, PO..."
+            placeholder="Filter supplier, part, PO, or ID..."
             aria-label="Filter cases"
-            className="w-full rounded-xl border border-black/[0.04] bg-[#F5F5F7] py-1.5 pl-8 pr-8 text-[13px] text-[#1D1D1F] placeholder:text-[#6E6E73]/80 transition-all focus:border-[#0071E3] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#0071E3]/10"
+            className="w-full rounded-md border border-black/[0.04] bg-[#F5F5F7] py-2 pl-8 pr-8 text-[13px] text-[#1D1D1F] placeholder:text-[#6E6E73]/80 transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => onSearchQueryChange("")}
               aria-label="Clear search"
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-[#6E6E73] hover:bg-black/[0.06] hover:text-[#1D1D1F]"
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-[#6E6E73] hover:bg-black/[0.06] hover:text-[#1D1D1F]"
             >
               <X className="h-3 w-3" />
             </button>
           )}
         </div>
 
-        {/* Cleanly Wrapped Pill Category Tabs (Zero Clipping / Zero Scrollbar) */}
-        <div className="flex flex-wrap items-center gap-1.5">
+        {/* Category Chips — single clean row, zero clipping */}
+        <div className="flex flex-nowrap items-center justify-between gap-1">
           {CATEGORY_TABS.map((tab) => {
             const active = typeFilter === tab.key;
             const count = categoryCounts[tab.key] ?? 0;
@@ -269,45 +267,62 @@ export function PriorityQueue({
               <button
                 key={tab.key}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onTypeFilterChange(tab.key)}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-all ${
+                className={`inline-flex shrink-0 items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35 ${
                   active
-                    ? "bg-[#1D1D1F] text-white shadow-sm"
+                    ? "bg-[#5856D6]/10 font-semibold text-[#5856D6]"
                     : "bg-[#F5F5F7] text-[#424245] hover:bg-[#EAEAEF] hover:text-[#1D1D1F]"
                 }`}
               >
                 <span>{tab.label}</span>
-                <span
-                  className={`font-mono text-[10px] tabular-nums ${
-                    active ? "text-white/75" : "text-[#6E6E73]"
-                  }`}
-                >
-                  {count}
-                </span>
+                {tab.key !== "all" && count > 0 && (
+                  <span
+                    className={`font-mono text-[10px] tabular-nums ${
+                      active ? "text-[#5856D6]/80" : "text-[#6E6E73]"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
       </div>
 
-      {/* Apple Mail-Style Inset List Rows */}
-      <div className="flex-1 overflow-y-auto p-2 space-y-1">
-        {filteredCases.length === 0 ? (
-          <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-5 py-10 text-center">
-            <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-2xl bg-[#F5F5F7] text-[#6E6E73]">
+      {/* Symmetrical List Rows */}
+      <div
+        role="listbox"
+        aria-label="Priority cases"
+        className="flex-1 overflow-y-auto divide-y divide-black/[0.05]"
+      >
+        {loading && cases.length === 0 ? (
+          <div className="divide-y divide-black/[0.05]">
+            {Array.from({ length: 5 }).map((_, idx) => (
+              <div key={idx} className="animate-pulse space-y-2 px-4 py-3">
+                <div className="h-3 w-28 rounded bg-[#F5F5F7]" />
+                <div className="h-4 w-full rounded bg-[#F5F5F7]" />
+                <div className="h-3 w-24 rounded bg-[#F5F5F7]" />
+              </div>
+            ))}
+          </div>
+        ) : filteredCases.length === 0 ? (
+          <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center">
+            <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-[#F5F5F7] text-[#6E6E73]">
               <Inbox className="h-5 w-5" />
             </div>
-            <p className="text-[13px] font-semibold text-[#1D1D1F]">
+            <p className="font-display text-[14px] font-semibold text-[#1D1D1F]">
               {cases.length === 0 ? "Queue is clear" : "No matching cases"}
             </p>
             <p className="mt-1 max-w-[220px] text-[12px] leading-relaxed text-[#6E6E73]">
               {cases.length === 0
-                ? "Connect a plant workspace or sync your portal to surface active supply discrepancies."
-                : "Adjust category, status, or search filters to inspect cases."}
+                ? "Connect a plant or sync your portal."
+                : "Adjust filters to inspect cases."}
             </p>
           </div>
         ) : (
-          filteredCases.map((item) => {
+          filteredCases.map((item, idx) => {
             const selected = item.case_id === selectedCaseId;
             const statusInfo = formatStatusLabel(item.status);
             const subjectLabel =
@@ -328,11 +343,23 @@ export function PriorityQueue({
               <button
                 key={item.case_id}
                 type="button"
+                role="option"
+                aria-selected={selected}
+                aria-current={selected ? "true" : undefined}
                 onClick={() => onSelectCase(item.case_id)}
-                className={`w-full rounded-xl px-3 py-2.5 text-left transition-all ${
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown" && idx < filteredCases.length - 1) {
+                    e.preventDefault();
+                    onSelectCase(filteredCases[idx + 1].case_id);
+                  } else if (e.key === "ArrowUp" && idx > 0) {
+                    e.preventDefault();
+                    onSelectCase(filteredCases[idx - 1].case_id);
+                  }
+                }}
+                className={`w-full px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#5856D6]/40 ${
                   selected
-                    ? "bg-[#0071E3]/[0.08] ring-1 ring-[#0071E3]/25"
-                    : "hover:bg-[#F5F5F7]"
+                    ? "bg-[#5856D6]/[0.075]"
+                    : "bg-white hover:bg-[#F5F5F7]/60"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -343,22 +370,28 @@ export function PriorityQueue({
                       )}`}
                       title={`Severity: ${item.severity}`}
                     />
-                    <span className="truncate text-[11px] font-medium text-[#6E6E73]">
+                    <span
+                      className={`truncate text-[11px] font-medium ${
+                        selected ? "text-[#5856D6]" : "text-[#6E6E73]"
+                      }`}
+                    >
                       {subjectLabel}
                     </span>
                   </div>
-                  <span
-                    className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${statusInfo.pillClass}`}
-                  >
-                    {statusInfo.label}
-                  </span>
+                  {statusInfo && (
+                    <span
+                      className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-medium ${statusInfo.pillClass}`}
+                    >
+                      {statusInfo.label}
+                    </span>
+                  )}
                 </div>
 
-                <h3 className="mt-1.5 line-clamp-2 text-[13px] font-semibold leading-snug tracking-[-0.01em] text-[#1D1D1F]">
+                <h3 className="mt-1 line-clamp-2 font-display text-[14px] font-semibold leading-snug tracking-[-0.015em] text-[#1D1D1F]">
                   {item.title}
                 </h3>
 
-                <div className="mt-1.5 truncate font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                <div className="mt-1 truncate font-mono text-[11px] tabular-nums text-[#6E6E73]">
                   {impactText}
                   {coverSnippet}
                 </div>
