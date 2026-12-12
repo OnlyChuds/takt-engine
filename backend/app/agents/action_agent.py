@@ -753,6 +753,10 @@ async def run_autonomous_chases(
     processed: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     rate_limited = False
+    try:
+        send_delay = max(0.0, float(os.getenv("AUTOPILOT_SEND_DELAY_SECONDS", "2.5")))
+    except ValueError:
+        send_delay = 2.5
 
     for idx, row in enumerate(selected):
         cid = row["case_id"]
@@ -771,8 +775,8 @@ async def run_autonomous_chases(
                 )
                 continue
 
-            if idx > 0:
-                await asyncio.sleep(0.5)
+            if idx > 0 and send_delay > 0:
+                await asyncio.sleep(send_delay)
 
             res = await approve_and_send_case(
                 db=db,

@@ -382,7 +382,9 @@ export function AgentTopologyView({
       liveActions.has("portal_sync") ||
       liveActions.has("sync_completed");
     const extractHot =
-      busyAction === "sync" || liveActions.has("extract_priority_documents");
+      busyAction === "sync" ||
+      liveActions.has("extract_priority_documents") ||
+      liveActions.has("extract_completed");
     const guardrailHot =
       liveActions.has("resolved_by_erp_sync") ||
       liveActions.has("case_status_changed") ||
@@ -473,7 +475,14 @@ export function AgentTopologyView({
             preserveAspectRatio="none"
           >
             <defs>
-              <filter id="indigoGlow" x="-40%" y="-40%" width="180%" height="180%">
+              <filter
+                id="indigoGlow"
+                filterUnits="userSpaceOnUse"
+                x="0"
+                y="0"
+                width={VIEW_W}
+                height={VIEW_H}
+              >
                 <feGaussianBlur stdDeviation="2.5" result="blur" />
                 <feMerge>
                   <feMergeNode in="blur" />

@@ -769,6 +769,13 @@ async def get_brief(
     result = await _maybe_await(
         agent.generate_executive_brief(db, gemini, force_refresh=refresh)
     )
+    event_bus.publish(
+        "brief_generated",
+        {
+            "refresh": refresh,
+            "cached": bool(result.get("cached")) if isinstance(result, dict) else False,
+        },
+    )
     return result if isinstance(result, dict) else {"brief": result}
 
 
