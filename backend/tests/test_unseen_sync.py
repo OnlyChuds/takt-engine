@@ -11,7 +11,12 @@ from typing import Any
 
 import openpyxl
 
-from backend.app.agents.action_agent import _match_case_for_message, poll_and_process_replies
+from backend.app.agents.action_agent import (
+    _build_itemized_po_schedule,
+    _match_case_for_message,
+    poll_and_process_replies,
+    run_autonomous_chases,
+)
 from backend.app.comms.mail_client import _decode_bytes
 from backend.app.detect.detector import (
     DEFAULT_FX_TO_EUR,
@@ -1143,6 +1148,124 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual(sib["promised_date"], "2026-12-20")
                 self.assertNotIn("Supplier reported delivered", sib["note"] or "")
+            finally:
+                db.close()
+
+    def test_itemized_po_schedule_for_ld_and_price_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099010,1,SUP-0099,CMP-001,PLT-1,100,11.00,EUR,2026-10-01,2026-10-10,2026-10-10,2026-10-17,delivered,Anna Weber,DAP,\n"
+                "4500099011,1,SUP-0099,CMP-001,PLT-1,200,11.00,EUR,2026-10-05,2026-10-15,2026-10-15,2026-10-29,delivered,Anna Weber,DAP,\n"
+                "4500099012,1,SUP-0099,CMP-001,PLT-1,300,11.00,EUR,2026-11-01,2026-11-10,2026-11-10,2026-11-24,delivered,Anna Weber,DAP,\n"
+                "4500099013,1,SUP-0099,CMP-001,PLT-1,400,10.00,EUR,2026-11-15,2026-11-20,2026-11-20,2026-11-27,delivered,Anna Weber,DAP,\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        """
+                        INSERT INTO contract_terms (
+                            supplier_id, contract_no, effective_date, expiry_date,
+                            price_fixed_calendar_year, ld_rate_per_week, ld_cap, ld_claim_window_months,
+                            annex_prices_json, source_file
+                        ) VALUES ('SUP-0099', 'PC-0099', '2026-01-01', '2027-12-31', 1, 0.02, 0.10, 12, ?, 'contract.pdf')
+                        """,
+                        (json.dumps([{"material_id": "CMP-001", "unit_price": 10.00, "currency": "EUR"}]),),
+                    )
+                run_detectors(db)
+                ct = db.conn.execute("SELECT * FROM contract_terms WHERE supplier_id = 'SUP-0099'").fetchone()
+
+                ld_case = db.conn.execute("SELECT * FROM cases WHERE case_id = 'ld_claim:SUP-0099'").fetchone()
+                self.assertIsNotNone(ld_case)
+                ld_sched = _build_itemized_po_schedule(db, ld_case, ct)
+                self.assertEqual(ld_sched["schedule_type"], "liquidated_damages")
+                self.assertEqual(ld_sched["total_lines"], 4)
+                self.assertEqual({x["po_number"] for x in ld_sched["items"]}, {"4500099010", "4500099011", "4500099012", "4500099013"})
+                by_po_ld = {x["po_number"]: x for x in ld_sched["items"]}
+                self.assertEqual(by_po_ld["4500099010"]["delay_days"], 7)
+                self.assertAlmostEqual(by_po_ld["4500099010"]["ld_amount"], 22.0)
+
+                pd_case = db.conn.execute("SELECT * FROM cases WHERE case_id = 'price_drift:SUP-0099'").fetchone()
+                self.assertIsNotNone(pd_case)
+                pd_sched = _build_itemized_po_schedule(db, pd_case, ct)
+                self.assertEqual(pd_sched["schedule_type"], "price_variance")
+                self.assertEqual(pd_sched["total_lines"], 3)
+                self.assertEqual({x["po_number"] for x in pd_sched["items"]}, {"4500099010", "4500099011", "4500099012"})
+                self.assertAlmostEqual(pd_sched["total_variance_native"], 600.0)
+            finally:
+                db.close()
+
+    def test_pre_send_ooo_guard_redirects_before_sending(self) -> None:
+        class _DummyMail:
+            address = "desk@acme.example"
+
+        class _DraftGemini(_FakeGeminiClient):
+            async def generate_json(
+                self,
+                prompt: str,
+                files: list[str | Path] | None = None,
+                reasoning: bool = False,
+                max_output_tokens: int = 4096,
+                temperature: float = 0.0,
+            ) -> tuple[dict[str, Any], str]:
+                return (
+                    {
+                        "subject": "Escalation Notice",
+                        "body": "Please approve [Ref: amendment_trap:SUP-0099]",
+                        "language_note": "English",
+                    },
+                    "mock-gemini",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/context/contacts.csv",
+                "name,role,email,department,site,note\n"
+                "Anna Weber,Head of Procurement,anna@acme.example,Procurement,HQ,\n"
+                "Tobias Lead,Category Lead Electronics,tobias@acme.example,Procurement,HQ,\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        """
+                        INSERT INTO email_threads (
+                            case_id, direction, message_id, in_reply_to, from_email, to_email,
+                            subject, body, parsed_update_json, timestamp
+                        ) VALUES (
+                            'other:case', 'inbound', '<ooo@acme>', '', 'tobias@acme.example', 'desk@acme.example',
+                            'Automatic reply', 'Out of office until Dec 21', '{"sender_out_of_office": true}', '2026-12-12T09:00:00+01:00'
+                        )
+                        """
+                    )
+                    db.conn.execute(
+                        """
+                        INSERT INTO cases (
+                            case_id, case_type, severity, title, summary, supplier_id,
+                            options_json, evidence_json, status, autonomy_policy_key,
+                            draft_to, draft_subject, draft_body, created_at, updated_at
+                        ) VALUES (
+                            'amendment_trap:SUP-0099', 'commercial_leakage', 'critical', 'Redline Trap', 'Trap', 'SUP-0099',
+                            '[]', '[]', 'open', 'contract_renewal', 'tobias@acme.example', 'Subj', '', '2026-12-12T10:00:00+01:00', '2026-12-12T10:00:00+01:00'
+                        )
+                        """
+                    )
+
+                res = asyncio.run(run_autonomous_chases(db, _DummyMail(), _DraftGemini(), dry_run=True))
+                self.assertEqual(len(res["processed"]), 1)
+                self.assertEqual(res["processed"][0]["to"], "anna@acme.example")
+                updated = db.conn.execute("SELECT draft_to FROM cases WHERE case_id = 'amendment_trap:SUP-0099'").fetchone()
+                self.assertEqual(updated["draft_to"], "anna@acme.example")
             finally:
                 db.close()
 

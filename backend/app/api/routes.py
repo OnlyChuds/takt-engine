@@ -432,6 +432,42 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         )
     )
 
+    resolved_cases = sum(1 for c in case_rows if c.get("status") == "resolved")
+    resolved_value_eur = round(
+        sum(float(c.get("impact_eur") or 0.0) for c in case_rows if c.get("status") == "resolved"),
+        2,
+    )
+    contacted_cases = sum(
+        1
+        for c in case_rows
+        if c.get("status") in ("agent_sent", "reply_received", "resolved", "approved", "emailed", "awaiting_reply")
+    )
+    inbound_rows = db.conn.execute(
+        "SELECT parsed_update_json FROM email_threads WHERE direction = 'inbound'"
+    ).fetchall()
+    commitments_secured = sum(
+        1
+        for r in inbound_rows
+        if bool((_loads_json(r["parsed_update_json"], {}) or {}).get("commitment_made"))
+    )
+    outbound_sent = int(
+        db.conn.execute("SELECT COUNT(*) FROM email_threads WHERE direction = 'outbound'").fetchone()[0]
+    )
+    po_schedules_updated = int(
+        db.conn.execute(
+            "SELECT COUNT(*) FROM purchase_orders WHERE note LIKE '%Reply confirmed%' OR note LIKE '%Supplier reported delivered%'"
+        ).fetchone()[0]
+    )
+    agent_performance = {
+        "resolved_cases": resolved_cases,
+        "resolved_value_eur": resolved_value_eur,
+        "commitments_secured": commitments_secured,
+        "po_schedules_updated": po_schedules_updated,
+        "outbound_sent": outbound_sent,
+        "inbound_replies": len(inbound_rows),
+        "coverage_pct": round((contacted_cases / total_cases) * 100.0, 1) if total_cases else 0.0,
+    }
+
     return {
         "as_of_date": as_of_date,
         "total_cases": total_cases,
@@ -441,6 +477,7 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         "recoverable_eur": recoverable_eur,
         "spend_at_risk_eur": spend_at_risk_eur,
         "line_stop_exposure_eur": line_stop_exposure_eur,
+        "agent_performance": agent_performance,
         "by_type": by_type,
         "by_severity": by_severity,
         "by_status": by_status,

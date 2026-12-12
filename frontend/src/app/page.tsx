@@ -440,6 +440,13 @@ export default function TaktCommandCenter() {
                 >
                   {dashboard?.active_threads ?? "—"}
                 </div>
+                {dashboard?.agent_performance && (
+                  <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
+                    {dashboard.agent_performance.resolved_cases} resolved ·{" "}
+                    {dashboard.agent_performance.commitments_secured} commitments ·{" "}
+                    {dashboard.total_thread_messages} msgs
+                  </div>
+                )}
               </div>
             </div>
 

@@ -168,6 +168,16 @@ export interface LastSyncSummary {
   doc_chunks: number;
 }
 
+export interface AgentPerformanceSummary {
+  resolved_cases: number;
+  resolved_value_eur: number;
+  commitments_secured: number;
+  po_schedules_updated: number;
+  outbound_sent: number;
+  inbound_replies: number;
+  coverage_pct: number;
+}
+
 export interface DashboardData {
   as_of_date: string;
   total_cases: number;
@@ -177,6 +187,7 @@ export interface DashboardData {
   recoverable_eur: number;
   spend_at_risk_eur: number;
   line_stop_exposure_eur: number;
+  agent_performance?: AgentPerformanceSummary;
   by_type: Record<string, number>;
   by_severity: Record<string, number>;
   by_status: Record<string, number>;
