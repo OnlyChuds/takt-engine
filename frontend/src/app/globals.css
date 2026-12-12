@@ -116,21 +116,6 @@ body {
   }
 }
 
-@keyframes agentTrailFade {
-  0% {
-    opacity: 0;
-  }
-  15% {
-    opacity: 0.75;
-  }
-  75% {
-    opacity: 0.55;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-
 @keyframes agentSentToastIn {
   0% {
     opacity: 0;
@@ -154,10 +139,6 @@ body {
 
 .agent-radar-pulse {
   animation: agentRadarPulse 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
-}
-
-.agent-trail-fade {
-  animation: agentTrailFade 2.6s ease-out forwards;
 }
 
 .agent-sent-toast-in {

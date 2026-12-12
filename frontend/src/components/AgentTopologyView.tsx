@@ -653,28 +653,18 @@ export function AgentTopologyView({
               }
             />
 
-            {/* 8. Outbound Paper Airplane Flight Trail & Origami Plane */}
+            {/* 8. Outbound Paper Airplane Animation */}
             {liveEmailDispatch.active && (
-              <g key={liveEmailDispatch.key}>
-                <path
-                  d="M 960 152 C 1030 90, 920 28, 760 56 C 600 84, 690 220, 860 225 C 980 228, 1055 180, 1155 110"
-                  fill="none"
-                  stroke="rgba(88, 86, 214, 0.45)"
-                  strokeWidth="1.75"
-                  strokeDasharray="5 5"
-                  className="agent-trail-fade"
+              <g key={liveEmailDispatch.key} filter="url(#indigoGlow)">
+                <animateMotion
+                  dur="2.2s"
+                  repeatCount="1"
+                  fill="freeze"
+                  rotate="auto"
+                  path="M 960 152 C 1030 90, 920 28, 760 56 C 600 84, 690 220, 860 225 C 980 228, 1055 180, 1155 110"
                 />
-                <g filter="url(#indigoGlow)">
-                  <animateMotion
-                    dur="2.2s"
-                    repeatCount="1"
-                    fill="freeze"
-                    rotate="auto"
-                    path="M 960 152 C 1030 90, 920 28, 760 56 C 600 84, 690 220, 860 225 C 980 228, 1055 180, 1155 110"
-                  />
-                  <polygon points="-12,-9 16,0 -12,9 -5,0" fill="#5856D6" />
-                  <polygon points="-5,0 16,0 -12,9 -7,2" fill="#4341B8" />
-                </g>
+                <polygon points="-12,-9 16,0 -12,9 -5,0" fill="#5856D6" />
+                <polygon points="-5,0 16,0 -12,9 -7,2" fill="#4341B8" />
               </g>
             )}
 
