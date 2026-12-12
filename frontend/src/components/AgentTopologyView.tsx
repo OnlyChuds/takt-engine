@@ -194,17 +194,25 @@ export function AgentTopologyView({
     for (const evt of recentEvents) {
       if (evt.type === "email_sent" && isFresh(evt.timestamp)) {
         const to = typeof evt.payload?.to === "string" ? evt.payload.to : null;
-        return { active: true, recipient: to };
+        return {
+          active: true,
+          recipient: to,
+          key: `sse-${evt.id}-${evt.timestamp}`,
+        };
       }
     }
     for (const audit of dashboard?.recent_audit || []) {
       if (audit.action === "approved_and_sent" && isFresh(audit.timestamp)) {
         const to =
           typeof audit.details?.to === "string" ? audit.details.to : null;
-        return { active: true, recipient: to };
+        return {
+          active: true,
+          recipient: to,
+          key: `audit-${audit.id}-${audit.timestamp}`,
+        };
       }
     }
-    return { active: false, recipient: null as string | null };
+    return { active: false, recipient: null as string | null, key: "" };
   }, [dashboard?.recent_audit, nowMs, recentEvents]);
 
   const nodes: AgentNodeSpec[] = useMemo(() => {
@@ -645,17 +653,29 @@ export function AgentTopologyView({
               }
             />
 
-            {/* 8. Outbound Email Dispatch Arc (active when sending an email) */}
+            {/* 8. Outbound Paper Airplane Flight Trail & Origami Plane */}
             {liveEmailDispatch.active && (
-              <path
-                id="pipe-autopilot-outbound"
-                d="M 1082 152 C 1098 152, 1105 112, 1112 72"
-                fill="none"
-                stroke="#5856D6"
-                strokeWidth={2.75}
-                filter="url(#indigoGlow)"
-                className="agent-flow-line-fast"
-              />
+              <g key={liveEmailDispatch.key}>
+                <path
+                  d="M 960 152 C 1030 90, 920 28, 760 56 C 600 84, 690 220, 860 225 C 980 228, 1055 180, 1155 110"
+                  fill="none"
+                  stroke="rgba(88, 86, 214, 0.45)"
+                  strokeWidth="1.75"
+                  strokeDasharray="5 5"
+                  className="agent-trail-fade"
+                />
+                <g filter="url(#indigoGlow)">
+                  <animateMotion
+                    dur="2.2s"
+                    repeatCount="1"
+                    fill="freeze"
+                    rotate="auto"
+                    path="M 960 152 C 1030 90, 920 28, 760 56 C 600 84, 690 220, 860 225 C 980 228, 1055 180, 1155 110"
+                  />
+                  <polygon points="-12,-9 16,0 -12,9 -5,0" fill="#5856D6" />
+                  <polygon points="-5,0 16,0 -12,9 -7,2" fill="#4341B8" />
+                </g>
+              </g>
             )}
 
             {/* Animated Signal Packets along Live Hot Pipelines */}
@@ -729,16 +749,6 @@ export function AgentTopologyView({
               </circle>
             )}
 
-            {liveEmailDispatch.active && (
-              <circle r="4.5" fill="#5856D6" filter="url(#indigoGlow)">
-                <animateMotion
-                  dur="0.9s"
-                  repeatCount="indefinite"
-                  path="M 1082 152 C 1098 152, 1105 112, 1112 72"
-                />
-              </circle>
-            )}
-
             {/* Terminal Port Dots */}
             {[
               [282, 152],
@@ -776,6 +786,22 @@ export function AgentTopologyView({
             IMAP Reply → PO Projection → Re-Detect
           </div>
 
+          {/* Post-Exit "Sent to ..." Badge at Paper Airplane Exit Point */}
+          {liveEmailDispatch.active && (
+            <div
+              key={`sent-${liveEmailDispatch.key}`}
+              style={{ right: "14px", top: `${(124 / VIEW_H) * 100}%` }}
+              className="agent-sent-toast-in pointer-events-none absolute z-20 inline-flex items-center gap-1.5 rounded-full border border-[#5856D6]/25 bg-white/95 px-3 py-1 font-sans text-[11px] font-medium text-[#1D1D1F] shadow-[0_6px_18px_rgba(88,86,214,0.18)] backdrop-blur-sm"
+            >
+              <Send className="h-3 w-3 text-[#5856D6]" />
+              <span>
+                {liveEmailDispatch.recipient
+                  ? `Sent to ${liveEmailDispatch.recipient.split("@")[0]}`
+                  : "Sent"}
+              </span>
+            </div>
+          )}
+
           {/* Interactive Agent Nodes */}
           {nodes.map((node) => {
             const Icon = node.icon;
@@ -806,27 +832,6 @@ export function AgentTopologyView({
                     aria-hidden="true"
                     className="agent-radar-pulse pointer-events-none absolute -inset-1 rounded-lg border border-[#5856D6]/40"
                   />
-                )}
-
-                {/* Outbound Mail Dispatch Ring & Flying Envelope Badge */}
-                {node.id === "autopilot" && liveEmailDispatch.active && (
-                  <>
-                    <span
-                      aria-hidden="true"
-                      className="agent-mail-ring pointer-events-none absolute -inset-1 rounded-lg border-2 border-[#5856D6]/55"
-                    />
-                    <span
-                      aria-hidden="true"
-                      className="agent-mail-fly pointer-events-none absolute -top-2 right-2 inline-flex items-center gap-1 rounded-full bg-[#5856D6] px-2 py-0.5 text-[10px] font-medium text-white shadow-[0_4px_12px_rgba(88,86,214,0.35)]"
-                    >
-                      <Send className="h-2.5 w-2.5" />
-                      <span>
-                        {liveEmailDispatch.recipient
-                          ? `Sent → ${liveEmailDispatch.recipient.split("@")[0]}`
-                          : "Email Sent"}
-                      </span>
-                    </span>
-                  </>
                 )}
 
                 <div className="flex items-start justify-between gap-2">
