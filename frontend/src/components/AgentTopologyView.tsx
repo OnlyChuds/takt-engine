@@ -475,7 +475,14 @@ export function AgentTopologyView({
             preserveAspectRatio="none"
           >
             <defs>
-              <filter id="indigoGlow" x="-40%" y="-40%" width="180%" height="180%">
+              <filter
+                id="indigoGlow"
+                filterUnits="userSpaceOnUse"
+                x="0"
+                y="0"
+                width={VIEW_W}
+                height={VIEW_H}
+              >
                 <feGaussianBlur stdDeviation="2.5" result="blur" />
                 <feMerge>
                   <feMergeNode in="blur" />
