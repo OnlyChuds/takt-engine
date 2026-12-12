@@ -1464,16 +1464,27 @@ def _pending_review(db: TaktDB, case: sqlite3.Row) -> Review | None:
                        AND json_extract(parsed_update_json,'$.do_not_follow_up')=1""", (address,),
                 ).fetchone())
 
+    def _dispatchable(handoff: Review) -> bool:
+        return (
+            permitted(handoff[0]) and not _outstanding_request(db, case["case_id"], handoff[0])
+            and not db.conn.execute(
+                """SELECT 1 FROM email_threads WHERE case_id=? AND direction='inbound'
+                   AND lower(from_email)=lower(?) AND json_extract(parsed_update_json,'$.response_due_date')>=?
+                   AND coalesce(json_extract(parsed_update_json,'$.sender_out_of_office'),0)=0""",
+                (case["case_id"], handoff[0], date.today().isoformat()),
+            ).fetchone()
+        )
+
     if case["case_id"].startswith(PACKET_CASES):
-        return pending_packet(db, case, permitted)
+        packet = pending_packet(db, case, permitted)
+        if packet:
+            return packet
+        for handoff in next_handoffs(db, case):
+            if _dispatchable(handoff):
+                return handoff
+        return None
     for handoff in next_handoffs(db, case):
-        if (permitted(handoff[0]) and not _outstanding_request(db, case["case_id"], handoff[0])
-                and not db.conn.execute(
-                    """SELECT 1 FROM email_threads WHERE case_id=? AND direction='inbound'
-                       AND lower(from_email)=lower(?) AND json_extract(parsed_update_json,'$.response_due_date')>=?
-                       AND coalesce(json_extract(parsed_update_json,'$.sender_out_of_office'),0)=0""",
-                    (case["case_id"], handoff[0], date.today().isoformat()),
-                ).fetchone()):
+        if _dispatchable(handoff):
             return handoff
     review = named_review(db, case) or freight_correction(db, case) or internal_escalation(db, case)
     if not review:

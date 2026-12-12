@@ -13,6 +13,7 @@ from typing import Any
 from xml.etree import ElementTree
 
 from backend.app.agents.documents import Review, render_pdf, workbook
+from backend.app.agents.returns import extract_prose_rfq
 from backend.app.comms.recipients import active_internal_inboxes, recipient_identity
 from backend.app.detect.confirmations import _pdf_text, checked_source, verified_text
 from backend.app.store.db import TaktDB
@@ -354,6 +355,34 @@ def _award(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                          "Recommendation: separate one-time tooling from recurring unit cost, confirm capacity "
                          "and qualification, then request matching tiers. No saving or award recorded.")
                 yield address, topic, _cover(name, cid, note), render_pdf("Revision pricing review", cid, brief)
+                return
+            head_reply = db.conn.execute(
+                """SELECT t.id,t.body FROM email_threads t JOIN email_threads o
+                   ON o.case_id=t.case_id AND o.message_id=t.in_reply_to AND lower(o.to_email)=lower(t.from_email)
+                   WHERE t.case_id=? AND t.direction='inbound' AND o.subject=?
+                     AND coalesce(json_extract(t.parsed_update_json,'$.sender_out_of_office'),0)=0
+                   ORDER BY t.id DESC LIMIT 1""",
+                (cid, topic),
+            ).fetchone()
+            custodian_topic = f"Engineering custodian needed | {mat} | {year}"
+            if head_reply and not _already_sent(db, cid, address, custodian_topic):
+                q_row = next((
+                    r for e in changes for r in [db.conn.execute(
+                        """SELECT t.id,c.name FROM email_threads t JOIN contacts c ON lower(c.email)=lower(t.from_email)
+                           WHERE t.case_id=? AND t.direction='inbound' AND lower(c.role) LIKE '%quality%'
+                             AND (lower(t.body) LIKE '%do not hold%' OR lower(t.body) LIKE '%do not have%'
+                                  OR lower(t.body) LIKE '%need to be identified by engineering%')
+                           ORDER BY t.id DESC LIMIT 1""",
+                        (e["case_id"],),
+                    ).fetchone()] if r
+                ), None)
+                q_first = (q_row["name"].split()[0] if q_row and q_row["name"] else "Quality")
+                if q_row and re.search(rf"\b(?:quality|{re.escape(q_first)})\b", head_reply["body"] or "", re.I):
+                    note = (f"Quality already confirmed in #{q_row['id']} that they do not hold the Engineering "
+                            f"files for {mat} and that Engineering must supply the controlled drawing and release route. "
+                            "Rather than re-asking Quality, could you identify the named Engineering custodian and "
+                            "approved supplier transfer route so procurement can collect comparable offers once released?")
+                    yield address, custodian_topic, _cover(name, cid, note), None
         return
     if all(v["qualification_status"] == "qualified" for v in registered):
         for v in registered:
@@ -373,26 +402,41 @@ def _award(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
             yield address, topic, _cover(name, cid, note), workbook(cid, [table])
         comp_subject = f"RFQ comparison | {year} | {mat}"
         if len(heads) == 1 and not _already_sent(db, cid, heads[0]["email"], comp_subject):
-            rfq_by_req = {
-                r["id"]: r["to_email"].lower()
-                for r in db.conn.execute(
-                    "SELECT id,to_email FROM email_threads WHERE case_id=? AND direction='outbound' AND subject=?",
-                    (cid, f"Volume RFQ | {year} | {mat}"),
-                )
-            }
+            rfq_rows = db.conn.execute(
+                "SELECT id,to_email,message_id FROM email_threads WHERE case_id=? AND direction='outbound' AND subject=?",
+                (cid, f"Volume RFQ | {year} | {mat}"),
+            ).fetchall()
+            rfq_by_req = {r["id"]: r["to_email"].lower() for r in rfq_rows}
+            rfq_by_msg = {r["message_id"]: r["to_email"].lower() for r in rfq_rows if r["message_id"]}
             sup_names = {v["contact_email"].lower(): v["name"] for v in registered if v["contact_email"]}
             collected: dict[str, tuple[int, dict[str, Any]]] = {}
             for ir in db.conn.execute(
-                "SELECT id,from_email,parsed_update_json FROM email_threads WHERE case_id=? AND direction='inbound' ORDER BY id ASC",
+                "SELECT id,from_email,in_reply_to,body,parsed_update_json FROM email_threads WHERE case_id=? AND direction='inbound' ORDER BY id ASC",
                 (cid,),
             ):
                 sender_l = (ir["from_email"] or "").lower()
                 if sender_l not in sup_names:
                     continue
                 pu = json.loads(ir["parsed_update_json"] or "{}")
-                for doc in pu.get("documents", []) if isinstance(pu, dict) else []:
-                    if doc.get("tiers") and rfq_by_req.get(doc.get("request_id")) == sender_l:
-                        collected[sup_names[sender_l]] = (ir["id"], doc)
+                matched_doc = next(
+                    (
+                        doc for doc in (pu.get("documents", []) if isinstance(pu, dict) else [])
+                        if doc.get("tiers") and rfq_by_req.get(doc.get("request_id")) == sender_l
+                    ),
+                    None,
+                )
+                if matched_doc:
+                    collected[sup_names[sender_l]] = (ir["id"], matched_doc)
+                    continue
+                if rfq_by_msg.get(ir["in_reply_to"] or "") == sender_l:
+                    prose_tiers, prose_exc = extract_prose_rfq(ir["body"] or "", mat, year, volume)
+                    if prose_tiers:
+                        collected[sup_names[sender_l]] = (ir["id"], {
+                            "filename": "email prose (no workbook)",
+                            "state": "exception",
+                            "tiers": prose_tiers,
+                            "exceptions": prose_exc,
+                        })
             if len(collected) >= 2:
                 sections: list[str] = []
                 all_exceptions: list[str] = []

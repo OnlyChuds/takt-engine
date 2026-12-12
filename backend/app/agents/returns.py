@@ -153,6 +153,80 @@ def _rfq(original: bytes, rows: list[tuple[Any, ...]]) -> tuple[str, str, list[d
     return "matched", f"{len(keys)} quoted tiers matched the RFQ. Verify landed costs and capacity; no award approved.", tiers, []
 
 
+_CUR_ALT = "|".join(sorted(VALID_CURRENCIES, key=len, reverse=True))
+_RFQ_PRICE_PCT_RE = re.compile(
+    rf"\b({_CUR_ALT})\s*([\d,]+(?:\.\d+)?)\b(?:(?!(?:{_CUR_ALT})\b)[^%\n]){{0,80}}?\b(\d{{1,3}})\s*%",
+    re.I,
+)
+_RFQ_PCT_PRICE_RE = re.compile(
+    rf"\b(\d{{1,3}})\s*%[^%\n]{{0,100}}?\b({_CUR_ALT})\s*([\d,]+(?:\.\d+)?)\b",
+    re.I,
+)
+_INCOTERM_RE = re.compile(r"\b(EXW|FCA|FAS|FOB|CFR|CIF|CPT|CIP|DAP|DPU|DDP)\b", re.I)
+
+
+def extract_prose_rfq(
+    body: str, material: str, year: str, volume: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Deterministically parse tiered RFQ pricing and capacity from email prose when no .xlsx was attached."""
+    clean = re.split(r"(?im)^(?:>|On .+ wrote:|---+ Original Message)", body or "")[0]
+    by_pct: dict[int, tuple[float, str]] = {}
+    for clause in re.split(r"(?<!\d)\.(?!\d)|\n+", clean):
+        for cur, raw_price, raw_pct in _RFQ_PRICE_PCT_RE.findall(clause):
+            pct = int(raw_pct)
+            price = float(raw_price.replace(",", ""))
+            if 0 < pct <= 100 and price > 0 and pct not in by_pct:
+                by_pct[pct] = (price, cur.upper())
+        for raw_pct, cur, raw_price in _RFQ_PCT_PRICE_RE.findall(clause):
+            pct = int(raw_pct)
+            price = float(raw_price.replace(",", ""))
+            if 0 < pct <= 100 and price > 0 and pct not in by_pct:
+                by_pct[pct] = (price, cur.upper())
+    if not by_pct:
+        return [], []
+    term_m = _INCOTERM_RE.search(clean)
+    term = term_m.group(1).upper() if term_m else ""
+    lead_m = re.search(r"lead\s*time[^.\d\n]{0,25}(\d{1,3})\s*days?", clean, re.I)
+    lead = float(lead_m.group(1)) if lead_m else None
+    cap_vals: list[float] = []
+    for span in re.findall(r"(?:capacity|monthly|free)[^.\n]{0,220}", clean, re.I):
+        for num in re.findall(r"\b(\d[\d,]{2,})\b", span):
+            val = float(num.replace(",", ""))
+            if not 1990 <= val <= 2099:
+                cap_vals.append(val)
+    cap = min(cap_vals) if cap_vals else None
+    freight = "Prose terms referenced (verify allocation)" if re.search(r"freight|dut(?:y|ies)|logistics", clean, re.I) else ""
+    tiers: list[dict[str, Any]] = []
+    exceptions: list[str] = [
+        "Quoted in email prose without returning the structured RFQ workbook; verify all fields before award.",
+        "Missing quote validity date.",
+    ]
+    if len(by_pct) < 3:
+        exceptions.append(f"Only {len(by_pct)} allocation scenario(s) quoted; missing tier(s) from RFQ.")
+    for pct, (price, cur) in sorted(by_pct.items()):
+        qty = round(volume * pct / 100) if volume > 0 else 0
+        tiers.append({
+            "material_id": material,
+            "year": year,
+            "indicative_qty": qty,
+            "unit_price": price,
+            "currency": cur,
+            "delivery_term": term,
+            "freight_duty_basis": freight,
+            "lead_time_days": lead,
+            "firm_monthly_capacity": cap,
+            "valid_until": "",
+            "source_cells": "email prose",
+        })
+        if cap is not None and qty > 0:
+            monthly_req = round(float(qty) / 12.0, 1)
+            if cap < monthly_req:
+                exceptions.append(
+                    f"Scenario {pct}% ({qty:,.0f}/yr ≈ {monthly_req:,.0f}/mo): firm monthly capacity {cap:,.0f} is short by {monthly_req - cap:,.0f}/mo."
+                )
+    return tiers, exceptions
+
+
 def incoming_files(
     db: TaktDB, case: dict[str, Any], msg: dict[str, Any],
 ) -> tuple[list[tuple[str, bytes]], list[dict[str, Any]]]:

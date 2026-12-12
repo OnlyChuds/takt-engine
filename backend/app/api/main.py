@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.app.agents.action_agent import poll_and_process_replies, run_autonomous_chases
 from backend.app.agents.progress import refresh_next_actions
 from backend.app.agents.reviews import review_due_cases
+from backend.app.agents.tasks import refresh_tasks
 from backend.app.api.routes import get_data_dir, router
 from backend.app.comms.mail_client import MailClient, load_env
 from backend.app.detect.detector import run_detectors
@@ -187,6 +188,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             existing.close()
         app.state.db = TaktDB(db_path)
     refresh_next_actions(app.state.db)
+    for row in app.state.db.conn.execute("SELECT * FROM cases WHERE status NOT IN ('resolved','dismissed')").fetchall():
+        refresh_tasks(app.state.db, row)
     if getattr(app.state, "db_lock", None) is None:
         app.state.db_lock = asyncio.Lock()
     if getattr(app.state, "autopilot_lock", None) is None:

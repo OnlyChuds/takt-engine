@@ -21,6 +21,19 @@ def opaque_ref_tag(cid: str, address: str) -> str:
     return f"[Ref: TKT-{digest}]"
 
 
+def _has_stock_substance(body: str) -> bool:
+    """Require quoted quantities, prices, dates or an explicit zero-stock answer before escalating."""
+    if re.search(
+        r"\b\d[\d,]*(?:\.\d+)?\s*(?:pcs?|pieces?|units?|ea|k\b)|(?:USD|EUR|CNY|RMB|GBP|CHF)\s*\d|\b20\d{2}-\d{2}-\d{2}\b",
+        body, re.I,
+    ):
+        return True
+    return bool(re.search(
+        r"\b(?:no (?:available|free|uncommitted|finished) stock|zero (?:stock|units)|cannot supply|out of stock|none available)\b",
+        body, re.I,
+    ))
+
+
 def _named(db: TaktDB, body: str, role: str) -> sqlite3.Row | None:
     choices = [
         r for r in db.conn.execute("SELECT name,email,role FROM contacts WHERE name<>'' AND email<>''")
@@ -85,37 +98,49 @@ def _planning(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                  *[[str(v) for v in r] for r in lines]]
         yield person["email"], topic, _cover(person["name"], cid, note), workbook(cid, [table])
     topic = f"Planning recommendation | {mat}"
-    if (len(requested) != len(inputs) or not re.search(r"\bone[ -]page\b", body, re.I)
-            or not _internal(db, source["from_email"], source["name"])
-            or _already_sent(db, cid, source["from_email"], topic)):
+    if len(requested) != len(inputs) or not re.search(r"\bone[ -]page\b", body, re.I) or not _internal(
+        db, source["from_email"], source["name"]
+    ):
         return
-    if any(not reply and datetime.now(timezone.utc) < datetime.fromisoformat(sent["timestamp"]).astimezone()
-           + timedelta(minutes=10) for sent, reply in requested):
-        return
-    stock = db.conn.execute(
-        """SELECT sum(quantity),max(snapshot_date) FROM stock_batches WHERE material_id=?
-           AND snapshot_date=(SELECT max(snapshot_date) FROM stock_batches)""", (mat,),
-    ).fetchone()
-    if stock[0] is None:
-        return
-    findings = []
-    for sent, reply in requested:
-        if reply:
-            summary = json.loads(reply["parsed_update_json"] or "{}").get("summary_en") or "Review reply"
-            findings.append(f"{reply['name']} (#{reply['id']}): {summary[:310]}")
-        else:
-            findings.append(f"Input pending on request #{sent['id']}.")
-    brief = (f"{mat} | Planning decision\nBook stock on {stock[1]}: {stock[0]:,.0f}. "
-             f"{total:,.0f} ordered across {len(lines)} open lines. Earliest ERP promise: {lines[0]['promised_date']}. "
-             "Open quantities may overlap receipts. Do not count them as free stock.\n\n" + "\n\n".join(findings)
-             + "\n\nOption A: protect existing confirmed dates and verify net demand first. "
-             "Option B: seek an allocation only for a verified shortfall with a required FOB date.\n\n"
-             "Recommendation: retain existing dates. Do not request incremental volume until planning and "
-             "buyer evidence establish the shortfall. No additional orders authorized.")
-    yield source["from_email"], topic, _cover(source["name"], cid, (
-        f"Here is the requested {mat} recommendation. I recommend retaining existing dates and "
-        "verifying the net shortfall before approaching the supplier for any additional volume."
-    )), render_pdf("Planning recommendation", cid, brief)
+    if not _already_sent(db, cid, source["from_email"], topic):
+        if any(not reply and datetime.now(timezone.utc) < datetime.fromisoformat(sent["timestamp"]).astimezone()
+               + timedelta(minutes=10) for sent, reply in requested):
+            return
+        stock = db.conn.execute(
+            """SELECT sum(quantity),max(snapshot_date) FROM stock_batches WHERE material_id=?
+               AND snapshot_date=(SELECT max(snapshot_date) FROM stock_batches)""", (mat,),
+        ).fetchone()
+        if stock[0] is None:
+            return
+        findings = []
+        for sent, reply in requested:
+            if reply:
+                summary = json.loads(reply["parsed_update_json"] or "{}").get("summary_en") or "Review reply"
+                findings.append(f"{reply['name']} (#{reply['id']}): {summary[:310]}")
+            else:
+                findings.append(f"Input pending on request #{sent['id']}.")
+        brief = (f"{mat} | Planning decision\nBook stock on {stock[1]}: {stock[0]:,.0f}. "
+                 f"{total:,.0f} ordered across {len(lines)} open lines. Earliest ERP promise: {lines[0]['promised_date']}. "
+                 "Open quantities may overlap receipts. Do not count them as free stock.\n\n" + "\n\n".join(findings)
+                 + "\n\nOption A: protect existing confirmed dates and verify net demand first. "
+                 "Option B: seek an allocation only for a verified shortfall with a required FOB date.\n\n"
+                 "Recommendation: retain existing dates. Do not request incremental volume until planning and "
+                 "buyer evidence establish the shortfall. No additional orders authorized.")
+        yield source["from_email"], topic, _cover(source["name"], cid, (
+            f"Here is the requested {mat} recommendation. I recommend retaining existing dates and "
+            "verifying the net shortfall before approaching the supplier for any additional volume."
+        )), render_pdf("Planning recommendation", cid, brief)
+    exec_reply = _linked(db, cid, topic)
+    if exec_reply:
+        planner = _named(db, exec_reply["body"] or "", "logistics|planning")
+        net_topic = f"Net position and plant impact | {mat}"
+        if (planner and re.search(r"\b(?:shipment reality|plant impact|net position|one place)\b", exec_reply["body"] or "", re.I)
+                and not _already_sent(db, cid, planner["email"], net_topic)):
+            note = (f"{exec_reply['name']} requested the {mat} plant impact and net position in one place (#{exec_reply['id']}). "
+                    "Could you combine current usable stock, booked inbound shipment ETAs and weekly build demand into one "
+                    "date-by-date net position showing the earliest uncovered date and unit shortfall if any? "
+                    "No additional order or schedule change is authorized.")
+            yield planner["email"], net_topic, _cover(planner["name"], cid, note), None
 
 
 def next_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
@@ -219,7 +244,8 @@ def next_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
             return
         alt_reply = _linked(db, cid, topic)
         dec_topic = f"Alternate stock decision | {materials}"
-        if (alt_reply and _internal(db, source["from_email"], source["name"])
+        alt_body = re.split(r"(?im)^(?:>|On .+ wrote:|---+ Original Message)", alt_reply["body"] or "")[0] if alt_reply else ""
+        if (alt_reply and _has_stock_substance(alt_body) and _internal(db, source["from_email"], source["name"])
                 and not _already_sent(db, cid, source["from_email"], dec_topic)):
             summary = json.loads(alt_reply["parsed_update_json"] or "{}").get("summary_en") or alt_reply["body"][:260]
             note = (f"{vendor['name']} replied to the availability enquiry (#{alt_reply['id']}): {summary} "
@@ -271,6 +297,18 @@ def next_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                         "Keep this open-order price challenge separate from tooling or historical invoices, "
                         "and confirm the next commercial direction.")
                 yield heads[0]["email"], esc_topic, _cover(heads[0]["name"], cid, note), None
+            exec_reply = _linked(db, cid, esc_topic)
+            annex_topic = f"Annex A confirmation required | PO {po} | {mat}"
+            if (exec_reply and re.search(r"\b(?:keep it open|annex\s*a|no concession)\b", exec_reply["body"] or "", re.I)
+                    and not _already_sent(db, cid, address, annex_topic)):
+                match = [item for item in json.loads(annex or "[]") if item.get("material_id") == mat
+                         and item.get("currency") == currency and item.get("unit_price")]
+                baseline = f"Annex A baseline ({currency} {float(match[0]['unit_price']):.2f})" if len(match) == 1 else "contracted Annex A baseline"
+                note = (f"Following management review (#{exec_reply['id']}), we are keeping the price variance on PO {po} ({mat}) open "
+                        f"without concession. Please check your signed {baseline} against the current {currency} {price:.2f} order rate "
+                        "and either confirm that baseline in writing or provide the signed amendment authorizing the increase. "
+                        "Keep this open-order verification separate from tooling and historical invoices. No amendment or waiver is agreed.")
+                yield address, annex_topic, _cover(name, cid, note), None
     elif cid.startswith("ecn_compliance:"):
         _, ecn, _ = cid.split(":")
         mat = case["material_id"]

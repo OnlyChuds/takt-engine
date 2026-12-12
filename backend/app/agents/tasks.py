@@ -37,7 +37,7 @@ def refresh_tasks(db: TaktDB, case: sqlite3.Row | dict[str, Any]) -> None:
                     or subject.lower().startswith("re:")
                     or _topic_key(prior["deliverable"]) == _topic_key(subject)
                     or re.search(
-                        r"\b(?:supersede|superseded|replaces?|corrected|complete|revised|updated)\b",
+                        r"\b(?:supersede|superseded|replaces?|correct(?:ed|ion)?|complete|revised|updated)\b",
                         subject + " " + (row["body"] or "")[:300],
                         re.I,
                     )
@@ -81,9 +81,10 @@ def refresh_tasks(db: TaktDB, case: sqlite3.Row | dict[str, Any]) -> None:
                         note=f"Referred to {info['redirect_to_role_or_person']}. Verify the decision owner.")
         if task["state"] == "promised" and task["due"]:
             t_topic = _topic_key(task["deliverable"])
+            is_re = task["deliverable"].lower().startswith("re:")
             for prev_id, prev in requests.items():
                 if (prev_id < key and prev["state"] == "promised" and prev["address"] == sender
-                        and prev["due"] == task["due"] and _topic_key(prev["deliverable"]) == t_topic):
+                        and prev["due"] == task["due"] and (is_re or _topic_key(prev["deliverable"]) == t_topic)):
                     prev["state"] = "superseded"
         for report in info.get("documents", []):
             origin = requests.get(report.get("request_id")) if report.get("request_id") else task

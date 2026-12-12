@@ -53,8 +53,27 @@ def next_action(db: TaktDB, case: sqlite3.Row | dict) -> str | None:
         return ("Receiving and plant inventory must reconcile the signed count with the goods receipt. "
                 "Verify the approved movement reference before treating stock as corrected.")
     if not sent:
+        flagged = db.conn.execute(
+            """SELECT state,note FROM case_tasks WHERE case_id=? AND state IN ('manual_match','exception')
+               ORDER BY request_id DESC LIMIT 1""", (cid,),
+        ).fetchone()
+        if flagged:
+            return f"Reply #{latest['id']} requires review ({flagged['state']}): {flagged['note']}"
+        if not (case["recommended_action"] or "").strip():
+            try:
+                pu = json.loads(latest["parsed_update_json"] or "{}")
+            except (TypeError, ValueError):
+                pu = {}
+            summary = pu.get("summary_en") if isinstance(pu, dict) else ""
+            if summary:
+                return f"Review reply #{latest['id']}: {str(summary).strip()[:160]}"
+            return f"Review reply #{latest['id']} from {recipient} and confirm the next required action."
         return None
     ref = f"#{latest['id']}"
+    if subject.startswith("Annex A confirmation required |"):
+        return f"Await written confirmation against the Annex A baseline or signed amendment from {recipient} ({ref})."
+    if subject.startswith("Net position and plant impact |"):
+        return f"Await {recipient}’s unified date-by-date net position and uncovered shift count ({ref})."
     if subject.startswith("RFQ comparison |"):
         return f"Review the RFQ comparison and feasibility exceptions with {recipient} ({ref}) before choosing any split."
     if subject.startswith("Shipment reference |"):
