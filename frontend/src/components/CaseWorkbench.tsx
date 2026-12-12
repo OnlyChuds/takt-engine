@@ -9,6 +9,8 @@ import {
   FileText,
   Inbox,
   Loader2,
+  PlugZap,
+  RefreshCw,
   Reply,
   Send,
 } from "lucide-react";
@@ -34,37 +36,62 @@ export interface CaseWorkbenchProps {
   onToggleEvidence: () => void;
   onRefreshCase: (caseId: string) => Promise<void>;
   onNotify: (kind: "success" | "error" | "info", message: string) => void;
+  totalCases?: number;
+  busyAction?: string | null;
+  onOpenOnboard?: () => void;
+  onSync?: () => void;
 }
 
 function severityDotClass(severity: string): string {
   switch ((severity || "").toLowerCase()) {
     case "critical":
-      return "bg-[#DC2626]";
+      return "bg-[#FF3B30]";
     case "high":
-      return "bg-[#D97706]";
+      return "bg-[#FF9500]";
     case "medium":
-      return "bg-[#2563EB]";
+      return "bg-[#5856D6]";
     default:
-      return "bg-[#9CA3AF]";
+      return "bg-[#AEAEB2]";
   }
 }
 
-function statusTextLabel(status: string): { label: string; className: string } {
+function statusPillInfo(status: string): {
+  label: string;
+  pillClass: string;
+} | null {
   switch ((status || "").toLowerCase()) {
     case "reply_received":
-      return { label: "Reply received", className: "text-[#2563EB]" };
+      return {
+        label: "Reply received",
+        pillClass: "bg-[#5856D6]/10 text-[#5856D6]",
+      };
     case "agent_sent":
-      return { label: "Agent sent", className: "text-[#4B5563]" };
+      return {
+        label: "Agent sent",
+        pillClass: "bg-black/[0.05] text-[#6E6E73]",
+      };
     case "resolved":
-      return { label: "Resolved", className: "text-[#059669]" };
+      return {
+        label: "Resolved",
+        pillClass: "bg-[#34C759]/12 text-[#1D8348]",
+      };
     case "approved":
-      return { label: "Approved", className: "text-[#059669]" };
+      return {
+        label: "Approved",
+        pillClass: "bg-[#34C759]/12 text-[#1D8348]",
+      };
     case "dismissed":
-      return { label: "Dismissed", className: "text-[#6B7280]" };
+      return {
+        label: "Dismissed",
+        pillClass: "bg-black/[0.05] text-[#86868B]",
+      };
     case "awaiting_approval":
-      return { label: "Awaiting approval", className: "text-[#D97706]" };
+      return {
+        label: "Awaiting approval",
+        pillClass: "bg-[#FF9500]/12 text-[#B25000]",
+      };
     default:
-      return { label: "Open", className: "text-[#6B7280]" };
+      return null;
   }
 }
 
@@ -81,22 +108,22 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
   if (!hasDetails) return null;
 
   return (
-    <div className="mt-3 rounded-md border border-[#E5E7EB] bg-[#F8F9FA] p-3 space-y-2">
+    <div className="mt-3 space-y-3 rounded-lg bg-[#F5F5F7] p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-[#4B5563]">
+        <span className="font-display text-[12px] font-semibold text-[#1D1D1F]">
           Extracted Commitment
         </span>
         <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium">
           {update.sentiment && (
-            <span className="text-[#4B5563] capitalize">
-              Sentiment: <span className="text-[#111827]">{update.sentiment}</span>
+            <span className="capitalize text-[#6E6E73]">
+              {update.sentiment}
             </span>
           )}
           {update.resolves_case != null && (
-            <span className="inline-flex items-center gap-1.5 text-[#111827]">
+            <span className="inline-flex items-center gap-2 text-[#1D1D1F]">
               <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  update.resolves_case ? "bg-[#059669]" : "bg-[#D97706]"
+                className={`h-2 w-2 rounded-full ${
+                  update.resolves_case ? "bg-[#34C759]" : "bg-[#FF9500]"
                 }`}
               />
               {update.resolves_case ? "Resolves Case" : "Follow-up Needed"}
@@ -106,58 +133,58 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
       </div>
 
       {update.summary_en && (
-        <p className="text-xs leading-relaxed text-[#4B5563]">
+        <p className="text-[13px] leading-relaxed text-[#6E6E73]">
           {update.summary_en}
         </p>
       )}
 
-      <dl className="grid grid-cols-1 sm:grid-cols-3 gap-x-4 gap-y-2 border-t border-[#E5E7EB] pt-2 text-xs">
+      <dl className="grid grid-cols-1 gap-x-4 gap-y-2 border-t border-black/[0.06] pt-3 text-xs sm:grid-cols-3">
         {update.new_promised_date && (
           <div>
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-medium text-[#6E6E73]">
               Promised Date
             </dt>
-            <dd className="mt-0.5 font-mono font-semibold tabular-nums text-[#111827]">
+            <dd className="mt-1 font-mono font-semibold tabular-nums text-[#1D1D1F]">
               {update.new_promised_date}
             </dd>
           </div>
         )}
         {update.confirmed_qty != null && (
           <div>
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-medium text-[#6E6E73]">
               Confirmed Qty
             </dt>
-            <dd className="mt-0.5 font-mono font-semibold tabular-nums text-[#111827]">
+            <dd className="mt-1 font-mono font-semibold tabular-nums text-[#1D1D1F]">
               {formatNumber(update.confirmed_qty)}
             </dd>
           </div>
         )}
         {update.shutdown_dates && (
           <div>
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-medium text-[#6E6E73]">
               Constraint Dates
             </dt>
-            <dd className="mt-0.5 font-mono font-semibold text-[#D97706]">
+            <dd className="mt-1 font-mono font-semibold text-[#B25000]">
               {update.shutdown_dates}
             </dd>
           </div>
         )}
         {update.dispute_response && (
           <div className="sm:col-span-3">
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
+            <dt className="text-[10px] font-medium text-[#6E6E73]">
               Dispute Response
             </dt>
-            <dd className="mt-0.5 text-xs text-[#111827]">
+            <dd className="mt-1 text-xs text-[#1D1D1F]">
               {update.dispute_response}
             </dd>
           </div>
         )}
         {update.next_recommended_action && (
           <div className="sm:col-span-3">
-            <dt className="text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
-              Resolution / Next Action
+            <dt className="text-[10px] font-medium text-[#6E6E73]">
+              Next Action
             </dt>
-            <dd className="mt-0.5 text-xs text-[#4B5563]">
+            <dd className="mt-1 text-xs text-[#6E6E73]">
               {update.next_recommended_action}
             </dd>
           </div>
@@ -165,37 +192,37 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
       </dl>
 
       {update.po_updates && update.po_updates.length > 0 && (
-        <div className="border-t border-[#E5E7EB] pt-2">
-          <div className="mb-1.5 text-[10px] font-medium uppercase tracking-wider text-[#6B7280]">
-            Projected PO Schedule Updates ({update.po_updates.length})
+        <div className="border-t border-black/[0.06] pt-3">
+          <div className="mb-2 font-display text-[11px] font-semibold text-[#6E6E73]">
+            PO Updates ({update.po_updates.length})
           </div>
-          <div className="overflow-x-auto rounded border border-[#E5E7EB] bg-white">
+          <div className="overflow-x-auto">
             <table className="w-full text-left text-[11px]">
-              <thead className="border-b border-[#E5E7EB] bg-[#F8F9FA] text-[10px] uppercase tracking-wider text-[#6B7280]">
+              <thead className="border-b border-black/[0.06] font-display text-[11px] font-semibold text-[#6E6E73]">
                 <tr>
-                  <th className="px-2.5 py-1.5">PO</th>
-                  <th className="px-2.5 py-1.5">Material</th>
-                  <th className="px-2.5 py-1.5">Date</th>
-                  <th className="px-2.5 py-1.5 text-right">Qty</th>
-                  <th className="px-2.5 py-1.5">Status</th>
+                  <th className="py-2 pr-3">PO</th>
+                  <th className="px-3 py-2">Material</th>
+                  <th className="px-3 py-2">Date</th>
+                  <th className="px-3 py-2 text-right">Qty</th>
+                  <th className="py-2 pl-3">Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E5E7EB]">
+              <tbody className="divide-y divide-black/[0.05]">
                 {update.po_updates.map((po, idx) => (
                   <tr key={`${po.po_number}-${po.material_id || idx}`}>
-                    <td className="px-2.5 py-1 font-mono font-medium text-[#111827]">
+                    <td className="py-2 pr-3 font-mono font-medium text-[#1D1D1F]">
                       {po.po_number}
                     </td>
-                    <td className="px-2.5 py-1 font-mono text-[#4B5563]">
+                    <td className="px-3 py-2 font-mono text-[#6E6E73]">
                       {po.material_id || "—"}
                     </td>
-                    <td className="px-2.5 py-1 font-mono tabular-nums text-[#111827]">
+                    <td className="px-3 py-2 font-mono tabular-nums text-[#1D1D1F]">
                       {po.confirmed_date || "—"}
                     </td>
-                    <td className="px-2.5 py-1 text-right font-mono tabular-nums text-[#4B5563]">
+                    <td className="px-3 py-2 text-right font-mono tabular-nums text-[#6E6E73]">
                       {po.qty != null ? formatNumber(po.qty) : "—"}
                     </td>
-                    <td className="px-2.5 py-1 text-[#4B5563] capitalize">
+                    <td className="py-2 pl-3 capitalize text-[#6E6E73]">
                       {po.delivery_status || "confirmed"}
                     </td>
                   </tr>
@@ -216,6 +243,10 @@ export function CaseWorkbench({
   onToggleEvidence,
   onRefreshCase,
   onNotify,
+  totalCases = 0,
+  busyAction = null,
+  onOpenOnboard,
+  onSync,
 }: CaseWorkbenchProps) {
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [draftTo, setDraftTo] = useState("");
@@ -223,36 +254,57 @@ export function CaseWorkbench({
   const [draftBody, setDraftBody] = useState("");
   const [actor, setActor] = useState("");
   const [customInstruction, setCustomInstruction] = useState("");
+  const [refineOpen, setRefineOpen] = useState(false);
 
   const [regenerating, setRegenerating] = useState(false);
-  const [submittingMode, setSubmittingMode] = useState<
-    "send" | "log" | null
-  >(null);
+  const [submittingMode, setSubmittingMode] = useState<"send" | "log" | null>(
+    null
+  );
   const [statusUpdating, setStatusUpdating] = useState<string | null>(null);
+  const [confirmDismiss, setConfirmDismiss] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
 
   const composerRef = useRef<HTMLElement | null>(null);
   const bodyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastCaseIdRef = useRef<string | null>(null);
+  const draftDirtyRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!caseDetail) {
+      lastCaseIdRef.current = null;
+      draftDirtyRef.current = false;
+      setConfirmDismiss(false);
       setDraftTo("");
       setDraftSubject("");
       setDraftBody("");
       setActor("");
       setSelectedOptionId(null);
       setCustomInstruction("");
+      setRefineOpen(false);
       return;
     }
-    setDraftTo(
-      caseDetail.draft_to ?? caseDetail.supplier?.contact_email ?? ""
-    );
-    setDraftSubject(caseDetail.draft_subject ?? "");
-    setDraftBody(caseDetail.draft_body ?? "");
-    setActor(caseDetail.owner_name || "");
-    const rec = caseDetail.options?.find((o) => o.recommended);
-    setSelectedOptionId(rec?.id ?? null);
-    setAuditOpen(false);
+
+    const isCaseChanged = lastCaseIdRef.current !== caseDetail.case_id;
+    lastCaseIdRef.current = caseDetail.case_id;
+
+    if (isCaseChanged || !draftDirtyRef.current) {
+      setDraftTo(
+        caseDetail.draft_to ?? caseDetail.supplier?.contact_email ?? ""
+      );
+      setDraftSubject(caseDetail.draft_subject ?? "");
+      setDraftBody(caseDetail.draft_body ?? "");
+      setActor(caseDetail.owner_name || "");
+      draftDirtyRef.current = false;
+    }
+
+    if (isCaseChanged) {
+      const rec = caseDetail.options?.find((o) => o.recommended);
+      setSelectedOptionId(rec?.id ?? null);
+      setCustomInstruction("");
+      setAuditOpen(false);
+      setRefineOpen(false);
+      setConfirmDismiss(false);
+    }
   }, [
     caseDetail?.case_id,
     caseDetail?.updated_at,
@@ -289,10 +341,57 @@ export function CaseWorkbench({
 
   if (loading && !caseDetail) {
     return (
-      <main className="flex-1 min-w-0 overflow-y-auto bg-[#F8F9FA] p-6">
-        <div className="flex h-full min-h-[320px] flex-col items-center justify-center gap-2.5 text-[#6B7280]">
-          <Loader2 className="h-5 w-5 animate-spin text-[#111827]" />
-          <p className="text-xs font-medium">Loading case workbench...</p>
+      <main className="flex-1 min-w-0 overflow-y-auto bg-white p-6">
+        <div className="flex h-full min-h-[340px] flex-col items-center justify-center gap-3 text-[#6E6E73]">
+          <Loader2 className="h-5 w-5 animate-spin text-[#5856D6]" />
+          <p className="font-display text-[13px] font-medium">
+            Loading workbench...
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  if (!caseDetail && totalCases === 0) {
+    return (
+      <main className="flex-1 min-w-0 overflow-y-auto bg-white">
+        <div className="mx-auto flex min-h-full max-w-xl flex-col items-center justify-center px-8 py-16 text-center">
+          <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
+            Supply ground truth, reconciled.
+          </h1>
+
+          <p className="mt-3 text-[15px] leading-relaxed text-[#6E6E73]">
+            Connect your portal and ERP exports to surface line-stop risks,
+            contract leakage, and policy-governed supplier outreach.
+          </p>
+
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            {onOpenOnboard && (
+              <button
+                type="button"
+                onClick={onOpenOnboard}
+                className="apple-pill-primary inline-flex h-9 items-center gap-2 px-5 text-[13px] font-medium"
+              >
+                <PlugZap className="h-4 w-4" />
+                <span>Connect Plant</span>
+              </button>
+            )}
+            {onSync && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={onSync}
+                className="inline-flex h-9 items-center gap-2 rounded-md bg-[#F5F5F7] px-5 text-[13px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 text-[#6E6E73] ${
+                    busyAction === "sync" ? "animate-spin" : ""
+                  }`}
+                />
+                <span>Sync Portal</span>
+              </button>
+            )}
+          </div>
         </div>
       </main>
     );
@@ -300,15 +399,16 @@ export function CaseWorkbench({
 
   if (!caseDetail) {
     return (
-      <main className="flex-1 min-w-0 overflow-y-auto bg-[#F8F9FA] p-6">
-        <div className="mx-auto flex h-full min-h-[360px] max-w-lg flex-col items-center justify-center rounded-lg border border-dashed border-[#D1D5DB] bg-white px-6 py-12 text-center">
-          <Inbox className="mb-3 h-7 w-7 text-[#6B7280]" />
-          <h2 className="text-sm font-semibold text-[#111827]">
-            Select a case from the Queue
+      <main className="flex-1 min-w-0 overflow-y-auto bg-white p-6">
+        <div className="mx-auto flex h-full min-h-[360px] max-w-md flex-col items-center justify-center px-6 py-12 text-center">
+          <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-lg bg-[#F5F5F7] text-[#6E6E73]">
+            <Inbox className="h-5 w-5" />
+          </div>
+          <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+            Select a case
           </h2>
-          <p className="mt-1 text-xs text-[#6B7280]">
-            Inspect inventory cover gaps, review supplier correspondence, and
-            approve outbound actions.
+          <p className="mt-1 text-[13px] text-[#6E6E73]">
+            Choose an item from the Queue to review proof and act.
           </p>
         </div>
       </main>
@@ -320,7 +420,7 @@ export function CaseWorkbench({
     caseDetail.autonomy_mode ??
     "human_approve";
   const isAutopilot = autonomyMode === "auto_act";
-  const statusInfo = statusTextLabel(caseDetail.status);
+  const statusInfo = statusPillInfo(caseDetail.status);
 
   const showCoverAlert =
     caseDetail.days_of_cover_erp != null &&
@@ -341,6 +441,7 @@ export function CaseWorkbench({
     setCustomInstruction(
       `Execute option "${opt.label}" (${opt.cost_or_impact}). Address trade-off: ${opt.trade_off}`
     );
+    setRefineOpen(true);
   };
 
   const handleDraftFollowUp = (msg: EmailThreadItem) => {
@@ -358,6 +459,7 @@ export function CaseWorkbench({
         ? `Follow up on reply from ${msg.from_email}: ${nextHint}`
         : `Follow up on supplier reply from ${msg.from_email}`
     );
+    setRefineOpen(true);
     composerRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     setTimeout(() => {
       bodyTextareaRef.current?.focus();
@@ -371,6 +473,7 @@ export function CaseWorkbench({
         status: nextStatus,
         actor: actor.trim() || caseDetail.owner_name || undefined,
       });
+      setConfirmDismiss(false);
       await onRefreshCase(caseDetail.case_id);
       onNotify(
         "success",
@@ -394,6 +497,7 @@ export function CaseWorkbench({
         customInstruction.trim() || undefined,
         draftTo.trim() || undefined
       );
+      draftDirtyRef.current = false;
       setDraftTo(
         updated.draft_to ?? updated.supplier?.contact_email ?? draftTo
       );
@@ -421,6 +525,7 @@ export function CaseWorkbench({
         draft_body: draftBody,
         send_email: sendEmail,
       });
+      draftDirtyRef.current = false;
       await onRefreshCase(caseDetail.case_id);
       onNotify(
         "success",
@@ -440,17 +545,42 @@ export function CaseWorkbench({
 
   const isBusy =
     regenerating || submittingMode !== null || statusUpdating !== null;
+  const isClosedCase =
+    caseDetail.status === "resolved" || caseDetail.status === "dismissed";
 
   const evidenceCount = caseDetail.evidence?.length ?? 0;
 
+  const supplierLabel =
+    caseDetail.supplier?.name ||
+    caseDetail.supplier_name ||
+    caseDetail.supplier_id;
+  const metaParts: Array<{ text: string; mono: boolean; bold?: boolean }> = [];
+  if (caseDetail.material_id) {
+    metaParts.push({ text: caseDetail.material_id, mono: true });
+  }
+  if (supplierLabel) {
+    metaParts.push({ text: supplierLabel, mono: false });
+  }
+  if (caseDetail.po_number) {
+    metaParts.push({ text: `PO ${caseDetail.po_number}`, mono: true });
+  }
+  metaParts.push({
+    text:
+      caseDetail.impact_eur > 0
+        ? formatEur(caseDetail.impact_eur)
+        : caseDetail.impact_label || "—",
+    mono: true,
+    bold: true,
+  });
+
   return (
-    <main className="flex-1 min-w-0 overflow-y-auto bg-[#F8F9FA]">
-      <div className="mx-auto max-w-4xl p-6 space-y-5">
-        {/* Flat Header Strip */}
-        <header className="space-y-3 border-b border-[#E5E7EB] pb-5">
+    <main className="flex-1 min-w-0 overflow-y-auto bg-white">
+      <div className="mx-auto max-w-3xl space-y-6 p-6">
+        {/* Flat Decluttered Header */}
+        <header className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[#6B7280]">
-              <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wider text-[#111827]">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#6E6E73]">
+              <span className="inline-flex items-center gap-2 rounded bg-[#F5F5F7] px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-[#1D1D1F]">
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${severityDotClass(
                     caseDetail.severity
@@ -458,166 +588,121 @@ export function CaseWorkbench({
                 />
                 {caseDetail.severity}
               </span>
-              <span>·</span>
-              <span className="font-mono text-[#4B5563]">
-                {caseDetail.case_id}
-              </span>
-              <span>·</span>
-              <span className={`font-medium ${statusInfo.className}`}>
-                {statusInfo.label}
-              </span>
-              <span>·</span>
-              <span>Owner: {caseDetail.owner_name || "Unassigned"}</span>
+              {statusInfo && (
+                <span
+                  className={`rounded px-2 py-1 text-[11px] font-medium ${statusInfo.pillClass}`}
+                >
+                  {statusInfo.label}
+                </span>
+              )}
+              {caseDetail.owner_name && (
+                <span className="truncate text-[12px] text-[#6E6E73]">
+                  {caseDetail.owner_name}
+                </span>
+              )}
               {loading && (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#6B7280]" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5856D6]" />
               )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {caseDetail.status !== "resolved" && (
+            <div className="flex shrink-0 items-center gap-2">
+              {!isClosedCase && (
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={() => handleStatusUpdate("resolved")}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#D1D5DB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex items-center gap-2 whitespace-nowrap rounded-md bg-[#F5F5F7] px-3 py-2 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {statusUpdating === "resolved" && (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   )}
-                  Mark Resolved
+                  Resolve
                 </button>
               )}
 
               <button
                 type="button"
+                aria-pressed={evidenceOpen}
                 onClick={onToggleEvidence}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-2 whitespace-nowrap rounded-md px-3 py-2 text-xs font-medium transition-colors ${
                   evidenceOpen
-                    ? "border-[#111827] bg-[#111827] text-white"
-                    : "border-[#D1D5DB] bg-white text-[#111827] hover:bg-[#F3F4F6]"
+                    ? "bg-[#5856D6]/10 text-[#5856D6] hover:bg-[#5856D6]/15"
+                    : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#EAEAEF]"
                 }`}
               >
                 <FileText className="h-3.5 w-3.5" />
-                <span>Source Proof ({evidenceCount})</span>
+                <span>Proof ({evidenceCount})</span>
               </button>
             </div>
           </div>
 
-          <div>
-            <h1 className="text-lg font-semibold leading-snug text-[#111827]">
-              {caseDetail.title}
-            </h1>
-            <p className="mt-1.5 text-sm leading-relaxed text-[#4B5563] whitespace-pre-wrap">
-              {caseDetail.summary}
-            </p>
-          </div>
+          <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
+            {caseDetail.title}
+          </h1>
 
-          {/* Inline Hairline-Divided Key Facts Row */}
-          <div className="flex flex-wrap items-center divide-x divide-[#E5E7EB] pt-1 text-xs">
-            {caseDetail.material_id && (
-              <div className="pr-3.5 py-0.5">
-                <span className="text-[#6B7280]">Material </span>
-                <span className="font-mono font-medium text-[#111827]">
-                  {caseDetail.material_id}
+          <p className="whitespace-pre-wrap text-[14px] leading-relaxed text-[#6E6E73]">
+            {caseDetail.summary}
+          </p>
+
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[#1D1D1F]">
+            {metaParts.map((part, idx) => (
+              <React.Fragment key={`${part.text}-${idx}`}>
+                {idx > 0 && <span className="text-[#D2D2D7]">·</span>}
+                <span
+                  className={`${part.mono ? "font-mono" : "font-sans"} ${
+                    part.bold ? "font-semibold" : ""
+                  }`}
+                >
+                  {part.text}
                 </span>
-              </div>
-            )}
-            {(caseDetail.supplier?.name ||
-              caseDetail.supplier_name ||
-              caseDetail.supplier_id) && (
-              <div className="px-3.5 first:pl-0 py-0.5">
-                <span className="text-[#6B7280]">Supplier </span>
-                <span className="font-medium text-[#111827]">
-                  {caseDetail.supplier?.name ||
-                    caseDetail.supplier_name ||
-                    caseDetail.supplier_id}
-                </span>
-                {caseDetail.supplier?.preferred_language && (
-                  <span className="ml-1.5 font-mono text-[10px] uppercase text-[#6B7280]">
-                    ({caseDetail.supplier.preferred_language})
-                  </span>
-                )}
-              </div>
-            )}
-            {caseDetail.po_number && (
-              <div className="px-3.5 first:pl-0 py-0.5">
-                <span className="text-[#6B7280]">PO </span>
-                <span className="font-mono font-medium text-[#111827]">
-                  {caseDetail.po_number}
-                </span>
-              </div>
-            )}
-            <div className="pl-3.5 first:pl-0 py-0.5">
-              <span className="text-[#6B7280]">Impact </span>
-              <span className="font-mono font-semibold tabular-nums text-[#111827]">
-                {caseDetail.impact_eur > 0
-                  ? formatEur(caseDetail.impact_eur)
-                  : caseDetail.impact_label || "—"}
-              </span>
-              {caseDetail.impact_eur > 0 && caseDetail.impact_label && (
-                <span className="ml-1.5 text-[#6B7280]">
-                  ({caseDetail.impact_label})
-                </span>
-              )}
-            </div>
+              </React.Fragment>
+            ))}
           </div>
         </header>
 
-        {/* ERP vs Ground-Truth Cover Divergence Callout */}
+        {/* ERP vs Ground-Truth Cover Divergence */}
         {showCoverAlert && (
-          <section
-            className={`rounded-lg border px-4 py-3 ${
-              isNegativeDelta
-                ? "border-[#FECACA] bg-[#FEF2F2]"
-                : "border-[#E5E7EB] bg-white"
-            }`}
-          >
+          <section className="rounded-lg border border-black/[0.06] bg-[#F5F5F7]/70 px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#111827]">
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      isNegativeDelta ? "bg-[#DC2626]" : "bg-[#059669]"
-                    }`}
-                  />
-                  <span>ERP vs. Ground-Truth Cover Divergence</span>
-                </div>
-                <p className="mt-0.5 text-xs text-[#4B5563]">
-                  Reconciled physical dock &amp; supplier receipts differ from
-                  ERP book stock.
+                <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+                  Cover Divergence
+                </h2>
+                <p className="mt-1 text-xs text-[#6E6E73]">
+                  Physical receipts differ from ERP book stock.
                 </p>
               </div>
 
               <div className="flex items-center gap-4 font-mono tabular-nums">
                 <div>
-                  <div className="text-[10px] uppercase tracking-wider text-[#6B7280]">
-                    ERP Cover
+                  <div className="text-[10px] font-medium text-[#6E6E73]">
+                    ERP
                   </div>
-                  <div className="text-sm font-semibold text-[#4B5563]">
+                  <div className="text-[15px] font-semibold text-[#6E6E73]">
                     {formatNumber(caseDetail.days_of_cover_erp)}d
                   </div>
                 </div>
-                <ArrowRight className="h-3.5 w-3.5 text-[#6B7280]" />
+                <ArrowRight className="h-3.5 w-3.5 text-[#6E6E73]" />
                 <div>
-                  <div className="text-[10px] uppercase tracking-wider text-[#6B7280]">
-                    True Cover
+                  <div className="text-[10px] font-medium text-[#6E6E73]">
+                    True
                   </div>
                   <div
-                    className={`text-sm font-semibold ${
-                      isNegativeDelta ? "text-[#DC2626]" : "text-[#059669]"
+                    className={`text-[15px] font-semibold ${
+                      isNegativeDelta ? "text-[#D70015]" : "text-[#1D8348]"
                     }`}
                   >
                     {formatNumber(caseDetail.days_of_cover_true)}d
                   </div>
                 </div>
                 {coverDelta != null && (
-                  <div className="border-l border-[#E5E7EB] pl-4">
-                    <div className="text-[10px] uppercase tracking-wider text-[#6B7280]">
+                  <div className="border-l border-black/[0.08] pl-4">
+                    <div className="text-[10px] font-medium text-[#6E6E73]">
                       Delta
                     </div>
                     <div
-                      className={`text-sm font-semibold ${
-                        isNegativeDelta ? "text-[#DC2626]" : "text-[#059669]"
+                      className={`text-[15px] font-semibold ${
+                        isNegativeDelta ? "text-[#D70015]" : "text-[#1D8348]"
                       }`}
                     >
                       {coverDelta > 0 ? "+" : ""}
@@ -630,214 +715,253 @@ export function CaseWorkbench({
           </section>
         )}
 
-        {/* Decision & Options */}
-        {(caseDetail.recommended_action || orderedOptions.length > 0) && (
-          <section className="rounded-lg border border-[#E5E7EB] bg-white p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B7280]">
-                Decision &amp; Courses of Action
-              </h2>
-              <span className="text-[11px] text-[#6B7280]">
-                Select an option to guide the draft
-              </span>
-            </div>
+        {/* Courses of Action — Flat Hairline Section, No Outer Card */}
+        {orderedOptions.length > 0 && (
+          <section className="space-y-3 border-t border-black/[0.06] pt-6">
+            <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+              Courses of Action
+            </h2>
 
-            {caseDetail.recommended_action && (
-              <div className="border-l-2 border-[#111827] bg-[#F8F9FA] px-3.5 py-2.5 text-xs text-[#111827]">
-                <span className="font-semibold">Recommended: </span>
-                <span className="text-[#4B5563]">
-                  {caseDetail.recommended_action}
-                </span>
-              </div>
-            )}
-
-            {orderedOptions.length > 0 && (
-              <div className="divide-y divide-[#E5E7EB] overflow-hidden rounded-lg border border-[#E5E7EB]">
-                {orderedOptions.map((opt, idx) => {
-                  const chosen = selectedOptionId === opt.id;
-                  return (
-                    <button
-                      key={opt.id || idx}
-                      type="button"
-                      onClick={() => handleSelectOption(opt)}
-                      className={`w-full text-left px-4 py-3 transition-colors ${
-                        chosen
-                          ? "bg-[#F3F4F6]"
-                          : "bg-white hover:bg-[#F8F9FA]"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          <span
-                            className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                              chosen
-                                ? "border-[#111827] bg-[#111827] text-white"
-                                : "border-[#D1D5DB] bg-white"
-                            }`}
-                          >
-                            {chosen && <Check className="h-2.5 w-2.5" />}
+            <div
+              role="radiogroup"
+              aria-label="Courses of action"
+              className="divide-y divide-black/[0.06]"
+            >
+              {orderedOptions.map((opt, idx) => {
+                const chosen = selectedOptionId === opt.id;
+                return (
+                  <button
+                    key={opt.id || idx}
+                    type="button"
+                    role="radio"
+                    aria-checked={chosen}
+                    onClick={() => handleSelectOption(opt)}
+                    className={`w-full px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#5856D6]/40 ${
+                      chosen ? "bg-[#5856D6]/[0.06]" : "hover:bg-[#F5F5F7]/50"
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <span
+                        className={`mt-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                          chosen
+                            ? "border-[#5856D6] bg-[#5856D6] text-white"
+                            : "border-[#D2D2D7] bg-white"
+                        }`}
+                      >
+                        {chosen && <Check className="h-3 w-3" />}
+                      </span>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-display text-[14px] font-semibold text-[#1D1D1F]">
+                            {opt.label}
                           </span>
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={`text-xs ${
-                                  opt.recommended || chosen
-                                    ? "font-semibold text-[#111827]"
-                                    : "font-medium text-[#111827]"
-                                }`}
-                              >
-                                {opt.label}
-                              </span>
-                              {opt.recommended && (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#059669]">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" />
-                                  Recommended
-                                </span>
-                              )}
-                            </div>
-                            {opt.trade_off && (
-                              <p className="mt-0.5 text-xs text-[#6B7280]">
-                                {opt.trade_off}
-                              </p>
-                            )}
-                          </div>
+                          {opt.recommended && (
+                            <span className="inline-flex items-center rounded bg-[#34C759]/12 px-2 py-0.5 text-[10px] font-medium text-[#1D8348]">
+                              Recommended
+                            </span>
+                          )}
                         </div>
-
-                        <span className="shrink-0 font-mono text-xs font-medium tabular-nums text-[#111827]">
-                          {opt.cost_or_impact}
-                        </span>
+                        {opt.trade_off && (
+                          <p className="text-xs leading-relaxed text-[#6E6E73]">
+                            {opt.trade_off}
+                          </p>
+                        )}
+                        {opt.cost_or_impact && (
+                          <div className="font-mono text-[11px] font-medium text-[#1D1D1F]">
+                            {opt.cost_or_impact}
+                          </div>
+                        )}
                       </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </section>
         )}
 
-        {/* Inline Draft & 1-Click Approval Box */}
+        {/* Inline Draft & Approval — Flat Hairline Section */}
         <section
           ref={composerRef}
-          className="rounded-lg border border-[#E5E7EB] bg-white p-5 space-y-3.5"
+          className="space-y-4 border-t border-black/[0.06] pt-6"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B7280]">
-              Draft &amp; 1-Click Approval
+            <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+              Draft &amp; Approval
             </h2>
-            <span className="text-[11px] text-[#6B7280]">
-              {caseDetail.policy?.label
-                ? `${caseDetail.policy.label} · `
-                : ""}
-              <span className="font-medium text-[#111827]">
-                {isAutopilot ? "Autopilot Eligible" : "Requires Human Approval"}
+            <div className="flex items-center gap-3">
+              {!isClosedCase && (
+                <button
+                  type="button"
+                  onClick={() => setRefineOpen((prev) => !prev)}
+                  className="text-xs font-medium text-[#5856D6] hover:underline"
+                >
+                  {refineOpen ? "Hide instruction" : "Refine"}
+                </button>
+              )}
+              <span className="text-[11px] font-medium text-[#6E6E73]">
+                {isAutopilot ? "Autopilot" : "Human Approval"}
               </span>
-            </span>
+            </div>
           </div>
 
-          <input
-            type="text"
-            value={customInstruction}
-            onChange={(e) => setCustomInstruction(e.target.value)}
-            placeholder="Optional instruction to refine draft (tone, split delivery, contract clause)..."
-            aria-label="Draft instruction"
-            className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
-          />
+          {isClosedCase && (
+            <div className="rounded-lg border border-black/[0.06] bg-[#F5F5F7] px-4 py-3 text-xs text-[#6E6E73]">
+              This case is{" "}
+              <span className="font-semibold text-[#1D1D1F]">
+                {caseDetail.status}
+              </span>
+              . Composer actions are locked to prevent duplicate outreach.
+            </div>
+          )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {refineOpen && !isClosedCase && (
+            <input
+              type="text"
+              value={customInstruction}
+              onChange={(e) => setCustomInstruction(e.target.value)}
+              placeholder="Instruction to refine draft (then click Regenerate)..."
+              aria-label="Draft instruction"
+              className="w-full rounded-md border border-black/[0.04] bg-[#F5F5F7] px-3 py-2 text-[13px] text-[#1D1D1F] placeholder:text-[#6E6E73]/80 transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12"
+            />
+          )}
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-[11px] font-medium text-[#6B7280]">
-                Recipient (To)
+              <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
+                To
               </label>
               <input
                 type="text"
+                disabled={isClosedCase}
                 value={draftTo}
-                onChange={(e) => setDraftTo(e.target.value)}
+                onChange={(e) => {
+                  draftDirtyRef.current = true;
+                  setDraftTo(e.target.value);
+                }}
                 placeholder="recipient@supplier.example"
-                className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 font-mono text-xs text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+                className="w-full rounded-md border border-black/[0.04] bg-[#F5F5F7] px-3 py-2 font-mono text-xs text-[#1D1D1F] placeholder:text-[#6E6E73]/80 transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12 disabled:opacity-60"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#6B7280]">
+              <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
                 Approver
               </label>
               <input
                 type="text"
+                disabled={isClosedCase}
                 value={actor}
-                onChange={(e) => setActor(e.target.value)}
-                placeholder="Approver name"
-                className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+                onChange={(e) => {
+                  draftDirtyRef.current = true;
+                  setActor(e.target.value);
+                }}
+                placeholder="Approver"
+                className="w-full rounded-md border border-black/[0.04] bg-[#F5F5F7] px-3 py-2 text-[13px] text-[#1D1D1F] placeholder:text-[#6E6E73]/80 transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12 disabled:opacity-60"
               />
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block text-[11px] font-medium text-[#6B7280]">
+            <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
               Subject
             </label>
             <input
               type="text"
+              disabled={isClosedCase}
               value={draftSubject}
-              onChange={(e) => setDraftSubject(e.target.value)}
-              placeholder="Email subject line"
-              className="w-full rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+              onChange={(e) => {
+                draftDirtyRef.current = true;
+                setDraftSubject(e.target.value);
+              }}
+              placeholder="Subject"
+              className="w-full rounded-md border border-black/[0.04] bg-[#F5F5F7] px-3 py-2 text-[13px] text-[#1D1D1F] placeholder:text-[#6E6E73]/80 transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12 disabled:opacity-60"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-[11px] font-medium text-[#6B7280]">
-              Message Body
+            <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
+              Message
             </label>
             <textarea
               ref={bodyTextareaRef}
               rows={6}
+              disabled={isClosedCase}
               value={draftBody}
-              onChange={(e) => setDraftBody(e.target.value)}
-              placeholder="Compose or regenerate supplier communication..."
-              className="w-full rounded-md border border-[#D1D5DB] bg-white p-3 text-xs leading-relaxed text-[#111827] placeholder:text-[#6B7280] focus:border-[#111827] focus:outline-none"
+              onChange={(e) => {
+                draftDirtyRef.current = true;
+                setDraftBody(e.target.value);
+              }}
+              placeholder="Compose message..."
+              className="w-full rounded-lg border border-black/[0.04] bg-[#F5F5F7] p-3 text-[13px] leading-relaxed text-[#1D1D1F] placeholder:text-[#6E6E73]/80 transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12 disabled:opacity-60"
             />
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E7EB] pt-3">
-            <button
-              type="button"
-              disabled={isBusy || caseDetail.status === "dismissed"}
-              onClick={() => handleStatusUpdate("dismissed")}
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-[#6B7280] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {statusUpdating === "dismissed" && (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              )}
-              Dismiss
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            {confirmDismiss ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => handleStatusUpdate("dismissed")}
+                  className="inline-flex items-center gap-2 rounded-md bg-[#FF3B30]/12 px-3 py-2 text-xs font-semibold text-[#D70015] transition-colors hover:bg-[#FF3B30]/20 disabled:opacity-50"
+                >
+                  {statusUpdating === "dismissed" && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Confirm Dismiss
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => setConfirmDismiss(false)}
+                  className="rounded-md px-2 py-2 text-xs font-medium text-[#6E6E73] hover:text-[#1D1D1F]"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={isBusy || isClosedCase}
+                onClick={() => setConfirmDismiss(true)}
+                className="inline-flex items-center gap-2 rounded-md px-3 py-2 text-xs font-medium text-[#6E6E73] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Dismiss
+              </button>
+            )}
 
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={isBusy}
+                disabled={isBusy || isClosedCase}
                 onClick={handleRegenerateDraft}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs font-medium text-[#111827] transition-colors hover:bg-[#F3F4F6] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-2 rounded-md bg-[#F5F5F7] px-3 py-2 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:cursor-not-allowed disabled:opacity-45"
               >
-                {regenerating && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {regenerating && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
                 Regenerate
               </button>
 
               <button
                 type="button"
-                disabled={isBusy || !draftBody.trim()}
+                disabled={isBusy || isClosedCase || !draftBody.trim()}
                 onClick={() => handleApprove(false)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#D1D5DB] bg-white px-3 py-1.5 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-2 rounded-md bg-[#F5F5F7] px-3 py-2 text-xs font-medium text-[#6E6E73] transition-colors hover:bg-[#EAEAEF] hover:text-[#1D1D1F] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {submittingMode === "log" && (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 )}
-                Log Approval
+                Log
               </button>
 
               <button
                 type="button"
-                disabled={isBusy || !draftTo.trim() || !draftBody.trim()}
+                disabled={
+                  isBusy || isClosedCase || !draftTo.trim() || !draftBody.trim()
+                }
                 onClick={() => handleApprove(true)}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#111827] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1F2937] disabled:cursor-not-allowed disabled:opacity-45"
+                className="apple-pill-primary inline-flex items-center gap-2 px-4 py-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {submittingMode === "send" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -850,76 +974,74 @@ export function CaseWorkbench({
           </div>
         </section>
 
-        {/* Chronological Email Thread */}
-        <section className="rounded-lg border border-[#E5E7EB] bg-white overflow-hidden">
-          <div className="flex items-center justify-between border-b border-[#E5E7EB] px-5 py-3">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B7280]">
-              Email Thread
-            </h2>
-            <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
-              {sortedThreads.length}{" "}
-              {sortedThreads.length === 1 ? "message" : "messages"}
-            </span>
-          </div>
-
-          {sortedThreads.length === 0 ? (
-            <div className="px-5 py-8 text-center text-xs text-[#6B7280]">
-              No outbound or inbound messages logged yet.
+        {/* Chronological Thread — Flat Hairline Section */}
+        {sortedThreads.length > 0 && (
+          <section className="space-y-4 border-t border-black/[0.06] pt-6">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+                Thread
+              </h2>
+              <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                {sortedThreads.length}
+              </span>
             </div>
-          ) : (
-            <div className="divide-y divide-[#E5E7EB]">
+
+            <div className="divide-y divide-black/[0.06]">
               {sortedThreads.map((msg) => {
                 const isInbound =
                   (msg.direction || "").toLowerCase() === "inbound";
                 return (
-                  <article key={msg.id || msg.message_id} className="p-5">
+                  <article
+                    key={msg.id || msg.message_id}
+                    className="py-4 first:pt-0 last:pb-0"
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            isInbound ? "bg-[#2563EB]" : "bg-[#9CA3AF]"
+                          className={`h-2 w-2 rounded-full ${
+                            isInbound ? "bg-[#5856D6]" : "bg-[#AEAEB2]"
                           }`}
                         />
                         <span
-                          className={`font-medium ${
-                            isInbound ? "text-[#2563EB]" : "text-[#4B5563]"
+                          className={`font-semibold ${
+                            isInbound ? "text-[#5856D6]" : "text-[#6E6E73]"
                           }`}
                         >
-                          {isInbound ? "Inbound reply" : "Outbound"}
+                          {isInbound ? "Inbound" : "Outbound"}
                         </span>
-                        <span className="font-mono text-[11px] text-[#111827]">
+                        <span className="font-mono text-[11px] text-[#1D1D1F]">
                           {msg.from_email}
                         </span>
-                        <span className="text-[#6B7280]">→</span>
-                        <span className="font-mono text-[11px] text-[#6B7280]">
+                        <span className="text-[#6E6E73]">→</span>
+                        <span className="font-mono text-[11px] text-[#6E6E73]">
                           {msg.to_email}
                         </span>
                       </div>
 
                       <div className="flex items-center gap-3">
-                        <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
+                        <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
                           {formatTimeAgo(msg.timestamp)}
                         </span>
                         {isInbound && (
                           <button
                             type="button"
                             onClick={() => handleDraftFollowUp(msg)}
-                            className="inline-flex items-center gap-1 rounded-md border border-[#D1D5DB] bg-white px-2 py-1 text-[11px] font-medium text-[#111827] transition-colors hover:bg-[#F3F4F6]"
+                            className="inline-flex items-center gap-1 rounded-md bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF]"
                           >
-                            <Reply className="h-3 w-3 text-[#6B7280]" />
-                            Draft follow-up
+                            <Reply className="h-3 w-3 text-[#6E6E73]" />
+                            Reply
                           </button>
                         )}
                       </div>
                     </div>
 
                     {msg.subject && (
-                      <div className="mt-2 text-xs font-semibold text-[#111827]">
+                      <div className="mt-2 font-display text-[13px] font-semibold text-[#1D1D1F]">
                         {msg.subject}
                       </div>
                     )}
 
-                    <div className="mt-2 text-xs leading-relaxed text-[#4B5563] whitespace-pre-wrap">
+                    <div className="mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-[#6E6E73]">
                       {msg.body}
                     </div>
 
@@ -930,68 +1052,62 @@ export function CaseWorkbench({
                 );
               })}
             </div>
-          )}
-        </section>
+          </section>
+        )}
 
-        {/* Collapsed-by-default Audit Log */}
-        <section className="rounded-lg border border-[#E5E7EB] bg-white overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setAuditOpen((prev) => !prev)}
-            className="flex w-full items-center justify-between px-5 py-3 text-left transition-colors hover:bg-[#F8F9FA]"
-          >
-            <div className="flex items-center gap-2 text-xs font-medium text-[#4B5563]">
-              {auditOpen ? (
-                <ChevronDown className="h-3.5 w-3.5 text-[#6B7280]" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 text-[#6B7280]" />
-              )}
-              <span>
-                {auditOpen ? "Hide audit log" : "Show audit log"}
+        {/* Audit Log — Flat Hairline Section */}
+        {sortedAudit.length > 0 && (
+          <section className="border-t border-black/[0.06] pt-4">
+            <button
+              type="button"
+              onClick={() => setAuditOpen((prev) => !prev)}
+              className="flex w-full items-center justify-between py-2 text-left transition-colors hover:text-[#1D1D1F]"
+            >
+              <div className="flex items-center gap-2 font-display text-[13px] font-medium text-[#6E6E73]">
+                {auditOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-[#6E6E73]" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-[#6E6E73]" />
+                )}
+                <span>Audit Log</span>
+              </div>
+              <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                {sortedAudit.length}
               </span>
-            </div>
-            <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
-              {sortedAudit.length}
-            </span>
-          </button>
+            </button>
 
-          {auditOpen && (
-            <div className="border-t border-[#E5E7EB] divide-y divide-[#E5E7EB]">
-              {sortedAudit.length === 0 ? (
-                <div className="px-5 py-4 text-xs text-[#6B7280]">
-                  No audit entries recorded yet.
-                </div>
-              ) : (
-                sortedAudit.map((entry) => (
+            {auditOpen && (
+              <div className="mt-2 divide-y divide-black/[0.06]">
+                {sortedAudit.map((entry) => (
                   <div
                     key={entry.id}
-                    className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 px-5 py-3 text-xs"
+                    className="flex flex-col justify-between gap-2 py-3 text-xs sm:flex-row sm:items-start"
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-[#111827]">
+                        <span className="font-medium text-[#1D1D1F]">
                           {entry.actor}
                         </span>
-                        <span className="font-mono text-[11px] text-[#6B7280]">
+                        <span className="font-mono text-[11px] text-[#6E6E73]">
                           {entry.action}
                         </span>
                       </div>
                       {entry.details &&
                         Object.keys(entry.details).length > 0 && (
-                          <pre className="overflow-x-auto font-mono text-[11px] text-[#6B7280] whitespace-pre-wrap">
+                          <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-[11px] text-[#6E6E73]">
                             {JSON.stringify(entry.details)}
                           </pre>
                         )}
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#6B7280]">
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#6E6E73]">
                       {formatTimeAgo(entry.timestamp)}
                     </span>
                   </div>
-                ))
-              )}
-            </div>
-          )}
-        </section>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
       </div>
     </main>
   );

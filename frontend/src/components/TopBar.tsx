@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import type { DashboardData, WorkspaceConfig } from "@/lib/types";
 
-export type ActiveTab = "inbox" | "brief" | "policies";
+export type ActiveTab = "inbox" | "agents" | "brief" | "policies";
 
 interface TopBarProps {
   activeTab: ActiveTab;
@@ -29,7 +29,8 @@ interface TopBarProps {
 
 const TABS: Array<{ id: ActiveTab; label: string }> = [
   { id: "inbox", label: "Inbox" },
-  { id: "brief", label: "1-Page Brief" },
+  { id: "agents", label: "Agents" },
+  { id: "brief", label: "Brief" },
   { id: "policies", label: "Policies" },
 ];
 
@@ -37,7 +38,6 @@ export function TopBar({
   activeTab,
   onTabChange,
   dashboard,
-  workspace,
   sseConnected,
   busyAction,
   onSync,
@@ -69,66 +69,77 @@ export function TopBar({
   }, [menuOpen]);
 
   return (
-    <header className="sticky top-0 z-30 h-[52px] shrink-0 border-b border-[#E5E7EB] bg-white px-4">
-      <div className="flex h-full items-center justify-between gap-4">
-        {/* Left: Brand mark + Workspace + Underline Tabs */}
-        <div className="flex h-full items-center gap-6 min-w-0">
-          <div className="flex items-center gap-2 shrink-0">
+    <header className="sticky top-0 z-30 h-14 shrink-0 border-b border-black/[0.06] bg-white/80 px-6 backdrop-blur-2xl backdrop-saturate-[180%]">
+      <div className="mx-auto flex h-full max-w-[1440px] items-center justify-between gap-4">
+        {/* Left: Brand mark + Apple Display Title */}
+        <div className="flex shrink-0 items-center gap-3">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#5856D6] text-white shadow-[0_1px_2px_rgba(88,86,214,0.28)]">
             <svg
               viewBox="0 0 20 20"
-              className="h-4 w-4 text-[#111827] shrink-0"
+              className="h-3.5 w-3.5"
               fill="none"
               stroke="currentColor"
-              strokeWidth="2"
+              strokeWidth="2.1"
               strokeLinecap="round"
               strokeLinejoin="round"
               aria-hidden="true"
             >
               <path d="M2 10h3.5l2-5.5 3.5 11 2-5.5H18" />
             </svg>
-            <span className="text-[15px] font-semibold tracking-tight text-[#111827]">
-              Takt
-            </span>
-            <span className="hidden sm:inline truncate max-w-[200px] text-xs text-[#6B7280]">
-              / {workspace?.company_name || "Supply Ground Truth"}
-            </span>
           </div>
-
-          <nav aria-label="Primary views" className="flex h-full items-center gap-5">
-            {TABS.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => onTabChange(tab.id)}
-                  className={`relative flex h-full items-center gap-1.5 border-b-2 text-xs font-medium transition-colors whitespace-nowrap ${
-                    active
-                      ? "border-[#111827] text-[#111827]"
-                      : "border-transparent text-[#6B7280] hover:text-[#111827]"
-                  }`}
-                >
-                  <span>{tab.label}</span>
-                  {tab.id === "inbox" && dashboard && dashboard.total_cases > 0 && (
-                    <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
-                      {dashboard.total_cases}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+          <span className="font-display text-[16px] font-semibold tracking-[-0.025em] text-[#1D1D1F]">
+            Takt
+          </span>
         </div>
 
-        {/* Right: Max 3 controls (⌘K, ⋯ Workspace Menu, Run Autopilot) */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Center: Segmented Control */}
+        <nav
+          aria-label="Primary views"
+          role="tablist"
+          className="flex items-center rounded-lg bg-black/[0.045] p-1"
+        >
+          {TABS.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onTabChange(tab.id)}
+                className={`inline-flex items-center gap-2 rounded-md px-3 py-1 text-[13px] font-medium transition-all duration-200 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35 ${
+                  active
+                    ? "bg-white font-semibold text-[#5856D6] shadow-[0_1px_3px_rgba(0,0,0,0.08),0_1px_1px_rgba(0,0,0,0.04)]"
+                    : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                }`}
+              >
+                <span>{tab.label}</span>
+                {tab.id === "inbox" && dashboard && dashboard.total_cases > 0 && (
+                  <span
+                    className={`rounded px-2 py-0.5 font-mono text-[10px] tabular-nums leading-none ${
+                      active
+                        ? "bg-[#5856D6]/10 text-[#5856D6]"
+                        : "bg-black/[0.06] text-[#6E6E73]"
+                    }`}
+                  >
+                    {dashboard.total_cases}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Right: Compact ⌘K button, Workspace Popover Menu, Autopilot CTA */}
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             onClick={onOpenSearch}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#D1D5DB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827]"
+            aria-label="Search clauses (Command K)"
+            className="inline-flex h-8 items-center gap-2 rounded-md bg-black/[0.045] px-3 text-[12px] font-medium text-[#6E6E73] transition-colors hover:bg-black/[0.08] hover:text-[#1D1D1F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35"
           >
-            <Search className="h-3.5 w-3.5 text-[#6B7280]" />
-            <span className="font-mono text-[11px]">⌘K</span>
+            <Search className="h-3.5 w-3.5 text-[#6E6E73]" />
+            <kbd className="font-mono text-[11px] text-[#6E6E73]">⌘K</kbd>
           </button>
 
           <div ref={menuRef} className="relative">
@@ -137,34 +148,34 @@ export function TopBar({
               onClick={() => setMenuOpen((prev) => !prev)}
               aria-label="Workspace actions menu"
               aria-expanded={menuOpen}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#D1D5DB] bg-white text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111827]"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-black/[0.045] text-[#6E6E73] transition-colors hover:bg-black/[0.08] hover:text-[#1D1D1F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35"
             >
               {busyAction === "sync" || busyAction === "poll" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#111827]" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5856D6]" />
               ) : (
                 <MoreHorizontal className="h-4 w-4" />
               )}
             </button>
 
             {menuOpen && (
-              <div className="absolute right-0 mt-1.5 w-60 overflow-hidden rounded-lg border border-[#E5E7EB] bg-white shadow-lg z-40">
-                <div className="flex items-center justify-between border-b border-[#E5E7EB] bg-[#F8F9FA] px-3 py-2">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#4B5563]">
+              <div className="animate-apple-scale absolute right-0 z-40 mt-2 w-60 overflow-hidden rounded-lg border border-black/[0.08] bg-white/95 p-2 shadow-[0_16px_48px_rgba(0,0,0,0.12)] backdrop-blur-2xl">
+                <div className="flex items-center justify-between rounded-md bg-[#F5F5F7] px-3 py-2">
+                  <span className="inline-flex items-center gap-2 text-[11px] font-medium text-[#1D1D1F]">
                     <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        sseConnected ? "bg-[#059669]" : "bg-[#D97706]"
+                      className={`h-2 w-2 rounded-full ${
+                        sseConnected ? "bg-[#34C759]" : "bg-[#FF9500]"
                       }`}
                     />
-                    {sseConnected ? "Connected" : "Reconnecting"}
+                    {sseConnected ? "Live Sync" : "Reconnecting"}
                   </span>
                   {dashboard?.as_of_date && (
-                    <span className="font-mono text-[10px] tabular-nums text-[#6B7280]">
+                    <span className="font-mono text-[10px] tabular-nums text-[#6E6E73]">
                       {dashboard.as_of_date}
                     </span>
                   )}
                 </div>
 
-                <div className="py-1">
+                <div className="mt-1 space-y-1">
                   <button
                     type="button"
                     disabled={isBusy}
@@ -172,10 +183,10 @@ export function TopBar({
                       setMenuOpen(false);
                       onSync();
                     }}
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-[#111827] transition-colors hover:bg-[#F3F4F6] disabled:cursor-not-allowed disabled:opacity-50"
+                    className="group flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[13px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#5856D6] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <RefreshCw
-                      className={`h-3.5 w-3.5 text-[#6B7280] ${
+                      className={`h-3.5 w-3.5 text-[#6E6E73] group-hover:text-white ${
                         busyAction === "sync" ? "animate-spin" : ""
                       }`}
                     />
@@ -189,13 +200,13 @@ export function TopBar({
                       setMenuOpen(false);
                       onPollMail();
                     }}
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-[#111827] transition-colors hover:bg-[#F3F4F6] disabled:cursor-not-allowed disabled:opacity-50"
+                    className="group flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[13px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#5856D6] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <Mail className="h-3.5 w-3.5 text-[#6B7280]" />
+                    <Mail className="h-3.5 w-3.5 text-[#6E6E73] group-hover:text-white" />
                     <span>Check Inbox</span>
                   </button>
 
-                  <div className="my-1 border-t border-[#E5E7EB]" />
+                  <div className="my-1 border-t border-black/[0.06]" />
 
                   <button
                     type="button"
@@ -203,9 +214,9 @@ export function TopBar({
                       setMenuOpen(false);
                       onOpenOnboard();
                     }}
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-[#111827] transition-colors hover:bg-[#F3F4F6]"
+                    className="group flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[13px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#5856D6] hover:text-white"
                   >
-                    <PlugZap className="h-3.5 w-3.5 text-[#6B7280]" />
+                    <PlugZap className="h-3.5 w-3.5 text-[#6E6E73] group-hover:text-white" />
                     <span>Connect Plant</span>
                   </button>
                 </div>
@@ -217,12 +228,12 @@ export function TopBar({
             type="button"
             onClick={onRunAutopilot}
             disabled={isBusy}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#111827] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1F2937] disabled:cursor-not-allowed disabled:opacity-50"
+            className="apple-pill-primary inline-flex h-8 items-center gap-2 px-4 text-[13px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/40 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {busyAction === "autopilot" && (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             )}
-            <span>Run Autopilot</span>
+            <span>Autopilot</span>
           </button>
         </div>
       </div>

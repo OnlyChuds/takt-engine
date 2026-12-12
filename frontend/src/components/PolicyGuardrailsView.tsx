@@ -2,11 +2,11 @@
 
 import React, { useEffect, useState } from "react";
 import { Check, Loader2 } from "lucide-react";
-import { formatTimeAgo } from "@/lib/api";
 import type { PolicyItem } from "@/lib/types";
 
 interface PolicyGuardrailsViewProps {
   policies: PolicyItem[];
+  loading?: boolean;
   onUpdatePolicy: (
     policyKey: string,
     patch: { autonomy_mode?: string; threshold_eur?: number; enabled?: boolean }
@@ -68,70 +68,67 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
 
   return (
     <div
-      className={`p-5 transition-opacity ${
-        isEnabled ? "opacity-100" : "opacity-60"
+      className={`px-6 py-4 transition-opacity ${
+        isEnabled ? "opacity-100" : "opacity-55"
       }`}
     >
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        {/* Left: Policy Title & Concise Description */}
+      <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+        {/* Left: Apple Display Title & Description */}
         <div className="max-w-xl space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-semibold text-[#111827]">
+          <div className="flex flex-wrap items-center gap-3">
+            <h3 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
               {policy.label}
             </h3>
             {savedFlash && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#059669]">
+              <span className="inline-flex items-center gap-1 rounded bg-[#34C759]/12 px-2 py-0.5 text-[11px] font-medium text-[#1D8348]">
                 <Check className="h-3 w-3" />
                 Saved
               </span>
             )}
           </div>
-          <p className="text-xs leading-relaxed text-[#4B5563]">
+          <p className="text-[13px] leading-relaxed text-[#6E6E73]">
             {policy.description}
           </p>
-          {policy.updated_at && (
-            <div className="font-mono text-[10px] text-[#6B7280]">
-              Updated {formatTimeAgo(policy.updated_at)}
-            </div>
-          )}
         </div>
 
-        {/* Right: Segmented Mode Switch + EUR Threshold + Neutral Toggle */}
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
+        {/* Right: Segmented Control + EUR Threshold + iOS Switch */}
+        <div className="flex shrink-0 flex-wrap items-center gap-3">
           <div
             role="group"
             aria-label={`Autonomy mode for ${policy.label}`}
-            className="inline-flex rounded-md border border-[#E5E7EB] bg-[#F3F4F6] p-0.5"
+            className="inline-flex rounded-lg bg-black/[0.055] p-1"
           >
             <button
               type="button"
-              disabled={saving}
+              aria-pressed={policy.autonomy_mode === "auto_act"}
+              disabled={saving || !isEnabled}
               onClick={() => applyPatch({ autonomy_mode: "auto_act" })}
-              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`rounded-md px-3 py-1 text-[12px] font-medium transition-all disabled:cursor-not-allowed ${
                 policy.autonomy_mode === "auto_act"
-                  ? "bg-[#111827] text-white"
-                  : "text-[#4B5563] hover:text-[#111827]"
+                  ? "bg-white font-semibold text-[#5856D6] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                  : "text-[#424245] hover:text-[#1D1D1F]"
               }`}
             >
               Auto-Act
             </button>
             <button
               type="button"
-              disabled={saving}
+              aria-pressed={policy.autonomy_mode !== "auto_act"}
+              disabled={saving || !isEnabled}
               onClick={() => applyPatch({ autonomy_mode: "human_approve" })}
-              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`rounded-md px-3 py-1 text-[12px] font-medium transition-all disabled:cursor-not-allowed ${
                 policy.autonomy_mode === "human_approve"
-                  ? "bg-[#111827] text-white"
-                  : "text-[#4B5563] hover:text-[#111827]"
+                  ? "bg-white font-semibold text-[#5856D6] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                  : "text-[#424245] hover:text-[#1D1D1F]"
               }`}
             >
               Require Approval
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <div className="relative">
-              <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 font-mono text-xs text-[#6B7280]">
+              <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs text-[#6E6E73]">
                 €
               </span>
               <input
@@ -140,6 +137,7 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
                 type="number"
                 min={0}
                 step={100}
+                disabled={saving || !isEnabled}
                 value={thresholdInput}
                 onChange={(e) => setThresholdInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -148,21 +146,16 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
                     void handleSaveThreshold();
                   }
                 }}
-                onBlur={() => {
-                  if (isDirty && !saving) {
-                    void handleSaveThreshold();
-                  }
-                }}
-                className="w-28 rounded-md border border-[#D1D5DB] bg-white py-1.5 pl-6 pr-2 font-mono text-xs tabular-nums text-[#111827] focus:border-[#111827] focus:outline-none"
+                className="w-28 rounded-md border border-black/[0.08] bg-[#F5F5F7] py-2 pl-8 pr-3 font-mono text-xs tabular-nums text-[#1D1D1F] transition-all focus:border-[#5856D6] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#5856D6]/12 disabled:cursor-not-allowed"
               />
             </div>
 
-            {isDirty && (
+            {isDirty && isEnabled && (
               <button
                 type="button"
                 disabled={saving}
                 onClick={() => void handleSaveThreshold()}
-                className="inline-flex items-center gap-1 rounded-md border border-[#D1D5DB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6] disabled:opacity-50"
+                className="apple-pill-primary inline-flex items-center gap-1 px-3 py-2 text-xs font-medium disabled:opacity-50"
               >
                 {saving && <Loader2 className="h-3 w-3 animate-spin" />}
                 Save
@@ -177,13 +170,13 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
             aria-label={`Toggle ${policy.label}`}
             disabled={saving}
             onClick={() => applyPatch({ enabled: !isEnabled })}
-            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-[#111827]/20 disabled:cursor-not-allowed disabled:opacity-50 ${
-              isEnabled ? "bg-[#111827]" : "bg-[#D1D5DB]"
+            className={`relative inline-flex h-[26px] w-[44px] shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 focus:outline-none focus:ring-4 focus:ring-[#34C759]/20 disabled:cursor-not-allowed disabled:opacity-50 ${
+              isEnabled ? "bg-[#34C759]" : "bg-[#E5E5EA]"
             }`}
           >
             <span
-              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                isEnabled ? "translate-x-[18px]" : "translate-x-[3px]"
+              className={`inline-block h-[22px] w-[22px] transform rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.22)] transition-transform duration-200 ${
+                isEnabled ? "translate-x-[20px]" : "translate-x-[2px]"
               }`}
             />
           </button>
@@ -191,7 +184,7 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
       </div>
 
       {error && (
-        <div className="mt-3 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#DC2626]">
+        <div className="mt-3 rounded-lg border border-black/[0.06] bg-[#F5F5F7] px-4 py-2 text-xs text-[#D70015]">
           {error}
         </div>
       )}
@@ -201,27 +194,35 @@ function PolicyRow({ policy, onUpdatePolicy }: PolicyRowProps) {
 
 export function PolicyGuardrailsView({
   policies,
+  loading = false,
   onUpdatePolicy,
 }: PolicyGuardrailsViewProps) {
   return (
-    <div className="mx-auto max-w-5xl p-6 space-y-5">
-      <header className="space-y-1">
-        <h1 className="text-lg font-semibold text-[#111827]">
+    <div className="mx-auto max-w-5xl space-y-6 px-6 py-6">
+      <header className="space-y-1 px-1">
+        <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
           Autonomy Policies
         </h1>
-        <p className="text-xs leading-relaxed text-[#4B5563]">
-          Configure per-category execution rules and EUR escalation caps. Cases
-          at or below the threshold in Auto-Act mode dispatch automatically;
-          all other cases pause in the Inbox for human approval.
+        <p className="text-[14px] text-[#6E6E73]">
+          Set execution rules and EUR escalation thresholds per category.
         </p>
       </header>
 
-      {policies.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-[#D1D5DB] bg-white p-8 text-center text-xs text-[#6B7280]">
-          No autonomy policies configured in this workspace yet.
+      {loading && policies.length === 0 ? (
+        <div className="apple-card divide-y divide-black/[0.06] overflow-hidden">
+          {Array.from({ length: 4 }).map((_, idx) => (
+            <div key={idx} className="animate-pulse space-y-2 px-6 py-4">
+              <div className="h-4 w-48 rounded bg-[#F5F5F7]" />
+              <div className="h-3 w-80 max-w-full rounded bg-[#F5F5F7]" />
+            </div>
+          ))}
+        </div>
+      ) : policies.length === 0 ? (
+        <div className="apple-card p-10 text-center text-[13px] text-[#6E6E73]">
+          No autonomy policies configured yet.
         </div>
       ) : (
-        <div className="divide-y divide-[#E5E7EB] overflow-hidden rounded-lg border border-[#E5E7EB] bg-white">
+        <div className="apple-card divide-y divide-black/[0.06] overflow-hidden">
           {policies.map((policy) => (
             <PolicyRow
               key={policy.policy_key}
