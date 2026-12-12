@@ -1123,7 +1123,7 @@ def _detect_line_stop_risk(
             f"Please confirm within 4 hours:\n"
             f"1. Exact shipment readiness and dispatch schedule for open PO(s) {', '.join(p['po_number'] for p in mat_open_pos[:3]) or 'pending'}.\n"
             + (f"2. Availability under contractual rush clause ({rush_clause}).\n\n" if rush_clause else "2. Expedited / air-freight pull-forward options to protect line continuity.\n\n")
-            + f"Best regards,\n{owner_name}"
+            + f"Best regards,\nProcurement Operations"
         )
 
         cases.append(
@@ -1410,7 +1410,7 @@ def _detect_line_stop_risk(
                     f"Regarding your notice ({doc['source_file']}) extending lead time for {mat0 or ', '.join(raw_affected)} "
                     f"from {old_lt} to {new_lt} days effective {eff_str}, please confirm that all existing open POs retain their promised dates "
                     f"and advise available pre-holiday buffer capacity for Q1 orders.\n\n"
-                    f"Best regards,\n{owner_name}"
+                    f"Best regards,\nProcurement Operations"
                 ),
             }
         )
@@ -1563,7 +1563,7 @@ def _detect_execution_gap(
                     f"We have not yet received your written Order Confirmation for PO {po_no} (ordered {order_d}, "
                     f"materials: {mats}, requested delivery {nearest_req or 'per PO'}).\n\n"
                     f"Please reply with your signed Order Confirmation, confirmed ex-works/ETD date, and Incoterms within 24 hours.\n\n"
-                    f"Best regards,\n{owner_name}"
+                    f"Best regards,\nProcurement Operations"
                 ),
             }
         )
@@ -1765,7 +1765,7 @@ def _detect_execution_gap(
                     f"Dear {sup_contact},\n\n"
                     f"Our open order book shows {len(slipped)} PO line(s) ({po_nums}) promised up to {max_slip} days after our requested dates.\n"
                     f"Please provide a line-by-line recovery plan or partial dispatch proposal within 24 hours.\n\n"
-                    f"Best regards,\n{owner_name}"
+                    f"Best regards,\nProcurement Operations"
                 ),
             }
         )
@@ -1866,7 +1866,7 @@ def _detect_execution_gap(
                     f"Per our supply agreement ({ct.get('contract_no') or ''}), your seasonal/holiday shutdown schedule notice was due on {dl_date} "
                     f"and has not yet been received.\n\n"
                     f"Please send your exact factory shutdown dates, last pre-holiday vessel/cut-off dates, and restart schedule immediately.\n\n"
-                    f"Best regards,\n{owner_name}"
+                    f"Best regards,\nProcurement Operations"
                 ),
             }
         )
@@ -2425,7 +2425,7 @@ def _detect_commercial_leakage(
                         f"Dear {sup_contact},\n\n"
                         f"We reject your price notice ({pu['doc']['source_file']}) proposing new prices effective {pu['effective_date']}, "
                         f"as it fails to satisfy {ct.get('contract_no') or 'our contract'} ({ct.get('price_change_rule') or 'pricing terms'}).\n\n"
-                        f"Sincerely,\n{owner_name}"
+                        f"Sincerely,\nProcurement Operations"
                     ),
                 }
             )
@@ -2625,7 +2625,7 @@ def _detect_commercial_leakage(
                     )
                     + f"Under our contract ({ct.get('price_change_rule') or 'pricing terms'}), these increases were not validly executed. "
                     f"Please issue a credit note for {money_lbl} and confirm immediate reversion of open POs to contracted pricing.\n\n"
-                    f"Sincerely,\n{owner_name}"
+                    f"Sincerely,\nProcurement Operations"
                 ),
             }
         )
@@ -2711,7 +2711,7 @@ def _detect_commercial_leakage(
                     f"below is the verified summary of {ld['count']} late deliveries over the past {ld['window_months']} months "
                     f"(average delay +{ld['avg_delay']:.1f} days, max +{ld['max_delay']} days).\n\n"
                     f"Total claimable liquidated damages amount to {money_lbl}. Please confirm credit-note issuance or invoice offset within 10 business days.\n\n"
-                    f"Sincerely,\n{owner_name}"
+                    f"Sincerely,\nProcurement Operations"
                 ),
             }
         )
@@ -2797,8 +2797,8 @@ def _detect_commercial_leakage(
                 if not isinstance(xref, dict):
                     xref = {}
                 sup_aliases = {mat_id.lower()}
-                for sp_code, acme_code in xref.items():
-                    if str(acme_code).strip().lower() == mat_id.lower():
+                for sp_code, buyer_code in xref.items():
+                    if str(buyer_code).strip().lower() == mat_id.lower():
                         sup_aliases.add(str(sp_code).strip().lower())
 
                 tier_offers: list[tuple[float, bool, float, str, str]] = []  # (share_pct, is_open_ended, unit_eur, native_lbl, src)
@@ -2884,7 +2884,7 @@ def _detect_commercial_leakage(
             gates: list[str] = []
             for sp in supplier_profiles:
                 if sp["qual_status"] != "qualified":
-                    gates.append(f"{sp['name']} requires valid PP-07 release before award increase")
+                    gates.append(f"{sp['name']} requires valid conditional-qualification release before award increase")
                 if sp["stale_rev_note"]:
                     gates.append(sp["stale_rev_note"])
 
@@ -2918,7 +2918,7 @@ def _detect_commercial_leakage(
                 impact_lbl = f"€{savings_eur:,.0f}/yr savings (€{cur_spend_eur:,.0f} spend)"
                 title_str = f"2027 Sourcing Award Arbitrage: {mat_id} ({primary_opt['name']} {opt_primary_share:.0f}% saves €{savings_eur:,.0f}/yr)"
             else:
-                impact_eur = round(cur_spend_eur, 2)
+                impact_eur = savings_eur
                 impact_lbl = f"€{cur_spend_eur:,.0f}/yr competitive award ({ann_vol:,.0f} pcs)"
                 title_str = f"2027 Dual-Source Award Round: {mat_id} (€{cur_spend_eur:,.0f}/yr)"
 
@@ -3092,12 +3092,17 @@ def _detect_erp_governance(
                     "draft_to": plant_email or it_email,
                     "draft_subject": f"Written SAP Stock Correction Request: GR {gr_no} ({mat}) — {qty_rec:,.0f} vs {eff_label} pcs",
                     "draft_body": (
-                        f"Hi {it_name},\n\n"
-                        f"Per audit governance, please find written authorization to adjust SAP Goods Receipt {gr_no} (PO {gr.get('po_number')}, {mat}):\n"
-                        f"- SAP posted quantity: {qty_rec:,.0f} pcs\n"
+                        f"Hi {plant_name if plant_email else it_name},\n\n"
+                        + (
+                            f"Per audit governance, please provide written authorization for {it_name} to adjust SAP Goods Receipt {gr_no} (PO {gr.get('po_number')}, {mat}):\n"
+                            if plant_email
+                            else f"Per audit governance, SAP Goods Receipt {gr_no} (PO {gr.get('po_number')}, {mat}) requires written authorization to adjust:\n"
+                        )
+                        + f"- SAP posted quantity: {qty_rec:,.0f} pcs\n"
                         f"- Verified signed delivery note ({doc['source_file']}): {eff_label} pcs\n"
                         f"- Correction required: -{delta:,.0f} pcs (€{impact_eur:,.0f})\n\n"
-                        f"Approved by: {plant_name}\n"
+                        f"Approval required from: {plant_name}\n\n"
+                        f"Best regards,\nTakt Procurement Operations"
                     ),
                 }
             )
@@ -3186,11 +3191,16 @@ def _detect_erp_governance(
                 "draft_to": qual_email or it_email,
                 "draft_subject": f"URGENT QM Block Request: Failed-AQL Batch {gr_no} ({mat}, {b_qty:,.0f} pcs)",
                 "draft_body": (
-                    f"Hi {it_name},\n\n"
+                    f"Hi {qual_name if qual_email else it_name},\n\n"
                     f"Batch {gr_no} ({b_qty:,.0f} pcs of {mat}, €{impact_eur:,.0f}) failed AQL per {doc['source_file']}, "
                     f"but currently sits as unrestricted stock in SAP.\n\n"
-                    f"Please execute movement type 344/322 to block this lot immediately and notify Quality ({qual_name}) upon posting.\n\n"
-                    f"Approved by: {qual_name}"
+                    + (
+                        f"Please review and authorize IT/SAP ({it_name}) to execute movement type 344/322 to block this lot immediately.\n\n"
+                        if qual_email
+                        else f"Please execute movement type 344/322 to block this lot immediately upon authorization from Quality ({qual_name}).\n\n"
+                    )
+                    + f"Approval required from: {qual_name}\n\n"
+                    f"Best regards,\nTakt Procurement Operations"
                 ),
             }
         )
@@ -3615,11 +3625,11 @@ def _detect_erp_governance(
                         "draft_subject": f"ECN Notice {ecn_id}: {mat_id} Drawing Revision {old_rev} -> {new_rev} (Effective {eff_date_str})",
                         "draft_body": (
                             f"Dear {sup_contact},\n\n"
-                            f"Acme Engineering issued {ecn_id} moving {mat_id} from Rev. {old_rev or '?'} to Rev. {new_rev} effective {eff_date_str} ({reason_txt}). "
+                            f"Engineering issued {ecn_id} moving {mat_id} from Rev. {old_rev or '?'} to Rev. {new_rev} effective {eff_date_str} ({reason_txt}). "
                             f"{disp_txt}\n\n"
                             + (f"Note: your recent document ({stale_old_source}) still references Rev. {old_rev}. " if stale_old_source else "")
                             + f"Please confirm Rev. {new_rev} receipt in writing, advise any tooling/lead-time or unit-price impact, and confirm cutover readiness before new POs issue.\n\n"
-                            f"Best regards,\n{owner_name}"
+                            f"Best regards,\nProcurement Operations"
                         ),
                     }
                 )

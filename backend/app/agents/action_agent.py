@@ -37,6 +37,160 @@ LANGUAGE_NAMES: dict[str, str] = {
 
 _REF_TAG_RE = re.compile(r"\[Ref:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _TOKEN_RE = re.compile(r"\b([A-Z0-9-]{6,16})\b", flags=re.IGNORECASE)
+_SEPARATOR_LINE_RE = re.compile(r"^\s*[-_=*]{3,}\s*$")
+_SIGN_OFF_RE = re.compile(
+    r"^\s*(best regards|kind regards|warm regards|regards|sincerely|yours sincerely|"
+    r"best wishes|cordially|best|warmly|cheers|thanks|thank you|"
+    r"mit freundlichen gr[üu]ßen|viele gr[üu]ße|vielen dank|z poważaniem|pozdrawiam|pozdrowienia|"
+    r"此致|此致敬礼|顺祝商祺|敬祝商祺|敬上|감사합니다|드림)[,!.:]?\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _expand_person_aliases(names: list[str]) -> list[str]:
+    """Return lowercase full names and honorific-stripped variants for impersonation checks."""
+    aliases: set[str] = set()
+    for raw in names:
+        clean = re.sub(r"\s+", " ", str(raw or "").strip())
+        if len(clean) < 3:
+            continue
+        aliases.add(clean.lower())
+        no_title = re.sub(r"^(dr\.?|prof\.?|mr\.?|ms\.?|mrs\.?)\s+", "", clean, flags=re.IGNORECASE).strip()
+        if len(no_title) >= 3:
+            aliases.add(no_title.lower())
+    return sorted(aliases, key=len, reverse=True)
+
+
+def _has_forbidden_signature_text(text: str, aliases: list[str]) -> bool:
+    low = text.lower()
+    return "on behalf of" in low or any(alias in low for alias in aliases)
+
+
+def _sanitize_impersonated_signature(
+    body: str,
+    forbidden_names: list[str],
+    fallback_signature: str,
+) -> str:
+    """Prevent drafts from signing off with any internal employee's or recipient's personal name."""
+    if not body:
+        return body
+    aliases = _expand_person_aliases(forbidden_names) if forbidden_names else []
+    if not aliases and "on behalf of" not in body.lower():
+        return body
+
+    lines = body.rstrip().splitlines()
+    if not lines:
+        return body
+
+    # Detach trailing [Ref: ...] line(s) so we inspect every sign-off block cleanly.
+    trailing_refs: list[str] = []
+    while lines and (not lines[-1].strip() or _REF_TAG_RE.fullmatch(lines[-1].strip())):
+        line = lines.pop()
+        if line.strip():
+            trailing_refs.append(line.strip())
+    trailing_refs.reverse()
+
+    if not lines:
+        return body
+
+    out_lines: list[str] = []
+    changed = False
+    last_salutation_out_idx: int | None = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _SIGN_OFF_RE.match(line):
+            out_lines.append(line)
+            last_salutation_out_idx = len(out_lines) - 1
+
+            sig_start = i + 1
+            if sig_start < len(lines) and not lines[sig_start].strip() and sig_start + 1 < len(lines):
+                cand = lines[sig_start + 1].strip()
+                if (
+                    cand
+                    and not _SEPARATOR_LINE_RE.match(cand)
+                    and not _SIGN_OFF_RE.match(cand)
+                    and not _REF_TAG_RE.fullmatch(cand)
+                    and len(cand) <= 80
+                ):
+                    sig_start += 1
+
+            sig_end = sig_start
+            while sig_end < min(len(lines), sig_start + 4):
+                cand = lines[sig_end].strip()
+                if (
+                    not cand
+                    or _SEPARATOR_LINE_RE.match(cand)
+                    or _SIGN_OFF_RE.match(cand)
+                    or _REF_TAG_RE.fullmatch(cand)
+                ):
+                    break
+                sig_end += 1
+
+            if sig_end > sig_start:
+                block_text = "\n".join(lines[sig_start:sig_end])
+                if _has_forbidden_signature_text(block_text, aliases):
+                    out_lines.append(fallback_signature)
+                    changed = True
+                    i = sig_end
+                    continue
+            i += 1
+            continue
+
+        out_lines.append(line)
+        i += 1
+
+    # Fallback check: if there is no salutation near the bottom (last 6 lines),
+    # inspect the final contiguous paragraph/sign-off block for un-saluted personal names.
+    has_trailing_salutation = (
+        last_salutation_out_idx is not None and last_salutation_out_idx >= len(out_lines) - 6
+    )
+    if not has_trailing_salutation and out_lines:
+        tail_start = len(out_lines)
+        while tail_start > max(0, len(out_lines) - 4):
+            prev = out_lines[tail_start - 1].strip()
+            if not prev or _SEPARATOR_LINE_RE.match(prev):
+                break
+            tail_start -= 1
+        sig_block = out_lines[tail_start:]
+        if sig_block and _has_forbidden_signature_text("\n".join(sig_block), aliases):
+            kept = [ln for ln in sig_block if not _has_forbidden_signature_text(ln, aliases)]
+            out_lines = out_lines[:tail_start] + kept + [fallback_signature]
+            changed = True
+
+    if not changed:
+        return body
+
+    rebuilt = "\n".join(out_lines).rstrip()
+    if trailing_refs:
+        rebuilt = f"{rebuilt}\n\n" + "\n".join(trailing_refs)
+    return rebuilt
+
+
+def _sanitize_case_draft_body(
+    db: TaktDB,
+    case: sqlite3.Row | dict[str, Any],
+    effective_to: str,
+    body: str,
+) -> str:
+    """Apply recipient-aware anti-impersonation sanitization to an outbound email body."""
+    if not body:
+        return body
+    internal_rows = db.conn.execute(
+        "SELECT name, email FROM contacts WHERE COALESCE(email, '') != '' OR COALESCE(name, '') != ''"
+    ).fetchall()
+    to_low = (effective_to or "").strip().lower()
+    is_internal = bool(
+        to_low and any(str(r["email"] or "").strip().lower() == to_low for r in internal_rows)
+    )
+    fallback_sig = "Takt Procurement Operations" if is_internal else "Procurement Operations"
+    forbidden = [str(r["name"] or "").strip() for r in internal_rows if r["name"]]
+    owner_name = str(
+        (case["owner_name"] if isinstance(case, sqlite3.Row) else case.get("owner_name")) or ""
+    ).strip()
+    if owner_name:
+        forbidden.append(owner_name)
+    return _sanitize_impersonated_signature(body, forbidden, fallback_sig)
 
 
 def _safe_json_loads(raw: str | None, default: Any) -> Any:
@@ -806,6 +960,26 @@ async def generate_case_draft(
     extra_rule_idx = 12 if thread_rule else 11
     extra_rule = f"\n{extra_rule_idx}. Additional user instruction: {instruction}" if instruction else ""
 
+    is_internal_recipient = bool(
+        effective_to
+        and any(
+            str(c.get("email") or "").strip().lower() == effective_to.lower()
+            for c in internal_contacts
+        )
+    )
+    fallback_signature = "Takt Procurement Operations" if is_internal_recipient else "Procurement Operations"
+    if is_internal_recipient:
+        signature_rule = (
+            f"4. IDENTITY & SIGNATURE GUARDRAIL: You are emailing an INTERNAL colleague ({effective_to}). "
+            f"Sign off strictly as '{fallback_signature}'. NEVER sign off with any individual employee's name, "
+            f"job title, or 'On behalf of <person>' — NEVER impersonate the recipient, the case owner, or any executive."
+        )
+    else:
+        signature_rule = (
+            f"4. IDENTITY & SIGNATURE GUARDRAIL: Sign off strictly as '{fallback_signature}' "
+            f"(NEVER impersonate a specific individual employee's personal name or title in the signature unless explicitly instructed)."
+        )
+
     prompt = f"""You are Takt's procurement & supply-chain action agent drafting an operational/commercial email.
 
 {language_instruction}
@@ -814,7 +988,7 @@ Strict rules:
 1. Ground every fact in the case evidence, contract terms, and RAG excerpts below. Cite exact PO numbers, part IDs, quantities, dates, and contract sections/clauses when present. Never invent numbers or clauses.
 2. Keep the message crisp, specific, and actionable with clear requested next steps and response deadline.
 3. End the body with the subtle tracking tag: [Ref: {case_id}]
-4. Sign off appropriately on behalf of the case owner ({case["owner_name"] or "Procurement Team"}).
+{signature_rule}
 5. NO-ATTACHMENT GUARDRAIL: Outbound emails are plain text with NO file attachments. Never write "attached", "please find attached", or "enclosed" — instead quote verbatim clauses/figures inline and cite the exact source filename or section.
 6. CLAUSE SCOPE VERIFICATION: Before invoking any contract clause (e.g., rush-order, LD, price-change), verify from the clause wording that it covers the specific material/category in this case and does not exclude it.
 7. MARKET INTELLIGENCE & SHOULD-COST: If `market_intelligence` contains relevant commodity cost benchmarks, export-control delays, or carrier congestion, cite them quantitatively as should-cost or logistics counter-arguments (e.g., comparing raw-material index moves against supplier price-hike claims).
@@ -886,6 +1060,8 @@ Return strictly valid JSON with keys:
         parsed.get("language_note") or (f"English + {target_lang_label}" if target_lang_label else "English")
     ).strip()
 
+    body = _sanitize_case_draft_body(db, case, effective_to, body)
+
     ref_tag = f"[Ref: {case_id}]"
     if ref_tag.lower() not in body.lower():
         body = f"{body}\n\n{ref_tag}".strip()
@@ -946,6 +1122,7 @@ async def approve_and_send_case(
     to_addr = (draft_to or case["draft_to"] or "").strip()
     subject = (draft_subject or case["draft_subject"] or case["title"]).strip()
     body = (draft_body or case["draft_body"] or "").strip()
+    body = _sanitize_case_draft_body(db, case, to_addr, body)
 
     now = utc_now_iso()
     with db.conn:

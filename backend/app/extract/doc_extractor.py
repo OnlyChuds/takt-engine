@@ -313,7 +313,7 @@ def _build_prompt(role: str, rel_path: str, supplier_id: str | None, extra_text:
             '  "force_majeure_notes": string|null,\n'
             + draft_fields
             + '  "annex_prices": [{"material_id": string|null, "supplier_part_no": string|null, "description": string|null, "unit_price": float|null, "currency": string|null, "moq": int|null, "lead_time_days": int|null}],\n'
-            '  "part_xref": {"<supplier_part_no>": "<acme_part_id>"},\n'
+            '  "part_xref": {"<supplier_part_no>": "<buyer_part_id>"},\n'
             '  "verbatim_clauses": [{"section": string, "title": string, "quote": string}],\n'
             '  "language": string,\n'
             '  "confidence": float\n'
