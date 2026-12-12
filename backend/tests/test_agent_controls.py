@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 import zipfile
+from contextlib import closing
 from email.message import EmailMessage
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -31,6 +32,7 @@ from backend.app.agents.returns import extract_prose_rfq, incoming_files
 from backend.app.agents.tasks import pending_tasks, refresh_tasks
 from backend.app.detect.confirmations import confirmation_date
 from backend.app.detect.detector import commercial_schedule, run_detectors
+from backend.app.response_dates import response_date
 from backend.app.store.db import TaktDB
 from backend.app.sync.portal_sync import sync_from_portal
 from backend.tests import test_unseen_sync as fixtures
@@ -122,6 +124,36 @@ class TestAgentControls(unittest.TestCase):
         for body, due in examples.items():
             with self.subTest(body=body):
                 self.assertEqual(next_followup_at(sent, body), due)
+
+    def test_signing_target_is_not_a_response_deadline_in_new_or_existing_mail(self):
+        when = date.today() + timedelta(days=3)
+        due = when.isoformat()
+        signing = f"We would like the amendment signed well before {when.day} {when:%B} to retain pricing."
+        promise = f"We will send the reconciliation by {due}."
+        self.assertIsNone(response_date(due, signing, signing, absent=False))
+        self.assertIsNone(response_date(due, promise, signing, absent=False))
+        undated = "I will refer this for review."
+        self.assertIsNone(response_date(due, undated, undated + " " + signing, absent=False))
+        self.assertEqual(response_date(due, promise, signing + " " + promise, absent=False), due)
+        self.conn.execute("UPDATE cases SET draft_to='hans@acmenew.example'")
+        self.message("inbound", {"response_due_date": due, "commitment_made": True,
+                                 "summary_en": signing}, signing)
+        self.message("inbound", {}, "Please send the PO numbers for review.")
+        with closing(TaktDB(self.db.db_path)) as repaired:
+            self.assertFalse(agent._contact_on_hold(repaired, self.cid))
+
+    def test_contact_hold_explains_supplier_deadline_after_internal_outbound(self):
+        due = (date.today() + timedelta(days=3)).isoformat()
+        self.conn.execute("UPDATE cases SET status='agent_sent',draft_to='hans@acmenew.example'")
+        self.message("inbound", {"response_due_date": due}, f"We will report by {due}.")
+        source = self.conn.execute("SELECT max(id) FROM email_threads").fetchone()[0]
+        self.message("outbound", {}, "Internal review requested.")
+        self.conn.execute("UPDATE email_threads SET to_email='anna@acme.example' WHERE direction='outbound'")
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        item = agent.automation_summary(self.db, case)
+        self.assertEqual(item["autopilot_state"], "contact_hold")
+        self.assertIn(f"reply #{source}", item["agent_reason"])
+        self.assertIn(due, item["agent_reason"])
 
     def test_queue_matches_dispatch_for_reopened_and_due_mail(self):
         def queue_item():

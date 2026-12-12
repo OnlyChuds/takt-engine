@@ -12,6 +12,8 @@ from typing import Any
 
 import numpy as np
 
+from backend.app.response_dates import signing_target_only
+
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[2] / "data" / "takt.db"
 
 DEFAULT_POLICIES: list[tuple[str, str, str, str, float, int]] = [
@@ -101,6 +103,18 @@ class TaktDB:
         self._init_schema()
         self._seed_policies()
         with self.conn:
+            # Repair old parsed metadata so queue, tasks and handoffs see the same deadline.
+            for row in self.conn.execute(
+                """SELECT id,body,json_extract(parsed_update_json,'$.response_due_date') AS due
+                   FROM email_threads WHERE direction='inbound' AND json_valid(parsed_update_json)
+                   AND json_type(parsed_update_json,'$.response_due_date')='text'
+                   AND coalesce(json_extract(parsed_update_json,'$.sender_out_of_office'),0)=0"""
+            ).fetchall():
+                if signing_target_only(row["body"] or "", row["due"]):
+                    self.conn.execute(
+                        """UPDATE email_threads SET parsed_update_json=json_set(parsed_update_json,
+                           '$.response_due_date',NULL) WHERE id=?""", (row["id"],),
+                    )
             for row in self.conn.execute(
                 "SELECT id, details_json FROM audit_log WHERE details_json LIKE '%http%?%'"
             ).fetchall():

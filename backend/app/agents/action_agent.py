@@ -39,6 +39,7 @@ from backend.app.comms.recipients import align_greeting as _align_greeting
 from backend.app.comms.recipients import active_internal_inboxes, internal_review_body, recipient_identity
 from backend.app.detect.detector import REVIEW_REQUIRED, commercial_schedule, run_detectors
 from backend.app.extract.gemini_client import GeminiClient
+from backend.app.response_dates import response_date
 from backend.app.store.db import TaktDB, utc_now_iso
 from backend.app.store.events import event_bus
 
@@ -1373,52 +1374,47 @@ def _absent(db: TaktDB, address: str) -> bool:
 
 
 def _contact_on_hold(db: TaktDB, cid: str) -> bool:
+    return _contact_hold_reason(db, cid) is not None
+
+
+def _contact_hold_reason(db: TaktDB, cid: str) -> str | None:
     """Only this participant's commitments constrain their conversation."""
     today = datetime.now().astimezone().date()
     replies = db.conn.execute(
-        """SELECT t.parsed_update_json,t.body,t.timestamp,t.from_email FROM email_threads t
+        """SELECT t.id,t.parsed_update_json,t.body,t.timestamp,t.from_email FROM email_threads t
            JOIN cases c ON c.case_id=t.case_id AND lower(c.draft_to)=lower(t.from_email)
            WHERE t.case_id=? AND t.direction='inbound' ORDER BY t.id DESC""", (cid,)
     ).fetchall()
     dated = False
+    name = (recipient_identity(db, replies[0]["from_email"])[0] or replies[0]["from_email"]) if replies else ""
     for index, row in enumerate(replies):
         data = _safe_json_loads(row["parsed_update_json"], {})
+        source = f"{name} (reply #{row['id']})"
         if not isinstance(data, dict):
-            return True
+            return f"{source}: review the unparsed reply before contacting again."
+        if data.get("do_not_follow_up") or data.get("do_not_resend") or _STOP_CONTACT.search(row["body"] or ""):
+            return f"{source}: requested no further contact or resends."
         if data.get("sender_out_of_office"):
             if index == 0 and _absent(db, row["from_email"]):
-                return True
+                return f"{source}: out of office."
             continue
-        if index == 0 and (data.get("do_not_follow_up") or data.get("do_not_resend")
-                           or _STOP_CONTACT.search(row["body"] or "")):
-            return True
         due = _iso_day(data.get("response_due_date"))
         if due and not dated:
             dated = True
             if due >= today:
-                return True
+                return f"{source}: response expected by {due.isoformat()}."
         if not data.get("commitment_made") or due:
             continue
         # Legacy messages used one field for both reply deadlines and deliveries.
-        dates = [due, _iso_day(data.get("new_promised_date"))]
-        summary = str(data.get("summary_en") or "")
+        delivery = _iso_day(data.get("new_promised_date"))
         ts = _parse_ts(row["timestamp"])
-        if ts and re.search(r"\btomorrow\b", summary, re.I):
-            dates.append(ts.date() + timedelta(days=1))
-        dates.extend(_iso_day(s) for s in re.findall(r"\d{4}-\d{2}-\d{2}", summary))
-        if ts:
-            for month, day, year in re.findall(r"\b([A-Za-z]+) (\d{1,2})(?:,? (20\d\d))?\b", summary):
-                try:
-                    dates.append(datetime.strptime(f"{month[:3]} {day} {year or ts.year}", "%b %d %Y").date())
-                except ValueError:
-                    continue
-        if any(d and d >= today for d in dates):
-            return True
-        if index == 0 and not any(dates) and ts is not None:
+        if delivery and delivery >= today:
+            return f"{source}: delivery promised by {delivery.isoformat()}."
+        if index == 0 and not delivery and ts is not None:
             grace = SIMULATION_FOLLOWUP if db.autopilot_settings()[1] is not None else timedelta(hours=24)
             if datetime.now(timezone.utc) < ts.astimezone(timezone.utc) + grace:
-                return True
-    return False
+                return f"{source}: update promised without a date; allowing time to reply."
+    return None
 
 
 def _reply_window(db: TaktDB, cid: str, recipient: str | None = None) -> tuple[str, datetime | None]:
@@ -1662,7 +1658,7 @@ def autopilot_decision(
     state, due = _reply_window(db, cid)
     if end and state == "waiting_for_reply" and not _resolution_question(db, case):
         return state, due
-    if _contact_on_hold(db, cid) or _declined_resend(db, cid, case["draft_to"]):
+    if _contact_on_hold(db, cid):
         if not end or not _resolution_question(db, case):
             return "contact_hold", None
     # A handoff to another owner is not an answer to the requesting stakeholder.
@@ -1716,6 +1712,8 @@ def automation_summary(db: TaktDB, case: sqlite3.Row) -> dict[str, Any]:
         target = review[0] if review else case["draft_to"]
         name = recipient_identity(db, target)[0] or "verified recipient"
         result["agent_reason"] = f"Ready for {name}" + (f": {review[1]}" if review else "")
+    elif state == "contact_hold":
+        result["agent_reason"] = _contact_hold_reason(db, cid)
     elif state == "awaiting_evidence" and cid.startswith(PACKET_CASES):
         result["agent_reason"] = ("Controlled technical file and release record required before supplier confirmation."
                                   if cid.startswith("ecn_compliance:") else
@@ -2390,7 +2388,8 @@ Return strictly valid JSON matching this schema:
   "formal_shutdown_quote": "verbatim notice including the shutdown and restart dates" or null,
   "shutdown_start": "YYYY-MM-DD" or null,
   "restart_date": "YYYY-MM-DD" or null,
-  "response_due_date": "YYYY-MM-DD for the latest promised response, review, meeting or action; resolve relative dates using the email date" or null,
+   "response_due_date": "YYYY-MM-DD only for this sender's promised reply/update, or their return from absence. Never use a desired signature, renewal, pricing expiry, delivery date or a deadline requested of someone else. Resolve relative dates using the email date" or null,
+   "response_due_quote": "exact verbatim clause from this new reply identifying what this sender promises to communicate and when" or null,
   "do_not_follow_up": true if asked not to chase or contact again, otherwise false,
   "do_not_resend": true if asked not to repeat a schedule or documents, otherwise false,
   "new_promised_date": "YYYY-MM-DD for confirmed delivery to the receiving plant only" or null,
@@ -2417,7 +2416,8 @@ Set "resolves_case": true only for concrete operational evidence closing the ent
             "summary_en": str(parsed_raw.get("summary_en") or msg.get("subject") or "Reply received").strip(),
             "sentiment": str(parsed_raw.get("sentiment") or "cooperative").strip(),
             "commitment_made": parsed_raw.get("commitment_made") is True,
-            "response_due_date": parsed_raw.get("response_due_date"),
+            "response_due_date": response_date(parsed_raw.get("response_due_date"), parsed_raw.get("response_due_quote"),
+                                               msg.get("body") or "", absent=is_ooo),
             "do_not_follow_up": parsed_raw.get("do_not_follow_up") is True or bool(NO_CONTACT.search(msg.get("body") or "")),
             "do_not_resend": parsed_raw.get("do_not_resend") is True or bool(NO_RESEND.search(msg.get("body") or "")),
             "new_promised_date": parsed_raw.get("new_promised_date"),
