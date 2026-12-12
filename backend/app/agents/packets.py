@@ -473,7 +473,7 @@ def _award(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                         if (info.get("sender_out_of_office") or info.get("do_not_follow_up")
                                 or info.get("do_not_resend") or (info.get("response_due_date") or "") >= date.today().isoformat()):
                             continue
-                        grace = timedelta(minutes=30) if has_sim and info.get("commitment_made") else rfq_delta
+                        grace = SIMULATION_FOLLOWUP if has_sim else timedelta(hours=24)
                         due_at = datetime.fromisoformat(reply["timestamp"]).astimezone(timezone.utc) + grace
                     if now >= due_at:
                         note = (f"Following up on our {year} Volume RFQ for {mat} (sent {sent_row['timestamp'][:16]}). "
@@ -507,8 +507,9 @@ def _award(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                     if all_exceptions else ""
                 )
                 note = (
-                    f"Returned {year} RFQ workbooks for {mat} from {', '.join(collected)} are summarized in the attached "
-                    f"comparison.{exc_note} Verify landed costs, shared capacity pools and approval conditions before selecting a split."
+                    f"Returned {year} RFQ quotes for {mat} from {', '.join(collected)} are summarized in the attached "
+                    f"comparison.{exc_note} Decision needed: confirm whether to resolve open exceptions and advance to a final "
+                    "allocation decision. Recommendation: hold any split award until landed freight/duty and monthly capacity gaps are resolved."
                 )
                 yield heads[0]["email"], comp_subject, _cover(heads[0]["name"], cid, note), render_pdf("RFQ comparison", cid, brief)
     if len(heads) != 1:

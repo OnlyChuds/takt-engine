@@ -80,6 +80,12 @@ def next_action(db: TaktDB, case: sqlite3.Row | dict) -> str | None:
         return f"Sent one-page tooling give/get and 2027 volume brief to {recipient} ({ref})."
     if subject.startswith("Claim evidence & strategy |"):
         return f"Sent verified LD delivery schedule, waiver status and renewal-safe strategy brief to {recipient} ({ref})."
+    if subject.startswith("Decision ask |"):
+        return f"Sent plain-text decision and recommendation to {recipient} ({ref}) for mobile sign-off."
+    if subject.startswith("Carrier booking details |"):
+        return f"Provided carrier mode and booking reference to {recipient} ({ref}) to prepare the dock slot."
+    if subject.startswith("Annex A status follow-up |"):
+        return f"Following up cleanly on open-PO Annex A verification with {recipient} ({ref}) without repeating schedules."
     if subject.startswith(("Escalation: action needed |", "Escalation: owner alignment |")):
         return f"Escalated to {recipient} ({ref}) to assign an active owner or unblock the stalled verification."
     if subject.startswith("Internal escalation |"):

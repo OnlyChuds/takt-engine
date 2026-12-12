@@ -1275,7 +1275,7 @@ class TestAgentControls(unittest.TestCase):
         self.message("inbound", {"commitment_made": True}, "Checking internally now.")
         self.conn.execute("UPDATE email_threads SET timestamp=? WHERE case_id=?", ((datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(), self.cid))
         self.assertTrue(agent._contact_on_hold(self.db, self.cid))
-        self.conn.execute("UPDATE email_threads SET timestamp=? WHERE case_id=?", ((datetime.now(timezone.utc) - timedelta(minutes=40)).isoformat(), self.cid))
+        self.conn.execute("UPDATE email_threads SET timestamp=? WHERE case_id=?", ((datetime.now(timezone.utc) - timedelta(minutes=11)).isoformat(), self.cid))
         self.assertFalse(agent._contact_on_hold(self.db, self.cid))
         # Future response_due_date, OOO, and STOP_CONTACT still hold
         self.conn.execute("DELETE FROM email_threads WHERE case_id=?", (self.cid,))
@@ -1523,7 +1523,23 @@ class TestAgentControls(unittest.TestCase):
         )
         t_ho = list(next_handoffs(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ecn_t,)).fetchone()))
         self.assertEqual((t_ho[0][0], t_ho[0][1]), ("head@acme.example", "Tooling commercial brief | ECN-8 | CMP-001"))
+        self.assertIn("Decision needed:", t_ho[0][2])
+        self.assertIn("Recommendation:", t_ho[0][2])
         self.assertIsNotNone(t_ho[0][3])
+        # Plain-text Decision ask | follows up when executive asks what decision is needed on mobile
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (834,?,'outbound','buyer@acme.example','head@acme.example','Tooling commercial brief | ECN-8 | CMP-001','<tcb8@takt>',?)""",
+            (ecn_t, old_ts),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp)
+               VALUES (835,?,'inbound','head@acme.example','buyer@acme.example','<tcb8@takt>','Re: Tooling commercial brief','what do you need me to decide here? send one decision.','{}','2026-12-12T18:25:00Z')""",
+            (ecn_t,),
+        )
+        ask_ho = list(next_handoffs(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ecn_t,)).fetchone()))
+        self.assertEqual((ask_ho[0][0], ask_ho[0][1], ask_ho[0][3]), ("head@acme.example", "Decision ask | ECN-8 | CMP-001", None))
+        self.assertIn("Decision needed", ask_ho[0][2])
 
         # 5. ld_claim Claim evidence & strategy | PDF + bounce-back & cooperative-owner guards
         self.seed_claim()
@@ -1552,3 +1568,39 @@ class TestAgentControls(unittest.TestCase):
             (ld_c, (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()),
         )
         self.assertEqual(list(next_handoffs(self.db, ld_row)), [])
+
+        # 6. Carrier booking details | replies directly with mode & booking reference when planner asks for container/carrier arrival
+        self.conn.execute("DELETE FROM shipments WHERE shipment_id='SHP-900'")
+        self.conn.execute("INSERT INTO shipments(shipment_id,supplier_id,po_numbers,material_ids,mode,reference,status,eta,source_file,source_row) VALUES ('SHP-CAR-1','SUP-0099','4500099001','CMP-001','road','PO 1896D','booked','2026-12-14','sh.csv',2)")
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (850,?,'outbound','buyer@acme.example','buyer2@acme.example','Contingency review | CMP-001','<cr_c@takt>',?),
+                      (851,?,'outbound','buyer@acme.example','logistics@acme.example','Receiving window | CMP-001 | PO 4500099001','<rw_c@takt>',?)""",
+            (ls_cid, old_ts, ls_cid, old_ts),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp)
+               VALUES (852,?,'inbound','logistics@acme.example','buyer@acme.example','<df_c@takt>','Re: Directed follow-up','Need carrier arrival or container reference before dock slot.','{}','2026-12-12T18:30:00Z')""",
+            (ls_cid,),
+        )
+        self.conn.execute("UPDATE cases SET days_of_cover_true=6.8 WHERE case_id=?", (ls_cid,))
+        ls_case_updated = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ls_cid,)).fetchone()
+        car_ho = list(next_handoffs(self.db, ls_case_updated))
+        self.assertEqual((car_ho[0][0], car_ho[0][1]), ("logistics@acme.example", "Carrier booking details | CMP-001 | PO 4500099001"))
+        self.assertIn("road booking", car_ho[0][2])
+        self.assertIn("PO 1896D", car_ho[0][2])
+
+        # 7. Duplicate schedule.xlsx and contract proof are suppressed on second send to same recipient
+        self.mail.send_email.reset_mock()
+        self.mail.send_email.return_value = {"message_id": "<ld1@takt>"}
+        self.conn.execute("UPDATE cases SET status='awaiting_approval',draft_to='hans@acmenew.example',draft_subject='Claim',draft_body='Dear Hans,\nPlease review PO 4500099001 (€500.00).\n\nRegards,\nTakt Procurement Operations' WHERE case_id=?", (ld_c,))
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            first_draft = asyncio.run(agent.generate_case_draft(self.db, fixtures._FakeGeminiClient({"subject": "Claim", "body": "PO 4500099001 €500.00"}), ld_c))
+            asyncio.run(agent.approve_and_send_case(self.db, self.mail, Mock(), ld_c, actor="User",
+                                                    draft_to="hans@acmenew.example", draft_subject=first_draft["draft_subject"], draft_body=first_draft["draft_body"]))
+            self.assertGreaterEqual(len(self.mail.send_email.call_args.kwargs.get("attachments") or ()), 1)
+            self.mail.send_email.reset_mock()
+            self.mail.send_email.return_value = {"message_id": "<ld2@takt>"}
+            asyncio.run(agent.approve_and_send_case(self.db, self.mail, Mock(), ld_c, actor="User",
+                                                    draft_to="hans@acmenew.example", draft_subject=first_draft["draft_subject"], draft_body=first_draft["draft_body"]))
+            self.assertFalse(self.mail.send_email.call_args.kwargs.get("attachments"))

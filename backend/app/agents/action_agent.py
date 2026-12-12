@@ -1056,8 +1056,15 @@ async def approve_and_send_case(
                 table = _claim_table(_build_itemized_po_schedule(db, case, contract))
                 basis = (penalty_basis(contract) if case_id.startswith("ld_claim:") else
                          "Order prices are not invoice evidence. Confirm notice dates, invoice references and open orders separately.")
-                sent_body, attachment = schedule_attachment(case_id, body, table, basis)
-                outbound_metadata["schedule_sha256"] = hashlib.sha256(table.encode()).hexdigest()
+                table_sha = hashlib.sha256(table.encode()).hexdigest()
+                already_sent_schedule = db.conn.execute(
+                    """SELECT 1 FROM email_threads WHERE case_id=? AND direction='outbound'
+                       AND lower(to_email)=lower(?) AND json_extract(parsed_update_json,'$.schedule_sha256')=? LIMIT 1""",
+                    (case_id, to_addr, table_sha),
+                ).fetchone()
+                if not already_sent_schedule:
+                    sent_body, attachment = schedule_attachment(case_id, body, table, basis)
+                    outbound_metadata["schedule_sha256"] = table_sha
             elif to_addr == case["draft_to"] and decision_brief(db, case) == (subject, body):
                 title = "Renewal decision brief" if case_id.startswith("amendment_trap:") else "Freight decision brief"
                 greeting, summary, _ = body.split("\n\n", 2)
@@ -1087,6 +1094,15 @@ async def approve_and_send_case(
                     db, case, to_addr, body, brief=bool(attachment and attachment[0].endswith(".pdf")),
                     schedule="schedule_sha256" in outbound_metadata,
                 )
+                if not review and proofs:
+                    sent_files = {
+                        r[0] for r in db.conn.execute(
+                            """SELECT d.filename FROM case_documents d JOIN email_threads t ON t.id=d.thread_id
+                               WHERE d.case_id=? AND d.kind='sent' AND lower(t.to_email)=lower(?)""",
+                            (case_id, to_addr),
+                        )
+                    }
+                    proofs = [p for p in proofs if p[0] not in sent_files]
                 if proofs:
                     listed = [*proofs, attachment] if review and attachment else proofs
                     citation = "Attached: " + ", ".join(name for name, _ in listed)
@@ -1317,7 +1333,7 @@ def _contact_on_hold(db: TaktDB, cid: str) -> bool:
         if any(d and d >= today for d in dates):
             return True
         if index == 0 and not any(dates) and ts is not None:
-            grace = timedelta(minutes=30) if db.autopilot_settings()[1] is not None else timedelta(hours=24)
+            grace = SIMULATION_FOLLOWUP if db.autopilot_settings()[1] is not None else timedelta(hours=24)
             if datetime.now(timezone.utc) < ts.astimezone(timezone.utc) + grace:
                 return True
     return False
@@ -1474,6 +1490,9 @@ def _pending_review(db: TaktDB, case: sqlite3.Row) -> Review | None:
         "ERP net position |",
         "Tooling commercial brief |",
         "Claim evidence & strategy |",
+        "Annex A status follow-up |",
+        "Carrier booking details |",
+        "Decision ask |",
     )
 
     def _dispatchable(handoff: Review) -> bool:

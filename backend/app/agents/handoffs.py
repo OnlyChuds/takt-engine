@@ -213,9 +213,10 @@ def _planning(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
             + "\n\nRecommendation: maintain existing promised dates while monitoring booked ETAs; no additional order authorized."
         )
         note = (
-            f"Built the deterministic 6-week {mat} net position from current ERP stock, BOM weekly demand "
+            f"Built the deterministic 6-week {mat} net position from ERP stock, BOM demand "
             f"({weekly_burn:,.0f}/wk), open POs ({total:,.0f}) and booked shipments ({len(ships)} active) per #{net_reply['id']}. "
-            f"{gap_note}"
+            f"{gap_note} Decision needed: confirm whether to hold existing promised dates. "
+            "Recommendation: retain current promised dates and monitor booked vessel ETAs; do not trigger incremental volume."
         )
         yield source["from_email"], erp_topic, _cover(source["name"], cid, note), render_pdf("ERP net position", cid, brief)
 
@@ -254,6 +255,40 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
     cid, sid = case["case_id"], case["supplier_id"]
     yield from _directed_followup(db, case)
     if cid.startswith("line_stop:"):
+        planners = [r for r in db.conn.execute("SELECT * FROM contacts WHERE lower(role) LIKE '%logistics%planner%'")
+                    if _internal(db, r["email"], r["name"])]
+
+        def _carrier_booking() -> Iterator[Review]:
+            if len(planners) != 1:
+                return
+            planner_in = db.conn.execute(
+                """SELECT id,body FROM email_threads WHERE case_id=? AND direction='inbound'
+                   AND lower(from_email)=lower(?) AND coalesce(json_extract(parsed_update_json,'$.sender_out_of_office'),0)=0
+                   ORDER BY id DESC LIMIT 1""",
+                (cid, planners[0]["email"]),
+            ).fetchone()
+            car_subj = f"Carrier booking details | {case['material_id']} | PO {case['po_number']}"
+            if (planner_in and re.search(r"carrier arrival|container ref|booking ref|shipment ref", planner_in["body"] or "", re.I)
+                    and not _already_sent(db, cid, planners[0]["email"], car_subj)):
+                ship = db.conn.execute(
+                    """SELECT shipment_id,mode,reference,status,eta,origin,destination FROM shipments
+                       WHERE supplier_id=? AND instr(coalesce(po_numbers,''),?)>0 ORDER BY eta LIMIT 1""",
+                    (sid, case["po_number"]),
+                ).fetchone()
+                if ship:
+                    cover_txt = f"{case['days_of_cover_true']:.1f} production days of usable cover" if case["days_of_cover_true"] else "low stock cover"
+                    mode_val = (ship["mode"] or "").lower()
+                    mode_txt = f"{ship['mode']} booking" if ship["mode"] else "booked shipment"
+                    non_sea = " (no sea container required)" if mode_val in ("road", "air", "truck", "courier", "rail") else ""
+                    route_txt = f" ({ship['origin']} -> {ship['destination']})" if ship["origin"] and ship["destination"] else ""
+                    note = (
+                        f"Per your question (#{planner_in['id']}): PO {case['po_number']} ({case['material_id']}) is booked as {ship['shipment_id']} "
+                        f"via {mode_txt}{route_txt} — reference {ship['reference'] or 'none'}{non_sea}, "
+                        f"status {ship['status']}, ETA {ship['eta']}. Current usable stock holds {cover_txt}. "
+                        "Please confirm the receiving dock slot for that arrival and flag whether any prior shift stays uncovered."
+                    )
+                    yield planners[0]["email"], car_subj, _cover(planners[0]["name"], cid, note), None
+
         prior = db.conn.execute(
             """SELECT t.id,t.timestamp,p.promised_date FROM email_threads t JOIN purchase_orders p
                ON p.supplier_id=? AND p.material_id=? AND p.po_number=? AND p.status='open'
@@ -264,9 +299,8 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
         if (not prior or not prior["promised_date"] or not case["days_of_cover_true"]
                 or datetime.now(timezone.utc) < datetime.fromisoformat(prior["timestamp"]).astimezone()
                 + SIMULATION_FOLLOWUP):
+            yield from _carrier_booking()
             return
-        planners = [r for r in db.conn.execute("SELECT * FROM contacts WHERE lower(role) LIKE '%logistics%planner%'")
-                    if _internal(db, r["email"], r["name"])]
         subject = f"Receiving window | {case['material_id']} | PO {case['po_number']}"
         last_id = db.conn.execute("SELECT max(id) FROM email_threads WHERE case_id=?", (cid,)).fetchone()[0]
         if len(planners) == 1 and not _already_sent(db, cid, planners[0]["email"], subject) and prior["id"] == last_id:
@@ -299,6 +333,8 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                         "This is a booked shipment reference only, not a plant receipt or usable-shift confirmation. "
                         "Please confirm the receiving slot and whether any prior shift remains uncovered.")
                 yield planners[0]["email"], ref_topic, _cover(planners[0]["name"], cid, note), None
+                return
+        yield from _carrier_booking()
     elif cid.startswith("lead_time_shock:"):
         yield from _planning(db, case)
     elif cid.startswith("ld_claim:"):
@@ -344,7 +380,9 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
             )
             note = (
                 f"Prepared the verified {sid} delivery claim schedule ({len(sched)} delayed lines, EUR {total_eur:,.2f} exposure) "
-                f"and renewal-safe leverage sequence per #{ld_exec['id']}. {waiver_status}"
+                f"and renewal-safe leverage sequence per #{ld_exec['id']}. {waiver_status} "
+                "Decision needed: authorize pursuing the verified historical claim on a separate track while keeping renewal talks open. "
+                "Recommendation: require buyer waiver confirmation first, then propose a documented credit/offset only via Finance sign-off."
             )
             yield ld_exec["from_email"], strat_topic, _cover(ld_exec["name"], cid, note), render_pdf("Claim evidence and strategy", cid, brief)
             return
@@ -463,6 +501,24 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                         "and either confirm that baseline in writing or provide the signed amendment authorizing the increase. "
                         "Keep this open-order verification separate from tooling and historical invoices. No amendment or waiver is agreed.")
                 yield address, annex_topic, _cover(name, cid, note), None
+            annex_reply = _linked(db, cid, annex_topic)
+            annex_fup = f"Annex A status follow-up | PO {po} | {mat}"
+            if annex_reply and not _already_sent(db, cid, address, annex_fup):
+                ar_info = json.loads(annex_reply["parsed_update_json"] or "{}")
+                ar_due = str(ar_info.get("response_due_date") or "")[:10]
+                if not ar_info.get("resolves_case") and (not ar_due or ar_due < date.today().isoformat()):
+                    try:
+                        ar_ts = datetime.fromisoformat(annex_reply["timestamp"]).astimezone(timezone.utc)
+                    except (TypeError, ValueError):
+                        ar_ts = None
+                    stale_d = SIMULATION_FOLLOWUP if db.autopilot_settings()[1] is not None else timedelta(hours=24)
+                    if ar_ts and datetime.now(timezone.utc) >= ar_ts + stale_d:
+                        note = (
+                            f"Following up on #{annex_reply['id']}: could your contract/pricing team confirm the written Annex A verification "
+                            f"for open PO {po} ({mat}) only? Keep this separate from tooling and historical invoices. "
+                            "No historical schedule or waiver is proposed."
+                        )
+                        yield address, annex_fup, _cover(name, cid, note), None
     elif cid.startswith("ecn_compliance:"):
         _, ecn, _ = cid.split(":")
         mat = case["material_id"]
@@ -523,10 +579,23 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                 "Recommendation: hold share allocation; authorize tooling commercial review only once controlled drawing and itemized cost cap are on record."
             )
             note = (
-                f"Attached is the one-page commercial tooling brief for {mat} ({ecn}) per #{t_exec['id']}, covering annualized "
-                f"volume ({annual_est:,.0f}/yr), supplier provisional tooling terms and Option A vs. capped Option B give/get."
+                f"One-page commercial tooling summary for {mat} ({ecn}) per #{t_exec['id']} ({annual_est:,.0f}/yr run-rate). "
+                "Decision needed: confirm holding any 2027 volume-share commitment until Quality approves release and the supplier submits a capped tooling quote. "
+                "Recommendation: keep tooling separate from share awards and require Option A (buyer-owned verified cost) or capped Option B."
             )
             yield t_exec["from_email"], t_brief_topic, _cover(t_exec["name"], cid, note), render_pdf("Tooling commercial decision", cid, brief)
+        brief_reply = _linked(db, cid, t_brief_topic)
+        ask_topic = f"Decision ask | {ecn} | {mat}"
+        if (brief_reply and re.search(r"what do you need me to decide|actual ask|one decision", brief_reply["body"] or "", re.I)
+                and _internal(db, brief_reply["from_email"], brief_reply["name"])
+                and not _already_sent(db, cid, brief_reply["from_email"], ask_topic)):
+            note = (
+                f"Decision needed ({mat}, {ecn}): please confirm we should withhold any 2027 volume-share commitment until Quality "
+                "completes release review and the supplier submits a firm, cost-capped tooling quote.\n\n"
+                "Recommendation: decline volume-share guarantees for provisional tooling now; once Quality clears buildability, proceed with "
+                "Option A (buyer-funded one-time tooling with buyer ownership) or capped amortization tied to a firm recurring unit price."
+            )
+            yield brief_reply["from_email"], ask_topic, _cover(brief_reply["name"], cid, note), None
     elif cid.startswith("tracker_stale:"):
         ship_id = cid.split(":", 1)[1]
         reply = db.conn.execute(
