@@ -1256,7 +1256,7 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
                             draft_to, draft_subject, draft_body, created_at, updated_at
                         ) VALUES (
                             'amendment_trap:SUP-0099', 'commercial_leakage', 'critical', 'Redline Trap', 'Trap', 'SUP-0099',
-                            '[]', '[]', 'open', 'contract_renewal', 'tobias@acme.example', 'Subj', '', '2026-12-12T10:00:00+01:00', '2026-12-12T10:00:00+01:00'
+                            '[]', '[]', 'open', 'routine_oa_chase', 'tobias@acme.example', 'Subj', '', '2026-12-12T10:00:00+01:00', '2026-12-12T10:00:00+01:00'
                         )
                         """
                     )

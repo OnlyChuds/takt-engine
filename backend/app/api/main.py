@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import time
@@ -130,6 +131,7 @@ async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> N
                                 gemini,
                                 dry_run=False,
                                 limit=None,
+                                db_lock=app.state.db_lock,
                             )
                             sent_count = len(auto_res.get("processed") or [])
                             err_count = len(auto_res.get("errors") or [])
@@ -166,6 +168,19 @@ async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> N
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     load_env()
     db_path = Path(os.getenv("TAKT_DB_PATH") or DEFAULT_DB_PATH)
+    cfg_path = db_path.parent / "workspace_config.json"
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                saved_url = str(cfg.get("portal_url") or "").strip()
+                saved_tok = str(cfg.get("portal_token") or "").strip()
+                if saved_url:
+                    os.environ["PORTAL_BASE_URL"] = saved_url
+                if saved_tok:
+                    os.environ["PORTAL_TOKEN"] = saved_tok
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load workspace_config.json at %s: %s", cfg_path, exc)
     existing: TaktDB | None = getattr(app.state, "db", None)
     if existing is None or Path(existing.db_path) != db_path:
         if existing is not None:
@@ -219,7 +234,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
 )
 
 app.include_router(router, prefix="/api")

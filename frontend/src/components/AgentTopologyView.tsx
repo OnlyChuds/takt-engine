@@ -7,12 +7,20 @@ import {
   Cpu,
   Database,
   FileText,
+  Loader2,
   Mail,
+  RefreshCw,
   ScanSearch,
   Send,
   ShieldCheck,
 } from "lucide-react";
 import { formatEur, formatNumber, formatTimeAgo } from "@/lib/api";
+import {
+  humanizeAction,
+  humanizeActor,
+  humanizeStatus,
+  humanizeTableName,
+} from "@/lib/format";
 import type {
   CaseSummary,
   DashboardData,
@@ -32,6 +40,8 @@ export interface AgentTopologyViewProps {
   recentEvents: SseEvent[];
   onJumpToCase: (caseId: string) => void;
   onOpenTab: (tab: ActiveTab) => void;
+  onSync?: () => void;
+  onPollMail?: () => void;
 }
 
 type AgentId =
@@ -105,7 +115,9 @@ function summarizeAuditDetails(details: Record<string, unknown>): string {
     }`;
   }
   if (typeof details.new_status === "string") {
-    return `${String(details.old_status || "open")} → ${details.new_status}`;
+    return `${humanizeStatus(String(details.old_status || "open"))} → ${humanizeStatus(
+      details.new_status
+    )}`;
   }
   if (typeof details.company_name === "string") {
     return `Workspace "${details.company_name}" configured`;
@@ -116,19 +128,26 @@ function summarizeAuditDetails(details: Record<string, unknown>): string {
       | undefined;
     const modeLabel =
       nextPolicy?.autonomy_mode === "auto_act" ? "Auto-Act" : "Approval";
+    const policyLabel = humanizeTableName(details.policy_key);
     return nextPolicy?.autonomy_mode
-      ? `${details.policy_key} → ${modeLabel}`
-      : details.policy_key;
+      ? `${policyLabel} → ${modeLabel}`
+      : policyLabel;
   }
   if (typeof details.to === "string") {
     return `Dispatched to ${details.to}`;
   }
   return Object.entries(details)
+    .filter(([, v]) => v !== null && v !== undefined && v !== "")
     .slice(0, 2)
     .map(([k, v]) => {
       const formatted =
-        typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
-      return `${k}: ${formatted}`;
+        typeof v === "object"
+          ? Object.entries(v as Record<string, unknown>)
+              .slice(0, 2)
+              .map(([nk, nv]) => `${humanizeTableName(nk)}: ${String(nv)}`)
+              .join(", ")
+          : String(v);
+      return `${humanizeTableName(k)}: ${formatted}`;
     })
     .join(" · ");
 }
@@ -143,6 +162,8 @@ export function AgentTopologyView({
   recentEvents,
   onJumpToCase,
   onOpenTab,
+  onSync,
+  onPollMail,
 }: AgentTopologyViewProps) {
   const [selectedId, setSelectedId] = useState<AgentId>("reconcile");
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -190,7 +211,24 @@ export function AgentTopologyView({
     const humanPolicies = enabledPolicies.filter(
       (p) => p.autonomy_mode !== "auto_act"
     );
-    const eligibleAutoCases = cases.filter((c) => c.autopilot_state === "eligible");
+    const autoActPolicyKeys = new Set(
+      autoActPolicies.map((p) => p.policy_key)
+    );
+    const enabledPolicyKeys = new Set(
+      enabledPolicies.map((p) => p.policy_key)
+    );
+    const eligibleAutoCases = cases.filter((c) => {
+      if (c.autopilot_state) return c.autopilot_state === "eligible";
+      return (
+        (c.status === "open" || c.status === "awaiting_approval") &&
+        (c.autonomy_mode
+          ? c.autonomy_mode === "auto_act"
+          : autoActPolicyKeys.has(c.autonomy_policy_key)) &&
+        (policies.length === 0 ||
+          !c.autonomy_policy_key ||
+          enabledPolicyKeys.has(c.autonomy_policy_key))
+      );
+    });
     const heldAutoCases = cases
       .filter((c) => c.autopilot_state && !["eligible", "inactive", "policy"].includes(c.autopilot_state))
       .sort((a, b) => Number(a.status === "agent_sent") - Number(b.status === "agent_sent"));
@@ -448,7 +486,12 @@ export function AgentTopologyView({
   );
 
   const feedItems = useMemo(() => {
-    const items: Array<{
+    const caseTitleMap = new Map<string, string>();
+    for (const c of cases) {
+      caseTitleMap.set(c.case_id, c.title);
+    }
+
+    const rawItems: Array<{
       id: string;
       timestamp: string;
       actor: string;
@@ -456,37 +499,91 @@ export function AgentTopologyView({
       summary: string;
       caseId?: string | null;
       isLive?: boolean;
+      rawAction: string;
     }> = [];
 
     for (const evt of recentEvents) {
       const cid =
         typeof evt.payload?.case_id === "string" ? evt.payload.case_id : null;
-      items.push({
+      const actionLabel = humanizeAction(evt.type);
+      const fallbackSummary = summarizeAuditDetails(evt.payload || {});
+      rawItems.push({
         id: `sse-${evt.id}`,
         timestamp: evt.timestamp,
         actor: "Live Stream",
-        action: evt.type,
+        action: actionLabel,
         summary: cid
-          ? `Case ${cid}`
-          : summarizeAuditDetails(evt.payload || {}),
+          ? caseTitleMap.get(cid) || `Case ${cid}`
+          : fallbackSummary,
         caseId: cid,
         isLive: true,
+        rawAction: evt.type,
       });
     }
 
     for (const audit of dashboard?.recent_audit || []) {
-      items.push({
+      const actionLabel = humanizeAction(audit.action);
+      const auditMs = Date.parse(audit.timestamp);
+      const isDuplicateOfSse = rawItems.some((sse) => {
+        if (sse.action !== actionLabel) return false;
+        if ((sse.caseId || "") !== (audit.case_id || "")) return false;
+        const sseMs = Date.parse(sse.timestamp);
+        if (Number.isNaN(auditMs) || Number.isNaN(sseMs)) return false;
+        return Math.abs(sseMs - auditMs) <= 15_000;
+      });
+      if (isDuplicateOfSse) continue;
+
+      const summaryText =
+        summarizeAuditDetails(audit.details || {}) ||
+        (audit.case_id ? caseTitleMap.get(audit.case_id) || "" : "");
+
+      rawItems.push({
         id: `audit-${audit.id}`,
         timestamp: audit.timestamp,
-        actor: audit.actor,
-        action: audit.action,
-        summary: summarizeAuditDetails(audit.details || {}),
+        actor: humanizeActor(audit.actor),
+        action: actionLabel,
+        summary: summaryText,
         caseId: audit.case_id,
+        rawAction: audit.action,
       });
     }
 
-    return items.slice(0, 12);
-  }, [recentEvents, dashboard?.recent_audit]);
+    const collapsed: Array<{
+      id: string;
+      timestamp: string;
+      actor: string;
+      action: string;
+      summary: string;
+      caseId?: string | null;
+      isLive?: boolean;
+      count: number;
+    }> = [];
+
+    for (const item of rawItems) {
+      const prev = collapsed[collapsed.length - 1];
+      if (
+        prev &&
+        item.action === "Portal Sync" &&
+        prev.action === "Portal Sync" &&
+        prev.summary === item.summary
+      ) {
+        prev.count += 1;
+        continue;
+      }
+      collapsed.push({
+        id: item.id,
+        timestamp: item.timestamp,
+        actor: item.actor,
+        action: item.action,
+        summary: item.summary,
+        caseId: item.caseId,
+        isLive: item.isLive,
+        count: 1,
+      });
+    }
+
+    return collapsed.slice(0, 12);
+  }, [cases, recentEvents, dashboard?.recent_audit]);
 
   const pipeState = useMemo(() => {
     const HOT_WINDOW_MS = 12_000;
@@ -560,7 +657,7 @@ export function AgentTopologyView({
   return (
     <div className="mx-auto max-w-[1440px] space-y-6 px-6 py-6">
       {/* Open Canvas Header */}
-      <header className="flex flex-col justify-between gap-2 sm:flex-row sm:items-end">
+      <header className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
         <div className="space-y-1">
           <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
             Agent Orchestration
@@ -573,14 +670,46 @@ export function AgentTopologyView({
             closed-loop supplier execution.
           </p>
         </div>
-        <span className="font-mono text-[11px] text-[#6E6E73]">
-          Select a node to inspect telemetry
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="mr-1 hidden font-mono text-[11px] text-[#6E6E73] md:inline">
+            Select a node to inspect
+          </span>
+          {onPollMail && (
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={onPollMail}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white px-3 text-xs font-medium text-[#1D1D1F] shadow-sm ring-1 ring-black/[0.06] transition-colors hover:bg-[#F5F5F7] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {busyAction === "poll" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5856D6]" />
+              ) : (
+                <Mail className="h-3.5 w-3.5 text-[#6E6E73]" />
+              )}
+              <span>Check Replies</span>
+            </button>
+          )}
+          {onSync && (
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={onSync}
+              className="apple-pill-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${
+                  busyAction === "sync" ? "animate-spin" : ""
+                }`}
+              />
+              <span>Sync Portal</span>
+            </button>
+          )}
+        </div>
       </header>
 
       {/* Interactive Multi-Agent Topology Stage */}
       <section className="apple-card overflow-x-auto">
-        <div className="agent-dot-grid relative min-w-[980px] aspect-[1120/470] w-full overflow-hidden">
+        <div className="agent-dot-grid relative h-[470px] min-w-[1040px] w-full overflow-hidden">
           {/* Subtle Indigo Ambient Radial Glow behind Reconciliation Engine */}
           <div
             aria-hidden="true"
@@ -1047,7 +1176,7 @@ export function AgentTopologyView({
                   top: `${(node.cy / VIEW_H) * 100}%`,
                   width: `${(NODE_W / VIEW_W) * 100}%`,
                 }}
-                className={`group absolute -translate-x-1/2 -translate-y-1/2 rounded-lg border bg-white p-4 text-left transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/45 ${
+                className={`group absolute flex h-[116px] -translate-x-1/2 -translate-y-1/2 flex-col justify-between rounded-lg border bg-white p-3.5 text-left transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/45 ${
                   selected
                     ? "border-[#5856D6] shadow-[0_0_0_3px_rgba(88,86,214,0.14),0_8px_20px_rgba(88,86,214,0.1)]"
                     : "border-black/[0.08] shadow-[0_2px_8px_rgba(0,0,0,0.04)] hover:border-[#5856D6]/50 hover:shadow-[0_6px_18px_rgba(0,0,0,0.07)]"
@@ -1202,10 +1331,14 @@ export function AgentTopologyView({
                     {Object.entries(stats.tables).map(([tbl, count]) => (
                       <span
                         key={tbl}
-                        className="rounded bg-[#F5F5F7] px-2 py-1 font-mono text-[11px] text-[#1D1D1F]"
+                        className="rounded bg-[#F5F5F7] px-2 py-1 text-[11px] text-[#1D1D1F]"
                       >
-                        {tbl}:{" "}
-                        <strong className="text-[#5856D6]">{count}</strong>
+                        <span className="font-medium">
+                          {humanizeTableName(tbl)}:
+                        </span>{" "}
+                        <strong className="font-mono text-[#5856D6]">
+                          {count}
+                        </strong>
                       </span>
                     ))}
                   </div>
@@ -1398,7 +1531,7 @@ export function AgentTopologyView({
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`rounded px-2 py-0.5 font-mono text-[10px] font-medium ${
+                        className={`rounded px-2 py-0.5 text-[10px] font-medium ${
                           item.isLive
                             ? "bg-[#5856D6]/10 text-[#5856D6]"
                             : "bg-[#F5F5F7] text-[#1D1D1F]"
@@ -1409,6 +1542,11 @@ export function AgentTopologyView({
                       <span className="font-medium text-[#6E6E73]">
                         {item.actor}
                       </span>
+                      {item.count > 1 && (
+                        <span className="rounded bg-[#F5F5F7] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#5856D6]">
+                          ×{item.count}
+                        </span>
+                      )}
                     </div>
                     {item.summary && (
                       <div className="truncate text-[12px] text-[#1D1D1F]">
@@ -1419,9 +1557,13 @@ export function AgentTopologyView({
                             className="text-left text-[#5856D6] hover:underline"
                           >
                             {item.summary}
+                            {item.count > 1 ? ` (×${item.count})` : ""}
                           </button>
                         ) : (
-                          item.summary
+                          <span>
+                            {item.summary}
+                            {item.count > 1 ? ` (×${item.count})` : ""}
+                          </span>
                         )}
                       </div>
                     )}

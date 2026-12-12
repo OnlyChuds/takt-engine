@@ -810,7 +810,11 @@ def _detect_line_stop_risk(
         if b.get("source_file") and mat not in stock_source_by_mat:
             stock_source_by_mat[mat] = str(b["source_file"])
         if b.get("batch"):
-            batches_by_id[str(b["batch"]).strip()] = b
+            bid = str(b["batch"]).strip()
+            if bid in batches_by_id:
+                batches_by_id[bid]["quantity"] = float(batches_by_id[bid].get("quantity") or 0.0) + qty
+            else:
+                batches_by_id[bid] = {**b, "quantity": qty}
 
     # 3. Stock adjustments from Failed AQL inspection_report & receiving_scan corrections
     adjustments: dict[str, float] = defaultdict(float)
@@ -858,8 +862,11 @@ def _detect_line_stop_risk(
                 mat = gr.get("material_id")
                 has_hw, eff_qty = _resolve_scan_qty_for_gr(ej, mat)
                 qty_rec = float(gr.get("qty_received") or 0.0)
+                existing_batch_qty = max(0.0, float(batches_by_id[gr_no].get("quantity") or 0.0))
                 if mat and eff_qty is not None and (has_hw or abs(qty_rec - eff_qty) > 1.0) and qty_rec > eff_qty:
-                    delta = qty_rec - eff_qty
+                    delta = min(qty_rec - eff_qty, existing_batch_qty)
+                    if delta <= 0:
+                        continue
                     adjustments[mat] += delta
                     scan_sid = str(gr.get("supplier_id") or doc.get("supplier_id") or "").strip()
                     scan_sup_name = ctx.suppliers.get(scan_sid, {}).get("name") or (scan_sid or "supplier")
@@ -1831,7 +1838,7 @@ def _detect_execution_gap(
         loc, quote = _extract_quote(ct.get("verbatim_clauses_json"), ("shutdown", "holiday", "notice", "cny", "nov"))
         evidence = [
             _make_evidence(
-                ct.get("source_file") or "contract_terms",
+                ct.get("source_file") or "",
                 loc,
                 f"Contractual shutdown notice deadline ({ct.get('contract_no') or ''})",
                 "0 shutdown notices received in portal",
@@ -1926,6 +1933,35 @@ def _cancelled_reversal_counts(
         elif len(lines) == 1:
             reversed_lines.add((po, next(iter(lines))))
     return reversed_lines, {}
+
+
+def _filter_reversed_po_lines(
+    db: TaktDB,
+    sid: str,
+    rows: list[Any],
+) -> list[Any]:
+    """Filter out PO lines cancelled by negative reversal lines (e.g. po_line +50)."""
+    if not rows:
+        return []
+    reversed_lines, triple_counts = _cancelled_reversal_counts(db, sid)
+    if not reversed_lines and not triple_counts:
+        return list(rows)
+    kept: list[Any] = []
+    for r in rows:
+        po_no = str(r["po_number"] or "").strip()
+        line_str = str(r["po_line"] or "").strip()
+        mat = str(r["material_id"] or "").strip()
+        qty_abs = round(abs(float(r["quantity"] or 0.0)), 2)
+        triple = (po_no, mat, qty_abs)
+        if (po_no, line_str) in reversed_lines:
+            if triple_counts.get(triple, 0) > 0:
+                triple_counts[triple] -= 1
+            continue
+        if triple_counts.get(triple, 0) > 0:
+            triple_counts[triple] -= 1
+            continue
+        kept.append(r)
+    return kept
 
 
 def _compute_ld_for_supplier(
@@ -2052,14 +2088,18 @@ def _detect_commercial_leakage(
         owner_name, owner_email = owners.resolve_for_supplier(sid, prefer_buyer=False, escalate_on_vacancy=True)
         sup_contact, sup_email = owners.supplier_email(sid)
 
-        spend_rows = db.conn.execute(
-            """
-            SELECT quantity, unit_price, currency FROM purchase_orders
-            WHERE supplier_id = ? AND LOWER(COALESCE(status, '')) != 'cancelled'
-              AND COALESCE(order_date, '') >= ?
-            """,
-            (sid, cutoff_12m),
-        ).fetchall()
+        spend_rows = _filter_reversed_po_lines(
+            db,
+            sid,
+            db.conn.execute(
+                """
+                SELECT * FROM purchase_orders
+                WHERE supplier_id = ? AND LOWER(COALESCE(status, '')) != 'cancelled'
+                  AND COALESCE(order_date, '') >= ?
+                """,
+                (sid, cutoff_12m),
+            ).fetchall(),
+        )
         annual_spend_eur = round(
             sum(_to_eur(float(r["quantity"] or 0) * float(r["unit_price"] or 0), r["currency"], ctx.fx_to_eur) for r in spend_rows),
             2,
@@ -2073,7 +2113,7 @@ def _detect_commercial_leakage(
         loc, quote = _extract_quote(ct.get("verbatim_clauses_json"), ("renew", "expir", "term", "amendment", "list price"))
         evidence = [
             _make_evidence(
-                ct.get("source_file") or "contract_terms",
+                ct.get("source_file") or "",
                 loc,
                 f"Contract renewal / expiry cliff ({ct.get('contract_no') or ''})",
                 f"12m spend €{annual_spend_eur:,.0f}",
@@ -2083,7 +2123,7 @@ def _detect_commercial_leakage(
             )
         ]
         if ld_info:
-            po_src = ld_info["late_lines"][0].get("source_file") or "purchase_orders"
+            po_src = ld_info["late_lines"][0].get("source_file") or ""
             evidence.append(
                 _make_evidence(
                     po_src,
@@ -2235,7 +2275,7 @@ def _detect_commercial_leakage(
                 float(doc.get("confidence") or 0.95),
             ),
             _make_evidence(
-                ct.get("source_file") or "contract_terms",
+                ct.get("source_file") or "",
                 act_loc,
                 f"Active Signed Contract Baseline ({ct.get('contract_no') or ''})",
                 f"LD {(act_ld_rate or 0)*100:.1f}%/wk (cap {(act_ld_cap or 0)*100:.0f}%)",
@@ -2308,13 +2348,17 @@ def _detect_commercial_leakage(
         }
         eff_date = _parse_date(ct.get("effective_date"))
 
-        po_rows = db.conn.execute(
-            """
-            SELECT * FROM purchase_orders
-            WHERE supplier_id = ? AND LOWER(COALESCE(status, '')) != 'cancelled'
-            """,
-            (sid,),
-        ).fetchall()
+        po_rows = _filter_reversed_po_lines(
+            db,
+            sid,
+            db.conn.execute(
+                """
+                SELECT * FROM purchase_orders
+                WHERE supplier_id = ? AND LOWER(COALESCE(status, '')) != 'cancelled'
+                """,
+                (sid,),
+            ).fetchall(),
+        )
 
         overpay_native = 0.0
         overpay_eur = 0.0
@@ -2537,7 +2581,7 @@ def _detect_commercial_leakage(
         top_po = drifted_lines[0]
         evidence = [
             _make_evidence(
-                ct.get("source_file") or "contract_terms",
+                ct.get("source_file") or "",
                 loc,
                 f"Contract pricing rule ({ct.get('contract_no') or ''})",
                 f"PO unit price {top_po['unit_price']} {currency}",
@@ -2688,7 +2732,7 @@ def _detect_commercial_leakage(
 
         evidence = [
             _make_evidence(
-                ct.get("source_file") or "contract_terms",
+                ct.get("source_file") or "",
                 loc,
                 f"Liquidated Damages Clause ({ct.get('contract_no') or ''})",
                 f"{ld['count']} late delivered lines (avg +{ld['avg_delay']:.1f}d, max +{ld['max_delay']}d)",
@@ -2787,6 +2831,7 @@ def _detect_commercial_leakage(
         mej = _loads_json(mdoc.get("extracted_json"), {})
         if not isinstance(mej, dict):
             continue
+        award_year = str(mej.get("award_year") or (ctx.as_of_date.year + 1))
         min_share = _as_float(mej.get("min_share_pct"), 20.0) or 20.0
         if min_share > 50.0 or min_share <= 0.0:
             min_share = 20.0
@@ -2940,10 +2985,10 @@ def _detect_commercial_leakage(
                 _make_evidence(
                     mdoc["source_file"],
                     m_loc,
-                    f"2027 Volume Award Rules ({mat_id}: {ann_vol:,.0f} pcs/yr)",
+                    f"{award_year} Volume Award Rules ({mat_id}: {ann_vol:,.0f} pcs/yr)",
                     ", ".join(f"{sp['name']} {sp['cur_share']:.0f}% (€{sp['cur_eur']:.2f})" for sp in supplier_profiles),
                     f"Min source share {min_share:.0f}%; target {primary_opt['name']} {opt_primary_share:.0f}% / {backup_opt['name']} {opt_backup_share:.0f}%",
-                    m_quote or f"Dual-source 2027 award for {mat_id} ({ann_vol:,.0f} pcs/yr).",
+                    m_quote or f"Dual-source {award_year} award for {mat_id} ({ann_vol:,.0f} pcs/yr).",
                     float(mdoc.get("confidence") or 0.95),
                 )
             ]
@@ -2964,11 +3009,11 @@ def _detect_commercial_leakage(
             if savings_eur > 500.0:
                 impact_eur = savings_eur
                 impact_lbl = f"€{savings_eur:,.0f}/yr savings (€{cur_spend_eur:,.0f} spend)"
-                title_str = f"2027 Sourcing Award Arbitrage: {mat_id} ({primary_opt['name']} {opt_primary_share:.0f}% saves €{savings_eur:,.0f}/yr)"
+                title_str = f"{award_year} Sourcing Award Arbitrage: {mat_id} ({primary_opt['name']} {opt_primary_share:.0f}% saves €{savings_eur:,.0f}/yr)"
             else:
                 impact_eur = savings_eur
                 impact_lbl = f"€{cur_spend_eur:,.0f}/yr competitive award ({ann_vol:,.0f} pcs)"
-                title_str = f"2027 Dual-Source Award Round: {mat_id} (€{cur_spend_eur:,.0f}/yr)"
+                title_str = f"{award_year} Dual-Source Award Round: {mat_id} (€{cur_spend_eur:,.0f}/yr)"
 
             options = [
                 {
@@ -2997,7 +3042,7 @@ def _detect_commercial_leakage(
                     "severity": "high" if (savings_eur >= 25000 or gates) else "medium",
                     "title": title_str,
                     "summary": (
-                        f"Sourcing memo {mdoc['source_file']} launches 2027 dual-source award for {mat_id} ({comp_desc}, {ann_vol:,.0f} pcs/yr, €{cur_spend_eur:,.0f}/yr): "
+                        f"Sourcing memo {mdoc['source_file']} launches {award_year} dual-source award for {mat_id} ({comp_desc}, {ann_vol:,.0f} pcs/yr, €{cur_spend_eur:,.0f}/yr): "
                         + " vs. ".join(f"{sp['name']} ({sp['cur_share']:.0f}% @ {sp['cur_lbl']})" for sp in supplier_profiles)
                         + (f". Shifting to {primary_opt['name']} ({opt_primary_share:.0f}% @ {primary_opt['best_lbl']}) yields €{savings_eur:,.0f}/yr." if savings_eur > 500 else ".")
                         + (f" Prerequisites: {'; '.join(gates)}." if gates else "")
@@ -3016,10 +3061,10 @@ def _detect_commercial_leakage(
                     "evidence_json": json.dumps(evidence, ensure_ascii=False),
                     "autonomy_policy_key": "contract_renewal",
                     "draft_to": owner_email,
-                    "draft_subject": f"DECISION PROPOSAL: 2027 Volume Award for {mat_id} ({comp_desc})",
+                    "draft_subject": f"DECISION PROPOSAL: {award_year} Volume Award for {mat_id} ({comp_desc})",
                     "draft_body": (
                         f"Hi {owner_name},\n\n"
-                        f"Per {mdoc['source_file']}, here is the 2027 dual-source comparison for {mat_id} ({ann_vol:,.0f} pcs/yr, min share {min_share:.0f}%):\n"
+                        f"Per {mdoc['source_file']}, here is the {award_year} dual-source comparison for {mat_id} ({ann_vol:,.0f} pcs/yr, min share {min_share:.0f}%):\n"
                         + "".join(f"- {sp['name']}: current {sp['cur_share']:.0f}% @ {sp['cur_lbl']} | best quoted {sp['best_share']:.0f}% @ {sp['best_lbl']} ({sp['qual_status']})\n" for sp in supplier_profiles)
                         + ("\nPrerequisites before award confirmation:\n- " + "\n- ".join(gates) + "\n" if gates else "")
                         + f"\nRecommended action: {options[0]['label']}.\n\n"
@@ -3058,10 +3103,16 @@ def _detect_erp_governance(
     cases: list[dict[str, Any]] = []
     by_gr, by_dn, by_po = gr_indexes
 
-    batch_by_gr = {
-        str(r["batch"]).strip(): dict(r)
-        for r in db.conn.execute("SELECT * FROM stock_batches WHERE batch IS NOT NULL").fetchall()
-    }
+    batch_by_gr: dict[str, dict[str, Any]] = {}
+    for r in db.conn.execute("SELECT * FROM stock_batches WHERE batch IS NOT NULL").fetchall():
+        bid = str(r["batch"]).strip()
+        if not bid:
+            continue
+        qty = float(r["quantity"] or 0.0)
+        if bid in batch_by_gr:
+            batch_by_gr[bid]["quantity"] = float(batch_by_gr[bid].get("quantity") or 0.0) + qty
+        else:
+            batch_by_gr[bid] = {**dict(r), "quantity": qty}
     it_name, it_email = owners.find_by_role("it & systems", "systems", "plant manager")
     qual_name, qual_email = owners.find_by_role("quality & compliance", "supplier quality")
     plant_name, plant_email = owners.find_by_role("plant manager", "it & systems")
@@ -3457,7 +3508,7 @@ def _detect_erp_governance(
             )
 
         retro_label = (
-            f"Execute PP-07 retroactive extension with {owner_name} + {qual_name} ({retro_remaining}d left in {retro_days}d window)"
+            f"Execute retroactive conditional-release extension with {owner_name} + {qual_name} ({retro_remaining}d left in {retro_days}d window)"
             if in_retro_window
             else f"Escalate to {owner_name} for written exception & fast-track PPAP review with {qual_name}"
         )

@@ -3,6 +3,7 @@
 import React from "react";
 import { ArrowRight, RefreshCw } from "lucide-react";
 import { formatEur, formatNumber, formatTimeAgo } from "@/lib/api";
+import { humanizeUrgency } from "@/lib/format";
 import type {
   DashboardData,
   ExecutiveBrief,
@@ -48,15 +49,15 @@ export function ExecutiveBriefView({
   onRefreshBrief,
   onJumpToCase,
 }: ExecutiveBriefViewProps) {
-  const asOfDate = brief?.metrics?.as_of_date || dashboard?.as_of_date || "—";
+  const asOfDate = dashboard?.as_of_date || brief?.metrics?.as_of_date || "—";
   const atRiskCount =
-    brief?.metrics?.at_risk_parts ?? dashboard?.at_risk_parts ?? null;
+    dashboard?.at_risk_parts ?? brief?.metrics?.at_risk_parts ?? null;
   const lineStopExposure =
-    brief?.metrics?.line_stop_exposure_eur ?? dashboard?.line_stop_exposure_eur;
+    dashboard?.line_stop_exposure_eur ?? brief?.metrics?.line_stop_exposure_eur;
   const recoverableCash =
-    brief?.metrics?.recoverable_eur ?? dashboard?.recoverable_eur;
+    dashboard?.recoverable_eur ?? brief?.metrics?.recoverable_eur;
   const spendAtRisk =
-    brief?.metrics?.spend_at_risk_eur ?? dashboard?.spend_at_risk_eur;
+    dashboard?.spend_at_risk_eur ?? brief?.metrics?.spend_at_risk_eur;
 
   const stockRows = dashboard?.stock_summary ?? [];
   const priorities = brief?.line_down_priorities ?? [];
@@ -78,6 +79,19 @@ export function ExecutiveBriefView({
               <>
                 <span>·</span>
                 <span>{formatTimeAgo(brief.generated_at)}</span>
+              </>
+            )}
+            {brief?.cached && (
+              <>
+                <span>·</span>
+                <button
+                  type="button"
+                  onClick={onRefreshBrief}
+                  disabled={loading}
+                  className="rounded bg-[#F5F5F7] px-2 py-0.5 text-[11px] font-medium text-[#5856D6] transition-colors hover:bg-[#5856D6]/10 disabled:opacity-50"
+                >
+                  Cached · Refresh
+                </button>
               </>
             )}
           </div>
@@ -220,7 +234,7 @@ export function ExecutiveBriefView({
                                 item.urgency
                               )}`}
                             />
-                            {item.urgency}
+                            {humanizeUrgency(item.urgency)}
                           </span>
                         </div>
                         <p className="text-[13px] text-[#1D1D1F]">
@@ -386,7 +400,10 @@ export function ExecutiveBriefView({
                           <div className="text-xs leading-relaxed text-[#6E6E73]">
                             {decision.recommendation}
                           </div>
-                          {(decision.supplier_ask || decision.our_give) && (
+                          {(decision.supplier_ask ||
+                            decision.our_give ||
+                            decision.validation_owner ||
+                            decision.prerequisite) && (
                             <dl className="mt-2 space-y-1 text-[11px]">
                               {decision.supplier_ask && (
                                 <div>
@@ -405,6 +422,26 @@ export function ExecutiveBriefView({
                                   </span>
                                   <span className="text-[#1D8348]">
                                     {decision.our_give}
+                                  </span>
+                                </div>
+                              )}
+                              {decision.validation_owner && (
+                                <div>
+                                  <span className="font-medium text-[#6E6E73]">
+                                    Validation Owner:{" "}
+                                  </span>
+                                  <span className="text-[#1D1D1F]">
+                                    {decision.validation_owner}
+                                  </span>
+                                </div>
+                              )}
+                              {decision.prerequisite && (
+                                <div>
+                                  <span className="font-medium text-[#6E6E73]">
+                                    Prerequisite:{" "}
+                                  </span>
+                                  <span className="text-[#6E6E73]">
+                                    {decision.prerequisite}
                                   </span>
                                 </div>
                               )}

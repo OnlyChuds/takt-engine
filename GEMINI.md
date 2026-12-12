@@ -3,60 +3,47 @@
 Read this file and [docs/INSIGHTS.md](docs/INSIGHTS.md) before designing, coding, or making product decisions.
 
 ## 1. Context & Key Reference Files
-- `docs/CHALLENGE.md` — Hackathon rules, constraints, portal API, Acme team personas, deliverables, and judging criteria.
-- `docs/INSIGHTS.md` — Verified data anomalies, contract terms, financial bleed, and customer/supplier interview findings. **Keep this updated whenever new interview replies or data discoveries arrive.**
-- `docs/PLAN.md` — Living milestone & implementation roadmap.
-- `docs/openapi.json` — Raw OpenAPI 3.1 spec for the Acme Supplier Portal API.
-- `acme-data/` — Local extracted snapshot of the portal data (`files_manifest.json` tracks SHA-256 checksums). **Treat `acme-data/` as read-only raw input; never edit files inside it.**
+- [README.md](README.md) — Architecture, Live Pilot Scorecard, API routes, quickstart, and docs index.
+- [docs/CHALLENGE.md](docs/CHALLENGE.md) — Hackathon rules, constraints, portal API, Acme team personas, deliverables, and judging criteria.
+- [docs/INSIGHTS.md](docs/INSIGHTS.md) — Verified data anomalies, contract terms, financial waterfall, stakeholder interviews, and live email learnings. **Keep updated as replies or portal drops arrive.**
+- [docs/PITCH_EMAIL_DISCOVERIES.md](docs/PITCH_EMAIL_DISCOVERIES.md) — Executive pitch dossier, launch film beats, live concessions, and DACH Auto Tier-2/3 + PE GTM thesis.
+- [docs/MARKET_AND_IMPLEMENTATION_RESEARCH.md](docs/MARKET_AND_IMPLEMENTATION_RESEARCH.md) — Competitive benchmark (`Lio`, `Tacto`, `Didero`, `Pactum`, OEMs), open-source/hackathon builds, and academic ML/OR citations.
+- [docs/AGENT_PERFORMANCE_REPORT.md](docs/AGENT_PERFORMANCE_REPORT.md) — Live system health, case breakdown, and autonomous email KPI snapshot.
+- [docs/PLAN.md](docs/PLAN.md) — Completed Milestones 0–5 & iteration log.
+- [docs/openapi.json](docs/openapi.json) — Raw OpenAPI 3.1 spec for the Supplier Portal API.
+- `acme-data/` — Immutable local snapshot of portal data (`files_manifest.json` tracks SHA-256 checksums). **Never edit files inside it.**
 
 ## 2. Hard Hackathon Constraints (Never Violate)
-1. **Agents must do real work:** AI reads, decides, and acts (e.g., emails suppliers, reconciles multimodal docs, triggers approvals/updates). A static dashboard on top of a spreadsheet is not enough.
-2. **Zero hardcoding to Acme:** Acme is Pilot Customer #1, not the product. Never hardcode Acme's part IDs, supplier names, column names, contract clauses, or anomalies into business logic. Everything must generalize to unseen live syncs and new manufacturers.
-3. **Real product, no mockups:** Every demo metric, discrepancy, document citation, and email thread must run live on real customer data.
-4. **Confidentiality & Secrets:** Never commit `.env`, `archive.zip`, or `acme-data/` (all gitignored). Never leak portal tokens or Acme data outside the team.
-5. **Email sender rule:** Suppliers and Acme staff only reply to email addresses registered in Portal **Settings → Mail Senders**.
+1. **Agents must do real work:** AI reads, decides, and acts (emails suppliers, reconciles multimodal docs, triggers approvals/updates). A static dashboard is not enough.
+2. **Zero hardcoding to Acme:** Acme is Pilot Customer #1, not the product. Never hardcode Acme part IDs, supplier names, column names, contract clauses, or anomalies into business logic or UI.
+3. **Real product, no mockups:** Every metric, discrepancy, document citation, and SMTP/IMAP email thread must run live on real customer data.
+4. **Confidentiality & Secrets:** Never commit `.env`, `archive.zip`, `acme-data/`, or `backend/data/` (all gitignored). Never leak portal tokens or Acme data outside the team.
+5. **Email sender rule:** Suppliers and Acme staff only reply to addresses registered in Portal **Settings → Mail Senders**.
 
-## 3. Target Repository Layout (Grow Into This Cleanly)
+## 3. Repository Layout
 ```text
 .
-├── GEMINI.md             # This agent operating guide
-├── README.md             # Project overview, architecture & quickstart
-├── .env.example          # Template for required credentials
-├── .env                  # PORTAL_BASE_URL, PORTAL_TOKEN, LLM/email keys (gitignored)
+├── GEMINI.md             # Agent operating guide
+├── README.md             # Project overview, scorecard, architecture & quickstart
+├── .env.example / .env   # Template & local secrets (gitignored)
 ├── acme-data/            # Immutable raw portal mirror (gitignored)
-├── docs/                 # Architecture diagram, specs, insights, plans
-│   ├── architecture.svg
-│   ├── CHALLENGE.md
-│   ├── INSIGHTS.md
-│   ├── PLAN.md
-│   └── openapi.json
-├── backend/              # FastAPI API, sync worker, extraction, canonical DB, agents
-│   ├── app/
-│   │   ├── sync/         # Checksum-gated portal sync + schema mapper
-│   │   ├── extract/      # Multimodal/multilingual PDF/image/XLSX structured extraction
-│   │   ├── store/        # Canonical SQL tables + selective Hybrid RAG index
-│   │   ├── detect/       # Deterministic reconciliation & risk/leakage detectors
-│   │   ├── agents/       # Action agents (chasing, negotiation, governance, triage)
-│   │   ├── comms/        # Outbound/inbound email loop + thread state tracking
-│   │   └── api/          # REST + SSE endpoints for frontend
-│   └── tests/            # Unit & integration tests
-├── frontend/             # Next.js Action Inbox / Agent Command Center UI
-└── scripts/              # Reusable CLI/dev utilities (sync, seed, inspect)
+├── docs/                 # architecture.svg, CHALLENGE.md, INSIGHTS.md, PITCH_EMAIL_DISCOVERIES.md, MARKET_AND_IMPLEMENTATION_RESEARCH.md, AGENT_PERFORMANCE_REPORT.md, PLAN.md, openapi.json
+├── backend/              # FastAPI API, sync, extract, store/metrics, detect, agents, comms, tests (34/34)
+├── frontend/             # Next.js 15 Action Inbox / Agent Command Center UI
+└── scripts/              # Reusable CLI/dev utilities (run_pipeline.py, discovery_mail.py, generate_architecture_svg.py)
 ```
 
 ## 4. Architecture & Latency Principles
-- **Extract-Once, Query-Fast:** Run checksum-gated ingestion and multimodal structured extraction *asynchronously on sync/event*, not on UI click. Store typed fields in canonical SQL; reserve Hybrid RAG (FTS + embeddings) for unstructured contract clauses, policies, and email threads.
-- **Deterministic First, LLM Second:** Use SQL/Python for exact math (stock run-out, price deltas, liquidated damages, missing confirmations). Reserve fast models for extraction/parsing and reasoning models for complex decisions/negotiations.
-- **Source Grounding Everywhere:** Every extracted record, flagged anomaly, and agent action must persist `source_file`, `locator` (page/row/field), `confidence`, and `trace` so the UI shows verifiable proof.
-- **Policy-Driven Guardrails:** Autonomy thresholds (auto-act vs. 1-click human approval) must be stored as customer-configurable policy data, not hardcoded conditionals.
+- **Extract-Once, Query-Fast:** Run checksum-gated ingestion and multimodal extraction *asynchronously on sync*, not on UI click. Persist typed fields in canonical SQL (`takt.db`); use Hybrid RAG (`FTS5` + 768-dim `gemini-embedding-001`) for unstructured contracts, policies, and threads.
+- **Deterministic First, LLM Second:** Keep all stock cover, BOM, price-delta, liquidated-damage, and portfolio KPI math (`backend/app/store/metrics.py`, `detect/detector.py`) 100% deterministic in Python/SQL; scope Gemini to extraction, embeddings, bilingual drafting, reply parsing, and executive narrative.
+- **Source Grounding Everywhere:** Persist `source_file`, `locator`, `verbatim_quote`, `confidence`, and `trace` on every extracted record, anomaly, and action.
+- **Policy-Driven Guardrails:** Enforce `policies.autonomy_mode` (`auto_act` vs. `human_approve`), `threshold_eur` caps, turn limits, and anti-impersonation sanitization in code/data—never bypass in production.
 
-## 5. Portal API & Data Quirks to Remember
-- Auth header: `Authorization: Bearer $PORTAL_TOKEN`.
-- Incremental sync: poll `GET /api/v1/files` and compare `sha256` before downloading `GET /api/v1/files/{path}`.
-- Files intentionally vary in delimiters (`;`, `,`), encodings (`utf-8-sig`), number formats (`3,3300`), date formats (`MM/DD/YYYY` vs ISO), languages (`en`, `de`, `pl`, `zh`, `ko`), and scan quality (handwritten corrections on delivery notes, scanned contracts).
-- Timezone: `Europe/Berlin` (ISO 8601 with offset).
+## 5. Portal API & Data Quirks
+- Auth: `Authorization: Bearer $PORTAL_TOKEN`; incremental sync via `GET /api/v1/files` (`sha256`) → `GET /api/v1/files/{path}`.
+- Files vary across delimiters (`;`, `,`), encodings (`utf-8-sig`), number formats (`3,3300`, `10,000`, `80.000`), dates (`MM/DD/YYYY` vs ISO), languages (`en`, `de`, `pl`, `zh`, `ko`), handwritten scans, and `.docx`/`.xlsx`/`.pdf`/`.json` artifacts. Timezone: `Europe/Berlin`.
 
 ## 6. Agent Hygiene Rules
-- Before editing code, inspect existing modules and keep responsibilities strictly separated (`sync`, `extract`, `store`, `detect`, `agents`, `comms`, `api`).
-- Do not create throwaway scripts in the repo root; put reusable utilities in `scripts/`.
-- Verify every backend change with tests or live endpoint checks against real `acme-data/` records.
+- Keep backend module boundaries strictly separated (`sync`, `extract`, `store`, `detect`, `agents`, `comms`, `api`).
+- Never leave throwaway scripts in the repo root; put utilities in `scripts/`.
+- Verify backend edits with `.venv/bin/python -m unittest discover -s backend/tests -v` and live endpoint checks.

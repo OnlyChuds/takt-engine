@@ -3,6 +3,7 @@ import type {
   CaseSummary,
   DashboardData,
   ExecutiveBrief,
+  FilePreviewData,
   PolicyItem,
   SearchHit,
   SseEvent,
@@ -16,10 +17,15 @@ export const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "").replace(
 );
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined && init?.body !== null) {
+    headers["Content-Type"] = "application/json";
+  }
+
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
-      "Content-Type": "application/json",
+      ...headers,
       ...(init?.headers || {}),
     },
     cache: "no-store",
@@ -47,6 +53,15 @@ export function caseDocumentUrl(id: number, inline = false): string {
 
 export function fetchWorkbook(id: number, signal: AbortSignal) {
   return apiFetch<WorkbookSheet[]>(`/api/case-documents/${id}/sheets`, { signal });
+}
+
+export function fetchFilePreview(
+  filePath: string,
+  locator?: string
+): Promise<FilePreviewData> {
+  const params = new URLSearchParams({ path: filePath });
+  if (locator) params.set("locator", locator);
+  return apiFetch<FilePreviewData>(`/api/files/preview?${params.toString()}`);
 }
 
 export function fetchDashboard(): Promise<DashboardData> {

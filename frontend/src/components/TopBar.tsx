@@ -39,6 +39,7 @@ export function TopBar({
   activeTab,
   onTabChange,
   dashboard,
+  workspace,
   sseConnected,
   busyAction,
   autopilotEnabled,
@@ -92,6 +93,16 @@ export function TopBar({
           <span className="font-display text-[16px] font-semibold tracking-[-0.025em] text-[#1D1D1F]">
             Takt
           </span>
+          <button
+            type="button"
+            onClick={onOpenOnboard}
+            title="Configure plant workspace"
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-md border border-black/[0.06] bg-[#F8F9FA] px-2.5 py-1 text-[11px] font-medium text-[#424245] transition-colors hover:border-[#5856D6]/30 hover:bg-white hover:text-[#1D1D1F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/35"
+          >
+            <span className="max-w-[150px] truncate">
+              {workspace?.company_name || "Pilot Plant"}
+            </span>
+          </button>
         </div>
 
         {/* Center: Segmented Control */}
@@ -132,8 +143,30 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Right: Compact ⌘K button, Workspace Popover Menu, Autopilot CTA */}
+        {/* Right: Live Sync Status, Compact ⌘K button, Workspace Popover Menu, Autopilot CTA */}
         <div className="flex shrink-0 items-center gap-2 lg:justify-self-end">
+          <div
+            title={sseConnected ? "Live SSE stream connected" : "Reconnecting live stream"}
+            className="hidden md:inline-flex h-8 items-center gap-2 rounded-md border border-black/[0.06] bg-[#F8F9FA] px-2.5 text-[11px] font-medium text-[#6E6E73]"
+          >
+            <span className="relative flex h-2 w-2">
+              {sseConnected && (
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#34C759] opacity-75" />
+              )}
+              <span
+                className={`relative inline-flex h-2 w-2 rounded-full ${
+                  sseConnected ? "bg-[#34C759]" : "bg-[#FF9500]"
+                }`}
+              />
+            </span>
+            {dashboard?.as_of_date ? (
+              <span className="font-mono text-[11px] tabular-nums text-[#1D1D1F]">
+                {dashboard.as_of_date}
+              </span>
+            ) : (
+              <span>{sseConnected ? "Live" : "Syncing"}</span>
+            )}
+          </div>
           <button
             type="button"
             onClick={onOpenSearch}

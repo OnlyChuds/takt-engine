@@ -96,6 +96,7 @@ class TaktDB:
         self.conn = sqlite3.connect(str(resolved), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA busy_timeout=5000;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self._init_schema()
         self._seed_policies()
@@ -519,7 +520,7 @@ class TaktDB:
         scores: dict[int, float] = {}
         rows_by_id: dict[int, sqlite3.Row] = {}
 
-        tokens = re.findall(r"[A-Za-z0-9_-]{2,}", query)
+        tokens = re.findall(r"\w{2,}", query, flags=re.UNICODE)
         if tokens:
             fts_query = " OR ".join(f'"{t}"' for t in tokens[:12])
             sql = """

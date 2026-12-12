@@ -111,7 +111,7 @@ class GeminiClient:
         client: httpx.AsyncClient,
     ) -> dict[str, Any]:
         url = f"{GEMINI_BASE_URL}/models/{model}:generateContent"
-        resp = await client.post(url, json=payload, headers={"x-goog-api-key": self.api_key})
+        resp = await client.post(url, headers={"x-goog-api-key": self.api_key}, json=payload)
         resp.raise_for_status()
         return resp.json()
 
@@ -219,7 +219,7 @@ class GeminiClient:
         async with httpx.AsyncClient(timeout=20.0) as client:
             for attempt in range(3):
                 try:
-                    resp = await client.post(url, json=payload, headers={"x-goog-api-key": self.api_key})
+                    resp = await client.post(url, headers={"x-goog-api-key": self.api_key}, json=payload)
                     resp.raise_for_status()
                     data = resp.json()
                     return [float(x) for x in data["embedding"]["values"]]

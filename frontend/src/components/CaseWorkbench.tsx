@@ -23,6 +23,12 @@ import {
   generateDraft,
   updateCaseStatus,
 } from "@/lib/api";
+import {
+  humanizeAction,
+  humanizeActor,
+  humanizeStatus,
+  humanizeTableName,
+} from "@/lib/format";
 import type {
   CaseDetail,
   CaseOption,
@@ -94,6 +100,45 @@ function statusPillInfo(status: string): {
     default:
       return null;
   }
+}
+
+function formatAuditDetailChips(
+  details: Record<string, unknown>
+): Array<{ label: string; value: string }> {
+  const chips: Array<{ label: string; value: string }> = [];
+  for (const [key, rawVal] of Object.entries(details || {})) {
+    if (rawVal === null || rawVal === undefined || rawVal === "") continue;
+    if (key === "tables" && typeof rawVal === "object") {
+      const tblEntries = Object.entries(rawVal as Record<string, unknown>)
+        .slice(0, 4)
+        .map(([t, c]) => `${humanizeTableName(t)}: ${String(c)}`)
+        .join(", ");
+      if (tblEntries) chips.push({ label: "Tables", value: tblEntries });
+      continue;
+    }
+    if (key === "old_status" || key === "new_status") {
+      chips.push({
+        label: key === "old_status" ? "From" : "To",
+        value: humanizeStatus(String(rawVal)),
+      });
+      continue;
+    }
+    if (typeof rawVal === "object") {
+      const nested = Object.entries(rawVal as Record<string, unknown>)
+        .slice(0, 3)
+        .map(([nk, nv]) => `${humanizeTableName(nk)}: ${String(nv)}`)
+        .join(" · ");
+      if (nested) {
+        chips.push({ label: humanizeTableName(key), value: nested });
+      }
+      continue;
+    }
+    chips.push({
+      label: humanizeTableName(key),
+      value: String(rawVal),
+    });
+  }
+  return chips;
 }
 
 function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
@@ -353,20 +398,20 @@ export function CaseWorkbench({
 
   if (loading && !caseDetail) {
     return (
-      <main className="flex-1 min-w-0 overflow-y-auto bg-white p-6">
+      <section className="flex-1 min-w-0 overflow-y-auto bg-white p-6">
         <div className="flex h-full min-h-[340px] flex-col items-center justify-center gap-3 text-[#6E6E73]">
           <Loader2 className="h-5 w-5 animate-spin text-[#5856D6]" />
           <p className="font-display text-[13px] font-medium">
             Loading workbench...
           </p>
         </div>
-      </main>
+      </section>
     );
   }
 
   if (!caseDetail && totalCases === 0) {
     return (
-      <main className="flex-1 min-w-0 overflow-y-auto bg-white">
+      <section className="flex-1 min-w-0 overflow-y-auto bg-white">
         <div className="mx-auto flex min-h-full max-w-xl flex-col items-center justify-center px-8 py-16 text-center">
           <h1 className="font-display text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[#1D1D1F]">
             Supply ground truth, reconciled.
@@ -405,13 +450,13 @@ export function CaseWorkbench({
             )}
           </div>
         </div>
-      </main>
+      </section>
     );
   }
 
   if (!caseDetail) {
     return (
-      <main className="flex-1 min-w-0 overflow-y-auto bg-white p-6">
+      <section className="flex-1 min-w-0 overflow-y-auto bg-white p-6">
         <div className="mx-auto flex h-full min-h-[360px] max-w-md flex-col items-center justify-center px-6 py-12 text-center">
           <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-lg bg-[#F5F5F7] text-[#6E6E73]">
             <Inbox className="h-5 w-5" />
@@ -423,7 +468,7 @@ export function CaseWorkbench({
             Choose an item from the Queue to review proof and act.
           </p>
         </div>
-      </main>
+      </section>
     );
   }
 
@@ -478,6 +523,8 @@ export function CaseWorkbench({
     }, 250);
   };
 
+  const caseLabel = caseDetail.title || caseDetail.case_id;
+
   const handleStatusUpdate = async (nextStatus: "resolved" | "dismissed") => {
     const note = nextStatus === "resolved"
       ? window.prompt("What confirms resolution? Cite the decision, signed document or receipt.")?.trim()
@@ -494,7 +541,7 @@ export function CaseWorkbench({
       await onRefreshCase(caseDetail.case_id);
       onNotify(
         "success",
-        `Case ${caseDetail.case_id} marked as ${nextStatus}.`
+        `"${caseLabel}" marked as ${humanizeStatus(nextStatus)}.`
       );
     } catch (err) {
       onNotify(
@@ -506,12 +553,16 @@ export function CaseWorkbench({
     }
   };
 
-  const handleRegenerateDraft = async () => {
+  const handleRegenerateDraft = async (overrideInstruction?: string) => {
+    const instructionToUse =
+      overrideInstruction !== undefined
+        ? overrideInstruction
+        : customInstruction;
     setRegenerating(true);
     try {
       const updated = await generateDraft(
         caseDetail.case_id,
-        customInstruction.trim() || undefined,
+        instructionToUse.trim() || undefined,
         draftTo.trim() || undefined
       );
       draftDirtyRef.current = false;
@@ -521,7 +572,7 @@ export function CaseWorkbench({
       setDraftSubject(updated.draft_subject ?? "");
       setDraftBody(updated.draft_body ?? "");
       await onRefreshCase(caseDetail.case_id);
-      onNotify("success", `Draft regenerated for ${caseDetail.case_id}.`);
+      onNotify("success", `Draft regenerated for "${caseLabel}".`);
     } catch (err) {
       onNotify(
         "error",
@@ -547,8 +598,8 @@ export function CaseWorkbench({
       onNotify(
         "success",
         sendEmail
-          ? `Approved and sent email for ${caseDetail.case_id}.`
-          : `Approved and logged decision for ${caseDetail.case_id}.`
+          ? `Approved and sent email for "${caseLabel}".`
+          : `Approved decision for "${caseLabel}".`
       );
     } catch (err) {
       onNotify(
@@ -591,7 +642,7 @@ export function CaseWorkbench({
   });
 
   return (
-    <main className="flex-1 min-w-0 overflow-y-auto bg-white">
+    <section className="flex-1 min-w-0 overflow-y-auto bg-white">
       <div className="mx-auto max-w-3xl space-y-6 p-6">
         {/* Flat Decluttered Header */}
         <header className="space-y-3">
@@ -775,9 +826,31 @@ export function CaseWorkbench({
         {/* Courses of Action — Flat Hairline Section, No Outer Card */}
         {orderedOptions.length > 0 && (
           <section className="space-y-3 border-t border-black/[0.06] pt-6">
-            <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
-              Courses of Action
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+                Courses of Action
+              </h2>
+              {selectedOptionId && !isClosedCase && customInstruction.trim() && (
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-[#6E6E73]">
+                    Selected — click Regenerate to update draft
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => {
+                      void handleRegenerateDraft(customInstruction);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md bg-[#5856D6]/10 px-2.5 py-1 text-[11px] font-medium text-[#5856D6] transition-colors hover:bg-[#5856D6]/15 disabled:opacity-50"
+                  >
+                    {regenerating && (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    )}
+                    Draft this option
+                  </button>
+                </div>
+              )}
+            </div>
 
             <div
               role="radiogroup"
@@ -837,6 +910,108 @@ export function CaseWorkbench({
           </section>
         )}
 
+        {/* Chronological Live Thread & Extracted Commitment — Above Draft when active */}
+        {sortedThreads.length > 0 && (
+          <section
+            id="case-thread"
+            className="space-y-4 border-t border-black/[0.06] pt-6"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
+                Live Thread &amp; Extracted Commitment
+              </h2>
+              <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                {sortedThreads.length}
+              </span>
+            </div>
+
+            <div className="divide-y divide-black/[0.06]">
+              {sortedThreads.map((msg) => {
+                const isInbound =
+                  (msg.direction || "").toLowerCase() === "inbound";
+                const isStakeholder =
+                  isInbound &&
+                  Boolean(caseDetail.owner_email) &&
+                  msg.from_email?.toLowerCase() ===
+                    caseDetail.owner_email?.toLowerCase();
+                return (
+                  <article
+                    key={msg.id || msg.message_id}
+                    className={`py-4 first:pt-0 last:pb-0 ${
+                      isInbound
+                        ? "border-l-2 border-l-[#5856D6] pl-3.5"
+                        : ""
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                            isInbound
+                              ? isStakeholder
+                                ? "bg-[#FF9500]/12 text-[#B25000]"
+                                : "bg-[#5856D6]/10 text-[#5856D6]"
+                              : "bg-[#F5F5F7] text-[#6E6E73]"
+                          }`}
+                        >
+                          {isInbound
+                            ? isStakeholder
+                              ? "Stakeholder"
+                              : "Supplier"
+                            : "Takt Agent"}
+                        </span>
+                        <span className="font-mono text-[11px] text-[#1D1D1F]">
+                          {msg.from_email}
+                        </span>
+                        <span className="text-[#6E6E73]">→</span>
+                        <span className="font-mono text-[11px] text-[#6E6E73]">
+                          {msg.to_email}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                          {formatTimeAgo(msg.timestamp)}
+                        </span>
+                        {isInbound && (
+                          <button
+                            type="button"
+                            onClick={() => handleDraftFollowUp(msg)}
+                            className="inline-flex items-center gap-1 rounded-md bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF]"
+                          >
+                            <Reply className="h-3 w-3 text-[#6E6E73]" />
+                            Reply
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {msg.subject && (
+                      <div className="mt-2 font-display text-[13px] font-semibold text-[#1D1D1F]">
+                        {msg.subject}
+                      </div>
+                    )}
+
+                    <div className="mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-[#6E6E73]">
+                      {msg.body}
+                    </div>
+
+                    {!isInbound && caseDetail.documents?.filter(
+                      (doc) => doc.kind === "sent" && doc.thread_id === msg.id
+                    ).map((doc) => (
+                      <DocumentLink key={doc.id} file={doc} recipient={msg.to_email} />
+                    ))}
+
+                    {msg.parsed_update && (
+                      <ExtractedCommitmentStrip update={msg.parsed_update} />
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* Inline Draft & Approval — Flat Hairline Section */}
         <section
           ref={composerRef}
@@ -866,7 +1041,7 @@ export function CaseWorkbench({
             <div className="rounded-lg border border-black/[0.06] bg-[#F5F5F7] px-4 py-3 text-xs text-[#6E6E73]">
               This case is{" "}
               <span className="font-semibold text-[#1D1D1F]">
-                {caseDetail.status}
+                {humanizeStatus(caseDetail.status)}
               </span>
               . Composer actions are locked to prevent duplicate outreach.
             </div>
@@ -996,7 +1171,9 @@ export function CaseWorkbench({
               <button
                 type="button"
                 disabled={isBusy || isClosedCase}
-                onClick={handleRegenerateDraft}
+                onClick={() => {
+                  void handleRegenerateDraft();
+                }}
                 className="inline-flex items-center gap-2 rounded-md bg-[#F5F5F7] px-3 py-2 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {regenerating && (
@@ -1014,7 +1191,7 @@ export function CaseWorkbench({
                 {submittingMode === "log" && (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 )}
-                Log
+                Approve Only
               </button>
 
               <button
@@ -1035,93 +1212,6 @@ export function CaseWorkbench({
             </div>
           </div>
         </section>
-
-        {/* Chronological Thread — Flat Hairline Section */}
-        {sortedThreads.length > 0 && (
-          <section className="space-y-4 border-t border-black/[0.06] pt-6">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
-                Thread
-              </h2>
-              <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
-                {sortedThreads.length}
-              </span>
-            </div>
-
-            <div className="divide-y divide-black/[0.06]">
-              {sortedThreads.map((msg) => {
-                const isInbound =
-                  (msg.direction || "").toLowerCase() === "inbound";
-                return (
-                  <article
-                    key={msg.id || msg.message_id}
-                    className="py-4 first:pt-0 last:pb-0"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span
-                          className={`h-2 w-2 rounded-full ${
-                            isInbound ? "bg-[#5856D6]" : "bg-[#AEAEB2]"
-                          }`}
-                        />
-                        <span
-                          className={`font-semibold ${
-                            isInbound ? "text-[#5856D6]" : "text-[#6E6E73]"
-                          }`}
-                        >
-                          {isInbound ? "Inbound" : "Outbound"}
-                        </span>
-                        <span className="font-mono text-[11px] text-[#1D1D1F]">
-                          {msg.from_email}
-                        </span>
-                        <span className="text-[#6E6E73]">→</span>
-                        <span className="font-mono text-[11px] text-[#6E6E73]">
-                          {msg.to_email}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-3">
-                        <span className="font-mono text-[11px] tabular-nums text-[#6E6E73]">
-                          {formatTimeAgo(msg.timestamp)}
-                        </span>
-                        {isInbound && (
-                          <button
-                            type="button"
-                            onClick={() => handleDraftFollowUp(msg)}
-                            className="inline-flex items-center gap-1 rounded-md bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#EAEAEF]"
-                          >
-                            <Reply className="h-3 w-3 text-[#6E6E73]" />
-                            Reply
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {msg.subject && (
-                      <div className="mt-2 font-display text-[13px] font-semibold text-[#1D1D1F]">
-                        {msg.subject}
-                      </div>
-                    )}
-
-                    <div className="mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-[#6E6E73]">
-                      {msg.body}
-                    </div>
-
-                    {!isInbound && caseDetail.documents?.filter(
-                      (doc) => doc.kind === "sent" && doc.thread_id === msg.id
-                    ).map((doc) => (
-                      <DocumentLink key={doc.id} file={doc} recipient={msg.to_email} />
-                    ))}
-
-                    {msg.parsed_update && (
-                      <ExtractedCommitmentStrip update={msg.parsed_update} />
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          </section>
-        )}
 
         {/* Audit Log — Flat Hairline Section */}
         {sortedAudit.length > 0 && (
@@ -1146,38 +1236,54 @@ export function CaseWorkbench({
 
             {auditOpen && (
               <div className="mt-2 divide-y divide-black/[0.06]">
-                {sortedAudit.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="flex flex-col justify-between gap-2 py-3 text-xs sm:flex-row sm:items-start"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-[#1D1D1F]">
-                          {entry.actor}
-                        </span>
-                        <span className="font-mono text-[11px] text-[#6E6E73]">
-                          {entry.action}
-                        </span>
-                      </div>
-                      {entry.details &&
-                        Object.keys(entry.details).length > 0 && (
-                          <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-[11px] text-[#6E6E73]">
-                            {JSON.stringify(entry.details)}
-                          </pre>
+                {sortedAudit.map((entry) => {
+                  const detailChips = formatAuditDetailChips(
+                    entry.details || {}
+                  );
+                  return (
+                    <div
+                      key={entry.id}
+                      className="flex flex-col justify-between gap-2 py-3 text-xs sm:flex-row sm:items-start"
+                    >
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium text-[#1D1D1F]">
+                            {humanizeActor(entry.actor)}
+                          </span>
+                          <span className="rounded bg-[#F5F5F7] px-2 py-0.5 text-[11px] font-medium text-[#424245]">
+                            {humanizeAction(entry.action)}
+                          </span>
+                        </div>
+                        {detailChips.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {detailChips.map((chip, cIdx) => (
+                              <span
+                                key={`${chip.label}-${cIdx}`}
+                                className="inline-flex items-center gap-1 rounded bg-[#F8F9FA] px-2 py-0.5 text-[11px] text-[#6E6E73]"
+                              >
+                                <span className="font-medium text-[#424245]">
+                                  {chip.label}:
+                                </span>
+                                <span className="font-mono text-[#1D1D1F]">
+                                  {chip.value}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
                         )}
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#6E6E73]">
+                        {formatTimeAgo(entry.timestamp)}
+                      </span>
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#6E6E73]">
-                      {formatTimeAgo(entry.timestamp)}
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
         )}
       </div>
-    </main>
+    </section>
   );
 }
 

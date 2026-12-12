@@ -296,7 +296,7 @@ class MailClient:
 
     def fetch_messages(
         self,
-        from_filter: str | None = "suppliers.juliansibbing.de",
+        from_filter: str | None = None,
         limit: int = 50,
         include_junk: bool = True,
         skip_message_ids: set[str] | None = None,

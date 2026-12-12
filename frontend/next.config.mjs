@@ -4,6 +4,9 @@ const backendUrl = (
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  experimental: {
+    proxyTimeout: 180000,
+  },
   images: {
     unoptimized: true,
   },
