@@ -382,7 +382,9 @@ export function AgentTopologyView({
       liveActions.has("portal_sync") ||
       liveActions.has("sync_completed");
     const extractHot =
-      busyAction === "sync" || liveActions.has("extract_priority_documents");
+      busyAction === "sync" ||
+      liveActions.has("extract_priority_documents") ||
+      liveActions.has("extract_completed");
     const guardrailHot =
       liveActions.has("resolved_by_erp_sync") ||
       liveActions.has("case_status_changed") ||
