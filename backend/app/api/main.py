@@ -59,6 +59,7 @@ async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> N
                                 fetch_remote=True,
                             )
                             downloaded = int(sync_summary.get("downloaded") or 0)
+                            cases_count: int | None = None
                             if downloaded > 0:
                                 if (os.getenv("GEMINI_API_KEY") or "").strip():
                                     await extract_priority_documents(
@@ -66,15 +67,17 @@ async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> N
                                         GeminiClient(),
                                         data_dir=data_dir,
                                     )
-                                cases_detected = run_detectors(db)
-                                event_bus.publish(
-                                    "sync_completed",
-                                    {
-                                        "files_seen": sync_summary.get("files_seen", 0),
-                                        "downloaded": downloaded,
-                                        "cases_count": len(cases_detected),
-                                    },
-                                )
+                                cases_count = len(run_detectors(db))
+                            else:
+                                cases_count = int(db.conn.execute("SELECT COUNT(*) FROM cases").fetchone()[0])
+                            event_bus.publish(
+                                "sync_completed",
+                                {
+                                    "files_seen": sync_summary.get("files_seen", 0),
+                                    "downloaded": downloaded,
+                                    "cases_count": cases_count,
+                                },
+                            )
                 except Exception:
                     logger.exception("Background portal sync iteration failed")
 
