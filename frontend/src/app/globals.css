@@ -116,14 +116,61 @@ body {
   }
 }
 
+@keyframes agentPlaneFlight {
+  0% {
+    left: 85.7%;
+    top: 32%;
+    opacity: 0;
+    transform: translate(-50%, -50%) rotate(-155deg) scale(0.75);
+  }
+  10% {
+    left: 82%;
+    top: 18%;
+    opacity: 1;
+    transform: translate(-50%, -50%) rotate(-172deg) scale(1);
+  }
+  35% {
+    left: 56%;
+    top: 13%;
+    opacity: 1;
+    transform: translate(-50%, -50%) rotate(158deg) scale(1.06);
+  }
+  60% {
+    left: 58%;
+    top: 51%;
+    opacity: 1;
+    transform: translate(-50%, -50%) rotate(16deg) scale(1.06);
+  }
+  82% {
+    left: 84%;
+    top: 43%;
+    opacity: 1;
+    transform: translate(-50%, -50%) rotate(-32deg) scale(1);
+  }
+  100% {
+    left: 106%;
+    top: 6%;
+    opacity: 0;
+    transform: translate(-50%, -50%) rotate(-38deg) scale(0.9);
+  }
+}
+
 @keyframes agentSentToastIn {
   0% {
     opacity: 0;
-    transform: translateY(-50%) scale(0.9);
+    transform: translateY(-4px) scale(0.92);
+  }
+  12% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  82% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
   100% {
-    opacity: 1;
-    transform: translateY(-50%) scale(1);
+    opacity: 0;
+    transform: translateY(-4px) scale(0.95);
   }
 }
 
@@ -141,8 +188,12 @@ body {
   animation: agentRadarPulse 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
+.agent-plane-flight {
+  animation: agentPlaneFlight 2.0s cubic-bezier(0.25, 0.1, 0.25, 1) forwards;
+}
+
 .agent-sent-toast-in {
-  animation: agentSentToastIn 320ms cubic-bezier(0.16, 1, 0.3, 1) 2.05s both;
+  animation: agentSentToastIn 3.0s cubic-bezier(0.16, 1, 0.3, 1) 1.85s both;
 }
 
 .agent-dot-grid {

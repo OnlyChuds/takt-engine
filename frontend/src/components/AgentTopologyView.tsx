@@ -653,21 +653,6 @@ export function AgentTopologyView({
               }
             />
 
-            {/* 8. Outbound Paper Airplane Animation */}
-            {liveEmailDispatch.active && (
-              <g key={liveEmailDispatch.key} filter="url(#indigoGlow)">
-                <animateMotion
-                  dur="2.2s"
-                  repeatCount="1"
-                  fill="freeze"
-                  rotate="auto"
-                  path="M 960 152 C 1030 90, 920 28, 760 56 C 600 84, 690 220, 860 225 C 980 228, 1055 180, 1155 110"
-                />
-                <polygon points="-12,-9 16,0 -12,9 -5,0" fill="#5856D6" />
-                <polygon points="-5,0 16,0 -12,9 -7,2" fill="#4341B8" />
-              </g>
-            )}
-
             {/* Animated Signal Packets along Live Hot Pipelines */}
             {pipeState.syncToReconcile === "hot" && (
               <circle r="4" fill="#5856D6" filter="url(#indigoGlow)">
@@ -776,12 +761,31 @@ export function AgentTopologyView({
             IMAP Reply → PO Projection → Re-Detect
           </div>
 
-          {/* Post-Exit "Sent to ..." Badge at Paper Airplane Exit Point */}
+          {/* Outbound Paper Airplane Flight (CSS overlay above all cards) */}
+          {liveEmailDispatch.active && (
+            <div
+              key={`plane-${liveEmailDispatch.key}`}
+              aria-hidden="true"
+              className="agent-plane-flight pointer-events-none absolute z-30"
+            >
+              <svg
+                width="30"
+                height="22"
+                viewBox="-14 -11 32 22"
+                className="overflow-visible drop-shadow-[0_3px_8px_rgba(88,86,214,0.45)]"
+              >
+                <polygon points="-12,-9 16,0 -12,9 -5,0" fill="#5856D6" />
+                <polygon points="-5,0 16,0 -12,9 -7,2" fill="#4341B8" />
+              </svg>
+            </div>
+          )}
+
+          {/* Post-Exit "Sent to ..." Popup in Empty Top-Right Corner */}
           {liveEmailDispatch.active && (
             <div
               key={`sent-${liveEmailDispatch.key}`}
-              style={{ right: "14px", top: `${(124 / VIEW_H) * 100}%` }}
-              className="agent-sent-toast-in pointer-events-none absolute z-20 inline-flex items-center gap-1.5 rounded-full border border-[#5856D6]/25 bg-white/95 px-3 py-1 font-sans text-[11px] font-medium text-[#1D1D1F] shadow-[0_6px_18px_rgba(88,86,214,0.18)] backdrop-blur-sm"
+              style={{ right: "16px", top: "14px" }}
+              className="agent-sent-toast-in pointer-events-none absolute z-30 inline-flex items-center gap-1.5 rounded-full border border-[#5856D6]/25 bg-white/95 px-3 py-1 font-sans text-[11px] font-medium text-[#1D1D1F] shadow-[0_6px_18px_rgba(88,86,214,0.18)] backdrop-blur-sm"
             >
               <Send className="h-3 w-3 text-[#5856D6]" />
               <span>
