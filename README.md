@@ -4,9 +4,7 @@
 
 **Takt** is an **Autonomous Supply & Commercial Ground-Truth Engine** for discrete manufacturers. It reconciles nightly ERP exports, handwritten dock receiving scans, carrier trackers, and multilingual contracts/notices, then runs policy-governed bilingual email loops that project verified commitments back into ERP state—without hardcoding customer parts, suppliers, or schemas.
 
-https://github.com/user-attachments/assets/0cff2b9f-c323-4cfa-9513-f419e0cb8145
-
-[Download the full-resolution demo](https://raw.githubusercontent.com/OnlyChuds/takt-engine/main/docs/takt-demo.mp4) (1080p MP4, 3:50)
+[![Watch the Takt demo (3:50)](docs/takt-demo.jpg)](#video-demo)
 
 ---
 
@@ -42,6 +40,14 @@ PYTHONPATH=. .venv/bin/python -m unittest discover -s backend/tests -v   # 63 te
 cd frontend && npx tsc --noEmit && npm run build                         # TypeScript & production build
 .venv/bin/python scripts/discovery_mail.py --verify                      # Optional SMTP/IMAP check
 ```
+
+---
+
+## Video demo
+
+https://github.com/user-attachments/assets/0cff2b9f-c323-4cfa-9513-f419e0cb8145
+
+[Download the full-resolution demo](https://raw.githubusercontent.com/OnlyChuds/takt-engine/main/docs/takt-demo.mp4) (1080p MP4, 3:50)
 
 ---
 
