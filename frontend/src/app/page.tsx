@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import {
+  fetchAutopilotStatus,
   fetchBrief,
   fetchCaseDetail,
   fetchCases,
@@ -12,7 +13,7 @@ import {
   formatEur,
   patchPolicy,
   pollMail,
-  runAutopilot,
+  setAutopilotEnabled,
   subscribeEvents,
   triggerSync,
 } from "@/lib/api";
@@ -61,6 +62,7 @@ export default function TaktCommandCenter() {
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [briefLoading, setBriefLoading] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [autopilotEnabled, setAutopilotEnabledState] = useState<boolean>(true);
 
   const [sseConnected, setSseConnected] = useState<boolean>(false);
   const [recentEvents, setRecentEvents] = useState<SseEvent[]>([]);
@@ -94,16 +96,20 @@ export default function TaktCommandCenter() {
 
   const loadCoreData = useCallback(async () => {
     try {
-      const [dashRes, casesRes, polRes, wsRes] = await Promise.all([
+      const [dashRes, casesRes, polRes, wsRes, autoRes] = await Promise.all([
         fetchDashboard(),
         fetchCases(),
         fetchPolicies(),
         fetchOnboard(),
+        fetchAutopilotStatus().catch(() => null),
       ]);
       setDashboard(dashRes);
       setCases(casesRes);
       setPolicies(polRes);
       setWorkspace(wsRes);
+      if (autoRes !== null) {
+        setAutopilotEnabledState(autoRes.enabled);
+      }
 
       setSelectedCaseId((prev) => {
         if (prev && casesRes.some((c) => c.case_id === prev)) return prev;
@@ -205,6 +211,9 @@ export default function TaktCommandCenter() {
   // Live SSE Event Stream (uses selectedCaseIdRef so switching cases never recreates EventSource)
   useEffect(() => {
     let initialDone = false;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingDetailCid: string | null = null;
+
     const timer = setTimeout(() => {
       initialDone = true;
     }, 1000);
@@ -213,6 +222,9 @@ export default function TaktCommandCenter() {
       (evt: SseEvent) => {
         if (!initialDone) return;
         setRecentEvents((prev) => [evt, ...prev].slice(0, 25));
+        if (evt.type === "autopilot_toggled" && typeof evt.payload?.enabled === "boolean") {
+          setAutopilotEnabledState(evt.payload.enabled);
+        }
         if (
           [
             "sync_completed",
@@ -226,14 +238,26 @@ export default function TaktCommandCenter() {
           if (evt.type === "sync_completed") {
             briefAttemptedRef.current = false;
           }
-          loadCoreData();
           const evtCid = evt.payload?.case_id;
           if (
             typeof evtCid === "string" &&
             evtCid === selectedCaseIdRef.current
           ) {
-            loadCaseDetail(evtCid);
+            pendingDetailCid = evtCid;
           }
+          if (refreshTimer) {
+            clearTimeout(refreshTimer);
+          }
+          refreshTimer = setTimeout(() => {
+            refreshTimer = null;
+            const detailCid = pendingDetailCid;
+            pendingDetailCid = null;
+            loadCoreData();
+            if (detailCid && detailCid === selectedCaseIdRef.current) {
+              loadCaseDetail(detailCid);
+            }
+          }, 350);
+
           if (evt.type === "email_reply_received") {
             notify(
               "info",
@@ -247,6 +271,9 @@ export default function TaktCommandCenter() {
 
     return () => {
       clearTimeout(timer);
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+      }
       unsubscribe();
     };
   }, [loadCoreData, loadCaseDetail, notify]);
@@ -270,22 +297,22 @@ export default function TaktCommandCenter() {
     }
   };
 
-  const handleRunAutopilot = async () => {
+  const handleToggleAutopilot = async () => {
+    const next = !autopilotEnabled;
     setBusyAction("autopilot");
     try {
-      const res = await runAutopilot(false, 3);
+      const res = await setAutopilotEnabled(next);
+      setAutopilotEnabledState(res.enabled);
       notify(
-        res.processed.length > 0 ? "success" : "info",
-        res.processed.length > 0
-          ? `Autopilot sent ${res.processed.length} supplier chase(s)`
-          : "No open auto-act supplier chases eligible right now"
+        res.enabled ? "success" : "info",
+        res.enabled
+          ? "Autopilot enabled — running continuously"
+          : "Autopilot paused"
       );
-      await loadCoreData();
-      if (selectedCaseId) await loadCaseDetail(selectedCaseId);
     } catch (err) {
       notify(
         "error",
-        err instanceof Error ? err.message : "Autopilot run failed"
+        err instanceof Error ? err.message : "Failed to toggle Autopilot"
       );
     } finally {
       setBusyAction(null);
@@ -353,8 +380,9 @@ export default function TaktCommandCenter() {
         workspace={workspace}
         sseConnected={sseConnected}
         busyAction={busyAction}
+        autopilotEnabled={autopilotEnabled}
         onSync={handleSync}
-        onRunAutopilot={handleRunAutopilot}
+        onToggleAutopilot={handleToggleAutopilot}
         onPollMail={handlePollMail}
         onOpenSearch={() => {
           setSearchInitialQuery("");

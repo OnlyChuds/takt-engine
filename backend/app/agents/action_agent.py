@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import smtplib
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -570,29 +571,83 @@ async def approve_and_send_case(
     return {"case_id": case_id, "status": "approved", "sent": None}
 
 
+def _is_smtp_rate_limit_error(exc: Exception) -> bool:
+    """Detect transient 4xx SMTP throttle/rate-limit errors."""
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        for _addr, (code, _msg) in exc.recipients.items():
+            if code in (421, 450, 451, 452):
+                return True
+    if isinstance(exc, smtplib.SMTPResponseException) and exc.smtp_code in (421, 450, 451, 452):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("450", "421", "try again later", "rate limit", "too many")
+    )
+
+
 async def run_autonomous_chases(
     db: TaktDB,
     mail: MailClient,
     gemini: GeminiClient,
     dry_run: bool = False,
-    limit: int = 3,
+    limit: int | None = None,
 ) -> dict[str, Any]:
-    """Autonomously generate and (unless dry_run) send policy-eligible external supplier chases."""
-    eligible_rows = db.conn.execute(
+    """Autonomously generate and (unless dry_run) send policy-eligible chases and reply follow-ups."""
+    try:
+        max_turns = int(os.getenv("MAX_AUTOPILOT_TURNS_PER_CASE", "0"))
+    except ValueError:
+        max_turns = 0
+
+    full_auto = os.getenv("AUTOPILOT_FULL_AUTO", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+    turn_clause = ""
+    params: tuple[Any, ...] = ()
+    if max_turns > 0:
+        turn_clause = """
+          AND (
+              SELECT COUNT(*)
+              FROM email_threads et
+              WHERE et.case_id = c.case_id
+                AND et.direction = 'outbound'
+          ) < ?
         """
+        params = (max_turns,)
+
+    policy_clause = (
+        "COALESCE(p.enabled, 1) = 1"
+        if full_auto
+        else "COALESCE(p.enabled, 0) = 1 AND p.autonomy_mode = 'auto_act'"
+    )
+
+    eligible_rows = db.conn.execute(
+        f"""
         SELECT c.*
         FROM cases c
-        JOIN policies p ON p.policy_key = c.autonomy_policy_key
-        WHERE p.enabled = 1
-          AND p.autonomy_mode = 'auto_act'
-          AND c.status IN ('open', 'awaiting_approval')
-          AND EXISTS (
-              SELECT 1 FROM suppliers s
-              WHERE LOWER(s.contact_email) = LOWER(c.draft_to)
-                AND COALESCE(s.contact_email, '') != ''
-                AND LOWER(COALESCE(s.status, 'active')) NOT IN ('inactive', 'blocked', 'suspended')
+        LEFT JOIN policies p ON p.policy_key = c.autonomy_policy_key
+        WHERE {policy_clause}
+          AND c.status IN ('open', 'awaiting_approval', 'reply_received')
+          {turn_clause}
+          AND (
+              EXISTS (
+                  SELECT 1 FROM suppliers s
+                  WHERE LOWER(s.contact_email) = LOWER(c.draft_to)
+                    AND COALESCE(s.contact_email, '') != ''
+                    AND LOWER(COALESCE(s.status, 'active')) NOT IN ('inactive', 'blocked', 'suspended')
+              )
+              OR EXISTS (
+                  SELECT 1 FROM contacts ct
+                  WHERE LOWER(ct.email) = LOWER(c.draft_to)
+                    AND COALESCE(ct.email, '') != ''
+              )
           )
         ORDER BY
+          CASE WHEN c.status = 'reply_received' THEN 0 ELSE 1 END ASC,
           CASE LOWER(c.severity)
             WHEN 'critical' THEN 0
             WHEN 'high' THEN 1
@@ -600,55 +655,72 @@ async def run_autonomous_chases(
             ELSE 3
           END ASC,
           COALESCE(c.impact_eur, 0) DESC
-        """
+        """,
+        params,
     ).fetchall()
 
-    selected = eligible_rows[:limit] if limit > 0 else []
+    selected = eligible_rows[:limit] if (limit is not None and limit > 0) else eligible_rows
     processed: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    rate_limited = False
 
-    for row in selected:
+    for idx, row in enumerate(selected):
         cid = row["case_id"]
-        draft = await generate_case_draft(db, gemini, cid)
-        if dry_run:
+        try:
+            draft = await generate_case_draft(db, gemini, cid)
+            if dry_run:
+                processed.append(
+                    {
+                        "case_id": cid,
+                        "to": row["draft_to"],
+                        "subject": draft["draft_subject"],
+                        "language_note": draft.get("language_note", ""),
+                        "status": row["status"],
+                        "dry_run": True,
+                    }
+                )
+                continue
+
+            if idx > 0:
+                await asyncio.sleep(0.5)
+
+            res = await approve_and_send_case(
+                db=db,
+                mail=mail,
+                gemini=gemini,
+                case_id=cid,
+                actor="Takt Autopilot",
+                draft_to=row["draft_to"],
+                draft_subject=draft["draft_subject"],
+                draft_body=draft["draft_body"],
+                use_llm_draft=False,
+                send_email=True,
+            )
             processed.append(
                 {
                     "case_id": cid,
                     "to": row["draft_to"],
                     "subject": draft["draft_subject"],
                     "language_note": draft.get("language_note", ""),
-                    "status": row["status"],
-                    "dry_run": True,
+                    "status": res["status"],
+                    "sent": res["sent"],
+                    "dry_run": False,
                 }
             )
-            continue
-
-        res = await approve_and_send_case(
-            db=db,
-            mail=mail,
-            gemini=gemini,
-            case_id=cid,
-            actor="Takt Autopilot",
-            draft_to=row["draft_to"],
-            draft_subject=draft["draft_subject"],
-            draft_body=draft["draft_body"],
-            use_llm_draft=False,
-            send_email=True,
-        )
-        processed.append(
-            {
-                "case_id": cid,
-                "to": row["draft_to"],
-                "subject": draft["draft_subject"],
-                "language_note": draft.get("language_note", ""),
-                "status": res["status"],
-                "sent": res["sent"],
-                "dry_run": False,
-            }
-        )
+        except Exception as exc:
+            if _is_smtp_rate_limit_error(exc):
+                rate_limited = True
+                logger.warning("Autopilot hit SMTP rate limit on case %s; pausing cycle: %s", cid, exc)
+                errors.append({"case_id": cid, "error": str(exc)})
+                break
+            logger.exception("Autopilot failed for case %s", cid)
+            errors.append({"case_id": cid, "error": str(exc)})
 
     return {
         "eligible": len(eligible_rows),
         "processed": processed,
+        "errors": errors,
+        "rate_limited": rate_limited,
         "dry_run": dry_run,
     }
 

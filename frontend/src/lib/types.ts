@@ -157,6 +157,17 @@ export interface StockSummaryItem {
   at_risk: boolean;
 }
 
+export interface LastSyncSummary {
+  timestamp: string | null;
+  files_seen: number;
+  downloaded: number;
+  tables: Record<string, number>;
+  erp_rows: number;
+  extracted_documents: number;
+  contract_terms: number;
+  doc_chunks: number;
+}
+
 export interface DashboardData {
   as_of_date: string;
   total_cases: number;
@@ -170,6 +181,7 @@ export interface DashboardData {
   by_severity: Record<string, number>;
   by_status: Record<string, number>;
   recent_audit: AuditLogItem[];
+  last_sync?: LastSyncSummary;
   stock_summary: StockSummaryItem[];
 }
 

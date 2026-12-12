@@ -120,12 +120,15 @@ export function AgentTopologyView({
       downloaded?: number;
       tables?: Record<string, number>;
     };
-    const filesSynced = syncDetails.files_seen ?? 0;
-    const tables = syncDetails.tables || {};
-    const erpRows = Object.values(tables).reduce(
-      (acc, n) => acc + (typeof n === "number" ? n : 0),
-      0
-    );
+    const lastSync = dashboard?.last_sync;
+    const filesSynced = lastSync?.files_seen ?? syncDetails.files_seen ?? 0;
+    const tables = lastSync?.tables ?? syncDetails.tables ?? {};
+    const erpRows =
+      lastSync?.erp_rows ??
+      Object.values(tables).reduce(
+        (acc, n) => acc + (typeof n === "number" ? n : 0),
+        0
+      );
 
     const uniqueSourceFiles = new Set<string>();
     let totalCitations = 0;
@@ -157,7 +160,7 @@ export function AgentTopologyView({
       filesSynced,
       erpRows,
       tables,
-      lastSyncAt: syncEntry?.timestamp || null,
+      lastSyncAt: lastSync?.timestamp ?? syncEntry?.timestamp ?? null,
       uniqueEvidenceFiles: uniqueSourceFiles.size,
       totalCitations,
       totalCases: dashboard?.total_cases ?? cases.length,

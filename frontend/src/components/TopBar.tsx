@@ -20,8 +20,9 @@ interface TopBarProps {
   workspace: WorkspaceConfig | null;
   sseConnected: boolean;
   busyAction: string | null;
+  autopilotEnabled: boolean;
   onSync: () => void;
-  onRunAutopilot: () => void;
+  onToggleAutopilot: () => void;
   onPollMail: () => void;
   onOpenSearch: () => void;
   onOpenOnboard: () => void;
@@ -40,8 +41,9 @@ export function TopBar({
   dashboard,
   sseConnected,
   busyAction,
+  autopilotEnabled,
   onSync,
-  onRunAutopilot,
+  onToggleAutopilot,
   onPollMail,
   onOpenSearch,
   onOpenOnboard,
@@ -226,14 +228,31 @@ export function TopBar({
 
           <button
             type="button"
-            onClick={onRunAutopilot}
-            disabled={isBusy}
-            className="apple-pill-primary inline-flex h-8 items-center gap-2 px-4 text-[13px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/40 disabled:cursor-not-allowed disabled:opacity-50"
+            role="switch"
+            aria-checked={autopilotEnabled}
+            aria-label={`Autopilot ${autopilotEnabled ? "on" : "off"}`}
+            onClick={onToggleAutopilot}
+            disabled={busyAction === "autopilot"}
+            className="inline-flex h-8 items-center gap-2.5 rounded-full border border-black/[0.08] bg-black/[0.04] pl-3 pr-1.5 text-[13px] font-medium text-[#1D1D1F] transition-colors hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5856D6]/40 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {busyAction === "autopilot" && (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5856D6]" />
             )}
-            <span>Autopilot</span>
+            <span className={autopilotEnabled ? "text-[#1D1D1F]" : "text-[#6E6E73]"}>
+              Autopilot
+            </span>
+            <span
+              aria-hidden="true"
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors duration-200 ${
+                autopilotEnabled ? "bg-[#34C759]" : "bg-black/[0.15]"
+              }`}
+            >
+              <span
+                className={`h-4 w-4 rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.25)] transition-transform duration-200 ${
+                  autopilotEnabled ? "translate-x-4" : "translate-x-0"
+                }`}
+              />
+            </span>
           </button>
         </div>
       </div>
