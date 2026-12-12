@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -111,6 +111,8 @@ export function AgentTopologyView({
 }: AgentTopologyViewProps) {
   const [selectedId, setSelectedId] = useState<AgentId>("reconcile");
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [planeFlying, setPlaneFlying] = useState(false);
+  const motionRef = useRef<SVGAnimateMotionElement | null>(null);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
@@ -214,6 +216,23 @@ export function AgentTopologyView({
     }
     return { active: false, recipient: null as string | null, key: "" };
   }, [dashboard?.recent_audit, nowMs, recentEvents]);
+
+  useEffect(() => {
+    if (!liveEmailDispatch.active || !liveEmailDispatch.key) {
+      setPlaneFlying(false);
+      return;
+    }
+    setPlaneFlying(false);
+    const timer = setTimeout(() => {
+      setPlaneFlying(true);
+      try {
+        motionRef.current?.beginElement();
+      } catch {
+        // ignore if SMIL element not yet attached
+      }
+    }, 760);
+    return () => clearTimeout(timer);
+  }, [liveEmailDispatch.active, liveEmailDispatch.key]);
 
   const nodes: AgentNodeSpec[] = useMemo(() => {
     const syncWorking = busyAction === "sync";
@@ -761,23 +780,111 @@ export function AgentTopologyView({
             IMAP Reply → PO Projection → Re-Detect
           </div>
 
-          {/* Outbound Paper Airplane Flight (CSS overlay above all cards) */}
+          {/* Apple-style Origami Sheet Fold -> Smooth Full-Diagram Paper Airplane Flight */}
           {liveEmailDispatch.active && (
-            <div
-              key={`plane-${liveEmailDispatch.key}`}
+            <svg
+              key={`flight-${liveEmailDispatch.key}`}
+              viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
+              preserveAspectRatio="none"
               aria-hidden="true"
-              className="agent-plane-flight pointer-events-none absolute z-30"
+              className="pointer-events-none absolute inset-0 z-30 h-full w-full overflow-hidden"
             >
-              <svg
-                width="30"
-                height="22"
-                viewBox="-14 -11 32 22"
-                className="overflow-visible drop-shadow-[0_3px_8px_rgba(88,86,214,0.45)]"
+              <defs>
+                <filter id="planeShadow" x="-50%" y="-50%" width="200%" height="200%">
+                  <feDropShadow
+                    dx="0"
+                    dy="6"
+                    stdDeviation="5"
+                    floodColor="#1D1D1F"
+                    floodOpacity="0.16"
+                  />
+                </filter>
+              </defs>
+
+              {/* Stage 1 (0s – 0.84s): Email Sheet pops out & folds origami wings inward */}
+              <g transform="translate(960, 152)" filter="url(#planeShadow)">
+                <g className="origami-sheet-pop">
+                  <rect
+                    x="-15"
+                    y="-19"
+                    width="30"
+                    height="38"
+                    rx="4"
+                    fill="#FFFFFF"
+                    stroke="#D1D1D6"
+                    strokeWidth="1.1"
+                  />
+                  <rect x="-10" y="-12" width="14" height="2.4" rx="1.2" fill="#5856D6" />
+                  <rect x="-10" y="-6" width="20" height="1.8" rx="0.9" fill="#C7C7CC" />
+                  <rect x="-10" y="-1" width="17" height="1.8" rx="0.9" fill="#D1D1D6" />
+                  <rect x="-10" y="4" width="19" height="1.8" rx="0.9" fill="#D1D1D6" />
+                  <rect x="-10" y="9" width="12" height="1.8" rx="0.9" fill="#E5E5EA" />
+                  <polygon
+                    points="-15,-19 0,-2 -15,19"
+                    fill="#ECECF4"
+                    stroke="#D1D1D6"
+                    strokeWidth="0.8"
+                    className="origami-flap-left"
+                  />
+                  <polygon
+                    points="15,-19 0,-2 15,19"
+                    fill="#E3E3EE"
+                    stroke="#D1D1D6"
+                    strokeWidth="0.8"
+                    className="origami-flap-right"
+                  />
+                </g>
+              </g>
+
+              {/* Stage 2 (0.76s – 3.16s): Sculpted Apple Origami Paper Airplane grand tour */}
+              <g
+                filter="url(#planeShadow)"
+                style={{ opacity: planeFlying ? 1 : 0 }}
               >
-                <polygon points="-12,-9 16,0 -12,9 -5,0" fill="#5856D6" />
-                <polygon points="-5,0 16,0 -12,9 -7,2" fill="#4341B8" />
-              </svg>
-            </div>
+                <animateMotion
+                  ref={motionRef}
+                  begin="indefinite"
+                  dur="2.4s"
+                  repeatCount="1"
+                  fill="freeze"
+                  rotate="auto"
+                  calcMode="spline"
+                  keyTimes="0;1"
+                  keySplines="0.32 0 0.2 1"
+                  path="M 960 152 C 940 70, 760 36, 560 44 S 110 75, 92 225 S 220 432, 540 428 S 995 390, 1065 245 S 1095 100, 1165 52"
+                />
+                {/* Upper crisp white wing */}
+                <polygon
+                  points="-18,-13 24,0 -11,-1"
+                  fill="#FFFFFF"
+                  stroke="#C7C7D2"
+                  strokeWidth="0.9"
+                  strokeLinejoin="round"
+                />
+                {/* Inner folded valley */}
+                <polygon
+                  points="-11,-1 24,0 -13,4"
+                  fill="#E4E4F4"
+                  stroke="#C7C7D2"
+                  strokeWidth="0.6"
+                  strokeLinejoin="round"
+                />
+                {/* Subtle indigo fuselage keel */}
+                <polygon
+                  points="-13,4 24,0 -9,8"
+                  fill="#5856D6"
+                  strokeLinejoin="round"
+                />
+                {/* Lower silver-white wing */}
+                <polygon
+                  points="-18,13 24,0 -9,8"
+                  fill="#F2F2F7"
+                  stroke="#C7C7D2"
+                  strokeWidth="0.9"
+                  strokeLinejoin="round"
+                />
+              </g>
+            </svg>
           )}
 
           {/* Post-Exit "Sent to ..." Popup in Empty Top-Right Corner */}
