@@ -1291,7 +1291,7 @@ def _contact_on_hold(db: TaktDB, cid: str) -> bool:
             if index == 0 and _absent(db, row["from_email"]):
                 return True
             continue
-        if index == 0 and (data.get("do_not_follow_up") or data.get("do_not_resend") or data.get("sentiment") == "pushback"
+        if index == 0 and (data.get("do_not_follow_up") or data.get("do_not_resend")
                            or _STOP_CONTACT.search(row["body"] or "")):
             return True
         due = _iso_day(data.get("response_due_date"))
@@ -1314,8 +1314,12 @@ def _contact_on_hold(db: TaktDB, cid: str) -> bool:
                     dates.append(datetime.strptime(f"{month[:3]} {day} {year or ts.year}", "%b %d %Y").date())
                 except ValueError:
                     continue
-        if any(d and d >= today for d in dates) or (index == 0 and not any(dates)):
+        if any(d and d >= today for d in dates):
             return True
+        if index == 0 and not any(dates) and ts is not None:
+            grace = timedelta(minutes=30) if db.autopilot_settings()[1] is not None else timedelta(hours=24)
+            if datetime.now(timezone.utc) < ts.astimezone(timezone.utc) + grace:
+                return True
     return False
 
 

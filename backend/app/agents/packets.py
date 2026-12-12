@@ -437,6 +437,34 @@ def _award(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                             "tiers": prose_tiers,
                             "exceptions": prose_exc,
                         })
+            missing_names = [s for s in sup_names.values() if s not in collected]
+            if len(collected) < 2:
+                has_sim = db.autopilot_settings()[1] is not None
+                rfq_delta = timedelta(minutes=30) if has_sim else timedelta(hours=24)
+                now = datetime.now(timezone.utc)
+                fup_subject = f"RFQ follow-up | {year} | {mat}"
+                for v in registered:
+                    if v["name"] not in missing_names:
+                        continue
+                    addr, vname = v["contact_email"], v["contact_name"]
+                    if not addr or not vname or _already_sent(db, cid, addr, fup_subject):
+                        continue
+                    sent_row = db.conn.execute(
+                        "SELECT timestamp FROM email_threads WHERE case_id=? AND direction='outbound' AND lower(to_email)=lower(?) AND subject=? ORDER BY id DESC LIMIT 1",
+                        (cid, addr, f"Volume RFQ | {year} | {mat}"),
+                    ).fetchone()
+                    if not sent_row:
+                        continue
+                    try:
+                        sent_ts = datetime.fromisoformat(sent_row["timestamp"]).astimezone(timezone.utc)
+                    except (TypeError, ValueError):
+                        continue
+                    if now >= sent_ts + rfq_delta:
+                        note = (f"Following up on our {year} Volume RFQ for {mat} (sent {sent_row['timestamp'][:16]}). "
+                                "Could you please return the completed RFQ workbook with unit pricing by volume tier, "
+                                "delivery terms, lead time and firm monthly capacity so we can finalize our comparison?")
+                        yield addr, fup_subject, _cover(vname, cid, note), None
+            missing_comp = len(collected) >= 2
             if len(collected) >= 2:
                 sections: list[str] = []
                 all_exceptions: list[str] = []
@@ -471,6 +499,26 @@ def _award(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
     if len(heads) != 1:
         return
     name, address = heads[0]
+    q_ref_reply = db.conn.execute(
+        """SELECT t.id,t.body FROM email_threads t JOIN email_threads o
+           ON o.case_id=t.case_id AND o.message_id=t.in_reply_to AND lower(o.to_email)=lower(t.from_email)
+           WHERE t.case_id=? AND t.direction='inbound' AND lower(t.from_email)=lower(?)
+             AND (o.subject LIKE 'Qualification and pricing correction |%' OR o.subject LIKE 'Sourcing decision brief |%')
+             AND coalesce(json_extract(t.parsed_update_json,'$.sender_out_of_office'),0)=0
+           ORDER BY t.id DESC LIMIT 1""",
+        (cid, address),
+    ).fetchone()
+    q_status_subj = f"Qualification status check | {mat}"
+    if q_ref_reply and re.search(r"\b(?:ppap|qualification|quality)\b", q_ref_reply["body"] or "", re.I):
+        qualities = [r for r in db.conn.execute("SELECT name,email FROM contacts WHERE lower(role) LIKE '%quality%'")
+                     if _internal(db, r["email"], r["name"])]
+        if len(qualities) == 1 and not _already_sent(db, cid, qualities[0]["email"], q_status_subj):
+            q_row = qualities[0]
+            note = (f"Procurement leadership (#{q_ref_reply['id']}) noted that {mat} qualification and PPAP review sit with Quality. "
+                    "Please confirm the current PPAP / conditional-release status, expiration or extension conditions, and any "
+                    "sign-off prerequisites before any allocation change can be reviewed.")
+            yield q_row["email"], q_status_subj, _cover(q_row["name"], cid, note), None
+            return
     sent = _already_sent(db, cid, address, subject)
     if sent:
         subject = f"Qualification and pricing correction | {mat}"

@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from backend.app.agents.documents import Review, render_pdf, workbook
 from backend.app.agents.packets import _already_sent, _cover, _internal
-from backend.app.comms.recipients import recipient_identity
+from backend.app.comms.recipients import active_internal_inboxes, recipient_identity
 from backend.app.detect.confirmations import verified_text
 from backend.app.store.db import TaktDB
 
@@ -143,7 +144,7 @@ def _planning(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
             yield planner["email"], net_topic, _cover(planner["name"], cid, note), None
 
 
-def next_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
+def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
     cid, sid = case["case_id"], case["supplier_id"]
     if cid.startswith("line_stop:"):
         prior = db.conn.execute(
@@ -322,3 +323,234 @@ def next_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                     "Obtain recurring Rev. price, capacity ceiling, tooling ownership and a cost cap before "
                     "accepting any volume-share condition. Keep separate from historical price claims.")
             yield heads[0]["email"], rev_topic, _cover(heads[0]["name"], cid, note), None
+        custodian_reply = _linked(db, cid, f"Engineering custodian needed | {ecn} | {mat}")
+        q_bridge = f"Engineering escalation via Quality | {ecn} | {mat}"
+        if custodian_reply and re.search(
+            r"\b(?:via|with)\s+(?:quality|\w+)|owns what may be built\b",
+            custodian_reply["body"] or "", re.I,
+        ):
+            qualities = [r for r in db.conn.execute("SELECT name,email FROM contacts WHERE lower(role) LIKE '%quality%'")
+                         if _internal(db, r["email"], r["name"])]
+            if len(qualities) == 1 and not _already_sent(db, cid, qualities[0]["email"], q_bridge):
+                q_row = qualities[0]
+                note = (f"Procurement leadership (#{custodian_reply['id']}) directed the controlled-record route for "
+                        f"{mat} ({ecn}) through Quality. Because Quality does not hold the Engineering files, please "
+                        "escalate internally to the Engineering owner to issue the controlled Rev. drawing, change order "
+                        "and approved supplier transfer route.")
+                yield q_row["email"], q_bridge, _cover(q_row["name"], cid, note), None
+
+
+_ROLE_LADDERS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("aql_stock:", "scan_mismatch:", "unordered_gr:"),
+     ("logistics|planning", "quality", "it|systems", "head of procurement", "buyer")),
+    (("incoterm_clash:", "governance_block:", "amendment_trap:", "contract_cliff:"),
+     ("head of procurement", "buyer", "it|systems", "logistics|planning")),
+    (("ld_claim:", "price_drift:"),
+     ("head of procurement", "buyer", "it|systems")),
+    (("line_stop:", "delivery_slip:", "lead_time_shock:", "tracker_stale:", "overdue_notice:", "missing_oa:"),
+     ("logistics|planning", "buyer", "head of procurement")),
+    (("ecn_compliance:", "sourcing_award:"),
+     ("quality", "buyer", "head of procurement", "it|systems")),
+]
+
+
+def _is_absent_contact(db: TaktDB, email: str) -> bool:
+    row = db.conn.execute(
+        """SELECT subject,body,parsed_update_json FROM email_threads
+           WHERE direction='inbound' AND lower(from_email)=lower(?) ORDER BY id DESC LIMIT 1""",
+        (email,),
+    ).fetchone()
+    if not row:
+        return False
+    try:
+        data = json.loads(row["parsed_update_json"] or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data, dict) or not data.get("sender_out_of_office"):
+        return False
+    due = str(data.get("response_due_date") or "")[:10]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+        try:
+            return date.fromisoformat(due) >= datetime.now().astimezone().date()
+        except ValueError:
+            pass
+    return True
+
+
+def _active_other_owners(
+    db: TaktDB, cid: str, exclude_emails: set[str], role_patterns: tuple[str, ...],
+) -> list[sqlite3.Row]:
+    available = active_internal_inboxes(db)
+    if not available:
+        return []
+    contacts = [
+        r for r in db.conn.execute("SELECT name,email,role FROM contacts WHERE name<>'' AND email<>'' ORDER BY email")
+        if r["email"].lower() not in exclude_emails
+        and _internal(db, r["email"], r["name"])
+        and not _is_absent_contact(db, r["email"])
+    ]
+    ranked: list[sqlite3.Row] = []
+    seen: set[str] = set()
+    for pat in role_patterns:
+        for r in contacts:
+            addr = r["email"].lower()
+            if addr in seen or not re.search(pat, r["role"] or "", re.I):
+                continue
+            unanswered = db.conn.execute(
+                """SELECT direction FROM email_threads WHERE case_id=? AND (
+                     (direction='outbound' AND lower(to_email)=?) OR
+                     (direction='inbound' AND lower(from_email)=?
+                      AND coalesce(json_extract(parsed_update_json,'$.sender_out_of_office'),0)=0))
+                   ORDER BY id DESC LIMIT 1""",
+                (cid, addr, addr),
+            ).fetchone()
+            already_escalated = db.conn.execute(
+                """SELECT 1 FROM email_threads WHERE case_id=? AND direction='outbound' AND lower(to_email)=?
+                   AND (subject LIKE 'Escalation:%' OR subject LIKE 'Internal escalation |%'
+                        OR subject LIKE 'Plant count coordination |%') LIMIT 1""",
+                (cid, addr),
+            ).fetchone()
+            if (unanswered and unanswered["direction"] == "outbound") or already_escalated:
+                continue
+            seen.add(addr)
+            ranked.append(r)
+    return ranked
+
+
+def _stale_or_blocked_escalation(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
+    cid = case["case_id"]
+    esc_count = db.conn.execute(
+        """SELECT count(*) FROM email_threads WHERE case_id=? AND direction='outbound'
+           AND (subject LIKE 'Escalation:%' OR subject LIKE 'Internal escalation |%'
+                OR subject LIKE 'Plant count coordination |%')""",
+        (cid,),
+    ).fetchone()[0]
+    if esc_count >= 2:
+        return
+    last = db.conn.execute(
+        """SELECT id,direction,in_reply_to,from_email,to_email,subject,body,parsed_update_json,timestamp
+           FROM email_threads WHERE case_id=? ORDER BY id DESC LIMIT 1""",
+        (cid,),
+    ).fetchone()
+    if not last:
+        return
+    try:
+        last_ts = datetime.fromisoformat(last["timestamp"]).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return
+    has_sim = db.autopilot_settings()[1] is not None
+    try:
+        stale_mins = max(5, int(os.getenv("STALE_ESCALATION_MINUTES", "30")))
+    except ValueError:
+        stale_mins = 30
+    stale_delta = timedelta(minutes=stale_mins) if has_sim else timedelta(hours=24)
+    now = datetime.now(timezone.utc)
+    role_patterns = next(
+        (pats for prefixes, pats in _ROLE_LADDERS if cid.startswith(prefixes)),
+        ("head of procurement", "buyer", "logistics|planning"),
+    )
+    label = case["material_id"] or case["po_number"] or case["supplier_id"] or cid
+    if last["direction"] == "outbound":
+        if now < last_ts + stale_delta:
+            return
+        candidates = _active_other_owners(db, cid, {(last["to_email"] or "").lower()}, role_patterns)
+        if not candidates:
+            return
+        target = candidates[0]
+        subj = (
+            f"Plant count coordination | {label}"
+            if cid.startswith("scan_mismatch:")
+            else f"Escalation: action needed | {label}"
+        )
+        if _already_sent(db, cid, target["email"], subj):
+            return
+        to_name = recipient_identity(db, last["to_email"] or "")[0] or last["to_email"]
+        note = (
+            f"Our previous request \"{last['subject']}\" (#{last['id']}, sent {last['timestamp'][:16]} to {to_name}) "
+            "has not received a verified resolution yet. Could you unblock this internally, assign an active owner, "
+            "or confirm the missing verification so this exception does not remain stalled?"
+        )
+        yield target["email"], subj, _cover(target["name"], cid, note), None
+        return
+    try:
+        pu = json.loads(last["parsed_update_json"] or "{}")
+    except (TypeError, ValueError):
+        pu = {}
+    if not isinstance(pu, dict) or pu.get("resolves_case") is True or pu.get("sender_out_of_office"):
+        return
+    from_email = (last["from_email"] or "").lower()
+    from_internal = bool(db.conn.execute("SELECT 1 FROM contacts WHERE lower(email)=?", (from_email,)).fetchone())
+    summary = str(pu.get("summary_en") or (last["body"] or "")[:240]).strip()
+    if from_internal:
+        if cid.startswith("aql_stock:"):
+            return
+        trigger = bool(
+            pu.get("redirect_to_role_or_person")
+            or pu.get("sentiment") in ("pushback", "delayed")
+            or now >= last_ts + stale_delta
+        )
+        if not trigger:
+            return
+        candidates = _active_other_owners(db, cid, {from_email}, role_patterns)
+        if not candidates:
+            return
+        target = candidates[0]
+        subj = f"Escalation: owner alignment | {label}"
+        if _already_sent(db, cid, target["email"], subj):
+            return
+        from_name = recipient_identity(db, from_email)[0] or from_email
+        note = (
+            f"{from_name} replied (#{last['id']}) on {label}: {summary} "
+            "No further owner response is queued. Please take ownership of the next internal decision step "
+            "or route it directly to an active decision maker."
+        )
+        yield target["email"], subj, _cover(target["name"], cid, note), None
+        return
+    parent_subj = ""
+    if last["in_reply_to"]:
+        pr = db.conn.execute(
+            "SELECT subject FROM email_threads WHERE case_id=? AND message_id=? LIMIT 1",
+            (cid, last["in_reply_to"]),
+        ).fetchone()
+        parent_subj = (pr["subject"] or "") if pr else ""
+    if (cid.startswith(("ecn_compliance:", "sourcing_award:"))
+            or "stock availability |" in (last["subject"] or "").lower()
+            or parent_subj.startswith("Stock availability |")):
+        return
+    due = str(pu.get("response_due_date") or "")[:10]
+    if cid.startswith("missing_oa:") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+        try:
+            if date.fromisoformat(due) >= datetime.now().astimezone().date():
+                return
+        except ValueError:
+            pass
+    parallel_delta = timedelta(minutes=15) if has_sim else timedelta(hours=24)
+    if not (
+        pu.get("sentiment") in ("pushback", "delayed")
+        or (cid.startswith(("line_stop:", "ld_claim:", "price_drift:", "overdue_notice:", "delivery_slip:"))
+            and now >= last_ts + parallel_delta)
+    ):
+        return
+    candidates = _active_other_owners(db, cid, {from_email}, role_patterns)
+    if not candidates:
+        return
+    target = candidates[0]
+    subj = f"Internal escalation | {label}"
+    if _already_sent(db, cid, target["email"], subj):
+        return
+    from_name = recipient_identity(db, from_email)[0] or from_email
+    window_note = f" The supplier cited a target date of {due}; preserve that window while preparing internal mitigation." if due else ""
+    note = (
+        f"Supplier update from {from_name} (#{last['id']}): {summary}.{window_note} "
+        "Please review internally and confirm contingency or commercial direction without re-chasing the supplier unnecessarily."
+    )
+    yield target["email"], subj, _cover(target["name"], cid, note), None
+
+
+def next_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
+    yielded = False
+    for item in _domain_handoffs(db, case):
+        yielded = True
+        yield item
+    if not yielded:
+        yield from _stale_or_blocked_escalation(db, case)

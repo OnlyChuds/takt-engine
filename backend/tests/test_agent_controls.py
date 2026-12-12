@@ -1225,6 +1225,134 @@ class TestAgentControls(unittest.TestCase):
         self.assertEqual({t["deliverable"] for t in open_t}, {"Correction | Complete order lines", "Re: Carrier release evidence"})
         self.assertIn("manual_match", progress_next_action(self.db, case_obj) or "")
 
+    def test_relaxed_holds_stale_escalation_and_packet_unblockers(self):
+        # 1. pushback sentiment alone does not freeze _contact_on_hold; expired undated commitment clears
+        end = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})
+        self.conn.execute("UPDATE cases SET draft_to='hans@acmenew.example', status='reply_received' WHERE case_id=?", (self.cid,))
+        self.message("inbound", {"sentiment": "pushback", "commitment_made": False}, "We disagree on the schedule.")
+        self.assertFalse(agent._contact_on_hold(self.db, self.cid))
+        self.conn.execute("DELETE FROM email_threads WHERE case_id=?", (self.cid,))
+        self.message("inbound", {"commitment_made": True}, "Checking internally now.")
+        self.conn.execute("UPDATE email_threads SET timestamp=? WHERE case_id=?", ((datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(), self.cid))
+        self.assertTrue(agent._contact_on_hold(self.db, self.cid))
+        self.conn.execute("UPDATE email_threads SET timestamp=? WHERE case_id=?", ((datetime.now(timezone.utc) - timedelta(minutes=40)).isoformat(), self.cid))
+        self.assertFalse(agent._contact_on_hold(self.db, self.cid))
+        # Future response_due_date, OOO, and STOP_CONTACT still hold
+        self.conn.execute("DELETE FROM email_threads WHERE case_id=?", (self.cid,))
+        self.message("inbound", {"commitment_made": True, "response_due_date": (date.today() + timedelta(days=2)).isoformat()}, "Reply in 2 days.")
+        self.assertTrue(agent._contact_on_hold(self.db, self.cid))
+        self.conn.execute("DELETE FROM email_threads WHERE case_id=?", (self.cid,))
+        self.message("inbound", {}, "Please do not contact us again.")
+        self.assertTrue(agent._contact_on_hold(self.db, self.cid))
+
+        # 2. Stale unanswered outbound escalates to another active internal owner and obeys 2-escalation cap
+        self.conn.execute("""INSERT INTO contacts(name,role,email) VALUES
+                          ('Elena Rostova','Head of Procurement','head@acme.example'),
+                          ('Alice Buyer','Buyer','buyer2@acme.example'),
+                          ('Casey Red','Logistics Planner','logistics@acme.example'),
+                          ('Morgan Green','Quality Manager','quality@acme.example')""")
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {
+            "emails": ["head@acme.example", "buyer2@acme.example", "logistics@acme.example", "quality@acme.example"],
+        })
+        stale_cid = "incoterm_clash:SUP-0099"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+                          VALUES (?,'incoterm_clash','high','agent_sent','SUP-0099','CMP-001','Terms','Terms','[]','[]','routine_oa_chase','buyer2@acme.example','2026-12-01','2026-12-01')""",
+                          (stale_cid,))
+        fresh_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat()
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (701,?,'outbound','buyer@acme.example','buyer2@acme.example','Terms check','<tc1@takt>',?)""",
+            (stale_cid, fresh_ts),
+        )
+        stale_row = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (stale_cid,)).fetchone()
+        self.assertEqual(list(next_handoffs(self.db, stale_row)), [])
+        self.conn.execute("UPDATE email_threads SET timestamp=? WHERE id=701", (stale_ts,))
+        esc = list(next_handoffs(self.db, stale_row))
+        self.assertEqual((esc[0][0], esc[0][1]), ("head@acme.example", "Escalation: action needed | CMP-001"))
+        # Cap at 2 escalations
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp) VALUES
+               (702,?,'outbound','buyer@acme.example','head@acme.example','Escalation: action needed | CMP-001','<esc1@takt>',?),
+               (703,?,'outbound','buyer@acme.example','logistics@acme.example','Escalation: action needed | SUP-0099','<esc2@takt>',?)""",
+            (stale_cid, stale_ts, stale_cid, stale_ts),
+        )
+        self.assertEqual(list(next_handoffs(self.db, stale_row)), [])
+
+        # 3. Line stop supplier future promise / pushback triggers Internal escalation | without breaking hold
+        ls_cid = "line_stop:CMP-001:4500099099"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,po_number,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+                          VALUES (?,'line_stop','critical','reply_received','SUP-0099','CMP-001','4500099099','Stop','Stop','[]','[]','routine_oa_chase','hans@acmenew.example','2026-12-01','2026-12-01')""",
+                          (ls_cid,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,body,parsed_update_json,timestamp)
+               VALUES (710,?,'inbound','hans@acmenew.example','buyer@acme.example','Re: Expedite','Shipping Dec 20.',?,'2026-12-01T10:00:00Z')""",
+            (ls_cid, json.dumps({"sentiment": "pushback", "response_due_date": (date.today() + timedelta(days=5)).isoformat(), "summary_en": "Shipping Dec 20."})),
+        )
+        ls_row = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ls_cid,)).fetchone()
+        self.assertEqual(agent.autopilot_decision(self.db, ls_row)[0], "eligible")
+        ls_ho = list(next_handoffs(self.db, ls_row))
+        self.assertEqual((ls_ho[0][0], ls_ho[0][1]), ("logistics@acme.example", "Internal escalation | CMP-001"))
+
+        # 4. ecn_compliance Engineering escalation via Quality | bridge
+        ecn_b = "ecn_compliance:ECN-7:SUP-0099"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+                          VALUES (?,'ecn_compliance','high','reply_received','SUP-0099','CMP-001','ECN7','ECN7','[]','[]','routine_oa_chase','head@acme.example','2026-12-01','2026-12-01')""",
+                          (ecn_b,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (720,?,'outbound','buyer@acme.example','head@acme.example','Engineering custodian needed | ECN-7 | CMP-001','<ec7@takt>','2026-12-01T10:00:00Z')""",
+            (ecn_b,),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,timestamp)
+               VALUES (721,?,'inbound','head@acme.example','buyer@acme.example','<ec7@takt>','Re: Custodian','Take the controlled route up with Engineering via Quality.','2026-12-01T11:00:00Z')""",
+            (ecn_b,),
+        )
+        ecn_b_row = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ecn_b,)).fetchone()
+        q_ho = list(next_handoffs(self.db, ecn_b_row))
+        self.assertEqual((q_ho[0][0], q_ho[0][1]), ("quality@acme.example", "Engineering escalation via Quality | ECN-7 | CMP-001"))
+
+        # 5. sourcing_award RFQ follow-up | after 30m for silent supplier
+        self.conn.execute("UPDATE cases SET status='resolved' WHERE case_id=?", (ecn_b,))
+        self.conn.execute("""INSERT INTO suppliers(supplier_id,name,contact_name,contact_email,status,qualification_status)
+                          VALUES ('SUP-0088','Beta Supply','Bea Beta','bea@beta.example','active','qualified')""")
+        self.conn.execute("""INSERT OR IGNORE INTO supplier_components(supplier_id,component_id,lead_time_days,moq,unit_price,currency)
+                          VALUES ('SUP-0088','CMP-001',14,100,11,'EUR')""")
+        sa_cid = "sourcing_award:CMP-001"
+        memo_path = "context/volume_fup.docx"
+        vendor = self.conn.execute("SELECT name FROM suppliers WHERE supplier_id='SUP-0099'").fetchone()[0]
+        memo = {"date": "2026-12-11", "min_share_pct": 20, "award_year": "2027",
+                "parts": [{"annual_volume": 12000, "material_id": "CMP-001",
+                           "current_splits": [{"supplier_name": vendor, "share_pct": 60},
+                                              {"supplier_name": "Beta Supply", "share_pct": 40}]}]}
+        doc_text = (f"2027 CMP-001: 12,000 pieces. {vendor} 60 %, Beta Supply 40 %. "
+                    "Request a quotation from both suppliers. No source below 20 %. Signed Elena Rostova.")
+        memo_file = self.portal / memo_path
+        memo_file.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(memo_file, "w") as z:
+            z.writestr("word/document.xml", f'<root xmlns:w="urn:t"><w:t>{doc_text}</w:t></root>')
+        mb = memo_file.read_bytes()
+        self.conn.execute("INSERT INTO synced_files(path,sha256,bytes,file_role) VALUES(?,?,?,'sourcing_memo')",
+                          (memo_path, hashlib.sha256(mb).hexdigest(), len(mb)))
+        self.conn.execute("""INSERT INTO extracted_documents(source_file,doc_type,extracted_json,verbatim_quotes_json,updated_at)
+                          VALUES (?,'sourcing_memo',?,'[]','2026-12-12')""", (memo_path, json.dumps(memo)))
+        self.conn.execute("""INSERT OR REPLACE INTO cases
+            (case_id,case_type,severity,status,supplier_id,material_id,title,summary,impact_eur,options_json,evidence_json,autonomy_policy_key,created_at,updated_at)
+            VALUES (?,'sourcing_award','high','reply_received','SUP-0099','CMP-001','Sourcing','RFQ',0,?,?,'routine_oa_chase','2026-12-01','2026-12-01')""",
+            (sa_cid, json.dumps({"annual_volume": 12000, "baseline": "100% SUP-0099"}), json.dumps([{"source_file": memo_path}])))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (730,?,'outbound','buyer@acme.example','hans@acmenew.example','Volume RFQ | 2027 | CMP-001','<r1>',?),
+                      (731,?,'outbound','buyer@acme.example','bea@beta.example','Volume RFQ | 2027 | CMP-001','<r2>',?)""",
+            (sa_cid, stale_ts, sa_cid, stale_ts),
+        )
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            fup = pending_packet(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (sa_cid,)).fetchone(), lambda _: True)
+        self.assertIsNotNone(fup)
+        self.assertEqual(fup[1], "RFQ follow-up | 2027 | CMP-001")
+
     def test_task_supersede_deduplicate_and_main_db_lock(self):
         self.conn.execute(
             """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,body,message_id,parsed_update_json,timestamp) VALUES
