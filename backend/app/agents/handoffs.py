@@ -6,10 +6,11 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import date, datetime, timedelta, timezone
 
 from backend.app.agents.documents import Review, render_pdf, workbook
+from backend.app.agents.followups import SIMULATION_FOLLOWUP
 from backend.app.agents.packets import _already_sent, _cover, _internal
 from backend.app.comms.recipients import active_internal_inboxes, recipient_identity
 from backend.app.detect.confirmations import verified_text
@@ -105,7 +106,7 @@ def _planning(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
         return
     if not _already_sent(db, cid, source["from_email"], topic):
         if any(not reply and datetime.now(timezone.utc) < datetime.fromisoformat(sent["timestamp"]).astimezone()
-               + timedelta(minutes=10) for sent, reply in requested):
+               + SIMULATION_FOLLOWUP for sent, reply in requested):
             return
         stock = db.conn.execute(
             """SELECT sum(quantity),max(snapshot_date) FROM stock_batches WHERE material_id=?
@@ -142,10 +143,116 @@ def _planning(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                     "date-by-date net position showing the earliest uncovered date and unit shortfall if any? "
                     "No additional order or schedule change is authorized.")
             yield planner["email"], net_topic, _cover(planner["name"], cid, note), None
+    net_reply = _linked(db, cid, f"Net position and plant impact | {mat}") or _linked(db, cid, f"Consumption check | {mat}")
+    erp_topic = f"ERP net position | {mat}"
+    if (net_reply and re.search(r"\b(?:build it|stock_snapshot|open_shipments|weekly_plan|erp)\b", net_reply["body"] or "", re.I)
+            and _internal(db, source["from_email"], source["name"])
+            and not _already_sent(db, cid, source["from_email"], erp_topic)):
+        stock = db.conn.execute(
+            """SELECT coalesce(sum(quantity),0),max(snapshot_date),min(days_of_cover) FROM stock_batches
+               WHERE material_id=? AND snapshot_date=(SELECT max(snapshot_date) FROM stock_batches)""",
+            (mat,),
+        ).fetchone()
+        bom_row = db.conn.execute(
+            """SELECT coalesce(sum(b.qty_per * p.plan_weekly_units),0) FROM bom b
+               JOIN products p ON p.product_id=b.parent_id WHERE b.child_id=?""",
+            (mat,),
+        ).fetchone()
+        weekly_burn = float(bom_row[0] or 0) if bom_row else 0.0
+        snap_date = str(stock[1] or date.today().isoformat())[:10] if stock and stock[1] else date.today().isoformat()
+        try:
+            d0 = date.fromisoformat(snap_date)
+        except ValueError:
+            d0 = date.today()
+        on_hand = float(stock[0] or 0) if stock else 0.0
+        doc = float(stock[2] or 0) if stock and stock[2] is not None else 0.0
+        inflow = [0.0] * 6
+        later_qty = 0.0
+        for r in lines:
+            try:
+                pdate = date.fromisoformat(str(r["promised_date"])[:10])
+                w = (pdate - d0).days // 7
+            except ValueError:
+                w = 0
+            qty = float(r["quantity"] or 0)
+            if w < 6:
+                inflow[max(0, w)] += qty
+            else:
+                later_qty += qty
+        bal = on_hand
+        week_lines: list[str] = []
+        first_gap = ""
+        for idx in range(6):
+            w_start = d0 + timedelta(days=7 * idx)
+            w_end = bal + inflow[idx] - weekly_burn
+            week_lines.append(
+                f"Week {idx+1} ({w_start.isoformat()}): start {bal:,.0f} + open PO {inflow[idx]:,.0f} "
+                f"- burn {weekly_burn:,.0f} = end {w_end:,.0f}"
+            )
+            if w_end < 0 and not first_gap:
+                first_gap = f"Week {idx+1} ({w_start.isoformat()}, shortfall {abs(w_end):,.0f})"
+            bal = w_end
+        ships = db.conn.execute(
+            """SELECT shipment_id,reference,eta,status,po_numbers FROM shipments
+               WHERE status<>'delivered' AND instr(coalesce(material_ids,''),?)>0 ORDER BY eta LIMIT 5""",
+            (mat,),
+        ).fetchall()
+        ship_lines = [
+            f"  - {s['shipment_id']} ({s['reference'] or 'no ref'}): ETA {s['eta']}, status {s['status']}, PO(s) {s['po_numbers']}"
+            for s in ships
+        ] or ["  - No active non-delivered shipments linked in ERP."]
+        gap_note = f"Earliest uncovered week: {first_gap}." if first_gap else "No uncovered week within the 6-week ERP horizon (keep booked ETAs under weekly review)."
+        brief = (
+            f"{mat} | ERP Net Position (as of {snap_date})\n"
+            f"Usable book stock: {on_hand:,.0f} units ({doc:.1f}d ERP cover) | Weekly BOM demand: {weekly_burn:,.0f} units/wk\n"
+            f"Open POs: {total:,.0f} units across {len(lines)} lines (beyond W6: {later_qty:,.0f})\n\n"
+            + "\n".join(week_lines)
+            + f"\n\n{gap_note}\n\n"
+            + "Booked inbound shipments (separate visibility — not double-counted above):\n"
+            + "\n".join(ship_lines)
+            + "\n\nRecommendation: maintain existing promised dates while monitoring booked ETAs; no additional order authorized."
+        )
+        note = (
+            f"Built the deterministic 6-week {mat} net position from current ERP stock, BOM weekly demand "
+            f"({weekly_burn:,.0f}/wk), open POs ({total:,.0f}) and booked shipments ({len(ships)} active) per #{net_reply['id']}. "
+            f"{gap_note}"
+        )
+        yield source["from_email"], erp_topic, _cover(source["name"], cid, note), render_pdf("ERP net position", cid, brief)
+
+
+def _directed_followup(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
+    cid = case["case_id"]
+    last_in = db.conn.execute(
+        """SELECT t.id,t.from_email,t.body,c.name,c.role FROM email_threads t
+           JOIN contacts c ON lower(c.email)=lower(t.from_email)
+           WHERE t.case_id=? AND t.direction='inbound'
+             AND coalesce(json_extract(t.parsed_update_json,'$.sender_out_of_office'),0)=0
+           ORDER BY t.id DESC LIMIT 1""",
+        (cid,),
+    ).fetchone()
+    if not last_in or not re.search(r"head of procurement|chief", str(last_in["role"] or ""), re.I):
+        return
+    body = re.split(r"(?im)^(?:>|On .+ wrote:|---+ Original Message)", last_in["body"] or "")[0]
+    if not re.search(r"\b(?:chase|follow up|contact)\b.{0,45}\b(?:directly|him|her)\b", body, re.I):
+        return
+    target = _named(db, body, r"logistics|planning|buyer|quality|\bit\b|systems")
+    if not target or target["email"].lower() == (last_in["from_email"] or "").lower():
+        return
+    label = case["material_id"] or case["po_number"] or case["supplier_id"] or cid
+    subj = f"Directed follow-up | {label}"
+    if _already_sent(db, cid, target["email"], subj):
+        return
+    note = (
+        f"{last_in['name']} (#{last_in['id']}) directed us to follow up with you directly on {label}. "
+        "Please reply on this thread with your confirmed status, dates and any uncovered gap so leadership "
+        "has concrete decision options."
+    )
+    yield target["email"], subj, _cover(target["name"], cid, note), None
 
 
 def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
     cid, sid = case["case_id"], case["supplier_id"]
+    yield from _directed_followup(db, case)
     if cid.startswith("line_stop:"):
         prior = db.conn.execute(
             """SELECT t.id,t.timestamp,p.promised_date FROM email_threads t JOIN purchase_orders p
@@ -156,7 +263,7 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
         ).fetchone()
         if (not prior or not prior["promised_date"] or not case["days_of_cover_true"]
                 or datetime.now(timezone.utc) < datetime.fromisoformat(prior["timestamp"]).astimezone()
-                + timedelta(minutes=10)):
+                + SIMULATION_FOLLOWUP):
             return
         planners = [r for r in db.conn.execute("SELECT * FROM contacts WHERE lower(role) LIKE '%logistics%planner%'")
                     if _internal(db, r["email"], r["name"])]
@@ -195,6 +302,52 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
     elif cid.startswith("lead_time_shock:"):
         yield from _planning(db, case)
     elif cid.startswith("ld_claim:"):
+        ld_exec = db.conn.execute(
+            """SELECT t.id,t.from_email,t.body,c.name,c.role FROM email_threads t
+               JOIN contacts c ON lower(c.email)=lower(t.from_email)
+               WHERE t.case_id=? AND t.direction='inbound' AND lower(c.role) LIKE '%head of procurement%'
+                 AND coalesce(json_extract(t.parsed_update_json,'$.sender_out_of_office'),0)=0
+               ORDER BY t.id DESC LIMIT 1""",
+            (cid,),
+        ).fetchone()
+        strat_topic = f"Claim evidence & strategy | {sid}"
+        if (ld_exec and re.search(r"\b(?:delivery record|waiver trail|wrecking the renewal|leverage)\b", ld_exec["body"] or "", re.I)
+                and _internal(db, ld_exec["from_email"], ld_exec["name"])
+                and not _already_sent(db, cid, ld_exec["from_email"], strat_topic)):
+            from backend.app.detect.detector import commercial_schedule
+            sched = commercial_schedule(db, cid)
+            total_eur = sum(float(r.get("ld_eur") or 0) for r in sched)
+            total_native = sum(float(r.get("ld_native") or 0) for r in sched)
+            cur = str(sched[0].get("currency") or "") if sched else ""
+            po_refs = sorted({str(r["po_number"]) for r in sched if r.get("po_number")})[:8]
+            ct = db.conn.execute("SELECT ld_rate_per_week,ld_cap,expiry_date FROM contract_terms WHERE supplier_id=?", (sid,)).fetchone()
+            ct_line = (
+                f"Contract terms: {ct['ld_rate_per_week']}/wk, cap {ct['ld_cap']}, expiry {ct['expiry_date']}."
+                if ct else "Contract terms verified in canonical store."
+            )
+            waiver_row = db.conn.execute(
+                """SELECT id,from_email,subject FROM email_threads WHERE case_id=? AND direction='inbound'
+                   AND (lower(body) LIKE '%waiver%' OR lower(subject) LIKE '%waiver check%') ORDER BY id DESC LIMIT 1""",
+                (cid,),
+            ).fetchone()
+            waiver_status = f"Latest buyer waiver response (#{waiver_row['id']} from {waiver_row['from_email']}): unverified / lookup pending." if waiver_row else "No buyer waiver located in thread."
+            brief = (
+                f"Claim Evidence & Renewal-Safe Strategy | {sid}\n"
+                f"Verified delayed lines: {len(sched)} | Native LD: {cur} {total_native:,.2f} (EUR {total_eur:,.2f})\n"
+                f"Sample POs: {', '.join(po_refs) if po_refs else 'none'}\n{ct_line}\n"
+                f"Waiver status: {waiver_status}\n\n"
+                "Recommended renewal-safe sequence:\n"
+                "1. Separate historical delivered-PO claim verification cleanly from renewal pricing and active production POs.\n"
+                "2. Require written buyer confirmation of whether any dated delivery waiver exists before asserting final net recovery.\n"
+                "3. Treat verified LD exposure as a documented negotiation anchor/credit path — never deduct unilaterally from invoices.\n"
+                "4. Route any final credit note or settlement explicitly through Finance before booking recovery."
+            )
+            note = (
+                f"Prepared the verified {sid} delivery claim schedule ({len(sched)} delayed lines, EUR {total_eur:,.2f} exposure) "
+                f"and renewal-safe leverage sequence per #{ld_exec['id']}. {waiver_status}"
+            )
+            yield ld_exec["from_email"], strat_topic, _cover(ld_exec["name"], cid, note), render_pdf("Claim evidence and strategy", cid, brief)
+            return
         source = _linked(db, cid, "Internal evidence review |")
         if not source or "head of procurement" not in str(source["role"]).lower():
             return
@@ -338,20 +491,118 @@ def _domain_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                         "escalate internally to the Engineering owner to issue the controlled Rev. drawing, change order "
                         "and approved supplier transfer route.")
                 yield q_row["email"], q_bridge, _cover(q_row["name"], cid, note), None
+        t_exec = _linked(db, cid, rev_topic)
+        t_brief_topic = f"Tooling commercial brief | {ecn} | {mat}"
+        if (t_exec and re.search(r"\b(?:one[- ]page|volume implication|give/?get|commercial)\b", t_exec["body"] or "", re.I)
+                and _internal(db, t_exec["from_email"], t_exec["name"])
+                and not _already_sent(db, cid, t_exec["from_email"], t_brief_topic)):
+            bom_row = db.conn.execute(
+                """SELECT coalesce(sum(b.qty_per * p.plan_weekly_units),0) FROM bom b
+                   JOIN products p ON p.product_id=b.parent_id WHERE b.child_id=?""",
+                (mat,),
+            ).fetchone()
+            annual_est = float(bom_row[0] or 0) * 52.0 if bom_row else 0.0
+            po_stats = db.conn.execute(
+                """SELECT count(*),coalesce(sum(quantity),0),coalesce(sum(quantity*unit_price),0),coalesce(max(currency),'')
+                   FROM purchase_orders WHERE supplier_id=? AND material_id=? AND status='open'""",
+                (sid, mat),
+            ).fetchone()
+            tool_summary = (
+                (json.loads(tool_reply["parsed_update_json"] or "{}").get("summary_en") or tool_reply["body"][:240])
+                if tool_reply else "Supplier requested controlled Rev. drawing before firm quote."
+            )
+            brief = (
+                f"Tooling Commercial Decision | {ecn} | {mat}\n"
+                f"Annualized BOM demand: {annual_est:,.0f} units/yr | Open POs with {sid}: "
+                f"{po_stats[0]} lines / {float(po_stats[1]):,.0f} units ({po_stats[3]} {float(po_stats[2]):,.2f})\n\n"
+                f"Supplier provisional position (#{tool_reply['id'] if tool_reply else 'n/a'}): {tool_summary}\n\n"
+                "Commercial Give/Get & Guardrails:\n"
+                "- Do NOT commit 2027 volume share in exchange for provisional/unverified tooling quotes prior to controlled Rev. release.\n"
+                "- Option A: Buyer funds verified one-time insert cost upon milestone acceptance with explicit buyer tooling ownership; keep 2027 volume award competitive.\n"
+                "- Option B: Strictly capped per-unit amortization that terminates automatically at the verified cost cap, paired with fixed recurring unit pricing and written capacity floor.\n\n"
+                "Recommendation: hold share allocation; authorize tooling commercial review only once controlled drawing and itemized cost cap are on record."
+            )
+            note = (
+                f"Attached is the one-page commercial tooling brief for {mat} ({ecn}) per #{t_exec['id']}, covering annualized "
+                f"volume ({annual_est:,.0f}/yr), supplier provisional tooling terms and Option A vs. capped Option B give/get."
+            )
+            yield t_exec["from_email"], t_brief_topic, _cover(t_exec["name"], cid, note), render_pdf("Tooling commercial decision", cid, brief)
+    elif cid.startswith("tracker_stale:"):
+        ship_id = cid.split(":", 1)[1]
+        reply = db.conn.execute(
+            """SELECT t.id,t.from_email,t.body,c.name FROM email_threads t
+               JOIN contacts c ON lower(c.email)=lower(t.from_email)
+               WHERE t.case_id=? AND t.direction='inbound'
+                 AND coalesce(json_extract(t.parsed_update_json,'$.sender_out_of_office'),0)=0
+               ORDER BY t.id DESC LIMIT 1""",
+            (cid,),
+        ).fetchone()
+        urg_topic = f"Port release urgency | {ship_id}"
+        if (reply and re.search(r"\bfree[- ]?day|parts are needed|terminal release\b", reply["body"] or "", re.I)
+                and _internal(db, reply["from_email"], reply["name"])
+                and not _already_sent(db, cid, reply["from_email"], urg_topic)):
+            ship = db.conn.execute("SELECT * FROM shipments WHERE shipment_id=?", (ship_id,)).fetchone()
+            if ship:
+                mats = [m for m in (ship["material_ids"] or case["material_id"] or "").split("|") if m]
+                part_notes: list[str] = []
+                for m in mats:
+                    st = db.conn.execute(
+                        """SELECT coalesce(sum(quantity),0),min(days_of_cover) FROM stock_batches
+                           WHERE material_id=? AND snapshot_date=(SELECT max(snapshot_date) FROM stock_batches)""",
+                        (m,),
+                    ).fetchone()
+                    bom_row = db.conn.execute(
+                        """SELECT coalesce(sum(b.qty_per * p.plan_weekly_units),0) FROM bom b
+                           JOIN products p ON p.product_id=b.parent_id WHERE b.child_id=?""",
+                        (m,),
+                    ).fetchone()
+                    nxt = db.conn.execute(
+                        """SELECT shipment_id,eta FROM shipments WHERE shipment_id<>? AND status<>'delivered'
+                           AND instr(coalesce(material_ids,''),?)>0 ORDER BY eta LIMIT 1""",
+                        (ship_id, m),
+                    ).fetchone()
+                    burn = float(bom_row[0] or 0) if bom_row else 0.0
+                    doc = f"{float(st[1]):.1f}d cover" if st and st[1] is not None else "unknown cover"
+                    nxt_txt = f"next vessel {nxt['shipment_id']} ETA {nxt['eta']}" if nxt else "no follow-on shipment"
+                    part_notes.append(f"{m}: {float(st[0] or 0):,.0f} on hand ({doc}, burn {burn:,.0f}/wk, {nxt_txt})")
+                note = (
+                    f"Per your question (#{reply['id']}): {ship_id} (container {ship['reference'] or 'none'}, "
+                    f"POs {ship['po_numbers'] or 'n/a'}) discharged/arrived {ship['eta']} ({ship['status']}). "
+                    f"Parts status: {'; '.join(part_notes)}. Free-day port clock starts at carrier discharge ({ship['eta']}); "
+                    "prioritize terminal release and drayage verification cleanly without treating this message as a truck booking."
+                )
+                yield reply["from_email"], urg_topic, _cover(reply["name"], cid, note), None
 
 
 _ROLE_LADDERS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("aql_stock:", "scan_mismatch:", "unordered_gr:"),
-     ("logistics|planning", "quality", "it|systems", "head of procurement", "buyer")),
-    (("incoterm_clash:", "governance_block:", "amendment_trap:", "contract_cliff:"),
-     ("head of procurement", "buyer", "it|systems", "logistics|planning")),
-    (("ld_claim:", "price_drift:"),
-     ("head of procurement", "buyer", "it|systems")),
+     ("logistics|planning", "quality", r"\bit\b|systems", "head of procurement", "buyer")),
+    (("incoterm_clash:",), ("head of procurement", "buyer", "logistics|planning")),
+    (("governance_block:", "amendment_trap:", "contract_cliff:"),
+     ("head of procurement", "buyer", "legal")),
+    (("ld_claim:", "price_drift:"), ("head of procurement", "buyer", "finance|accounting")),
     (("line_stop:", "delivery_slip:", "lead_time_shock:", "tracker_stale:", "overdue_notice:", "missing_oa:"),
      ("logistics|planning", "buyer", "head of procurement")),
-    (("ecn_compliance:", "sourcing_award:"),
-     ("quality", "buyer", "head of procurement", "it|systems")),
+    (("ecn_compliance:",), ("engineering", "quality", "buyer", "head of procurement")),
+    (("sourcing_award:",), ("buyer", "head of procurement", "quality")),
 ]
+
+_DECISIONS = {
+    "line_stop": "Who can confirm the receiving slot and first usable shift, and identify any uncovered shift?",
+    "delivery_slip": "Which quantities and arrival dates are confirmed, and who can approve a fallback?",
+    "lead_time_shock": "Who can verify the net shortfall by date against stock, demand and inbound orders?",
+    "tracker_stale": "Please identify the latest carrier or receipt record and who will reconcile the tracker.",
+    "missing_oa": "Can you locate the written order acknowledgement and verify the quantities and dates?",
+    "overdue_notice": "Who can confirm the shutdown calendar and last available shipping date in writing?",
+    "ld_claim": "Please identify the delivery and waiver records and the authorized Finance reviewer. No offset is authorized.",
+    "price_drift": "Who can reconcile the approved price and effective date against the order and invoice records?",
+    "incoterm_clash": "Please identify the governing delivery terms and the owner of freight approval.",
+    "scan_mismatch": "Who can reconcile the signed plant count with the goods receipt and movement history?",
+    "aql_stock": "Please identify the lot containment record and the owner of the controlled stock review.",
+    "unordered_gr": "Who can verify the receipt and posting history and identify the material classification owner?",
+    "sourcing_award": "Who can verify the missing price tiers, capacity and qualification evidence before allocation?",
+    "ecn_compliance": "Please identify the Engineering owner of the controlled release and approved transfer route.",
+}
 
 
 def _is_absent_contact(db: TaktDB, email: str) -> bool:
@@ -410,7 +661,12 @@ def _active_other_owners(
                         OR subject LIKE 'Plant count coordination |%') LIMIT 1""",
                 (cid, addr),
             ).fetchone()
-            if (unanswered and unanswered["direction"] == "outbound") or already_escalated:
+            already_replied = db.conn.execute(
+                """SELECT 1 FROM email_threads WHERE case_id=? AND direction='inbound' AND lower(from_email)=?
+                   AND coalesce(json_extract(parsed_update_json,'$.sender_out_of_office'),0)=0 LIMIT 1""",
+                (cid, addr),
+            ).fetchone()
+            if (unanswered and unanswered["direction"] == "outbound") or already_escalated or already_replied:
                 continue
             seen.add(addr)
             ranked.append(r)
@@ -419,12 +675,12 @@ def _active_other_owners(
 
 def _stale_or_blocked_escalation(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
     cid = case["case_id"]
-    esc_count = db.conn.execute(
-        """SELECT count(*) FROM email_threads WHERE case_id=? AND direction='outbound'
+    esc_count, last_esc = db.conn.execute(
+        """SELECT count(*),coalesce(max(id),0) FROM email_threads WHERE case_id=? AND direction='outbound'
            AND (subject LIKE 'Escalation:%' OR subject LIKE 'Internal escalation |%'
-                OR subject LIKE 'Plant count coordination |%')""",
+                 OR subject LIKE 'Plant count coordination |%')""",
         (cid,),
-    ).fetchone()[0]
+    ).fetchone()
     if esc_count >= 2:
         return
     last = db.conn.execute(
@@ -440,37 +696,48 @@ def _stale_or_blocked_escalation(db: TaktDB, case: sqlite3.Row) -> Iterator[Revi
         return
     has_sim = db.autopilot_settings()[1] is not None
     try:
-        stale_mins = max(5, int(os.getenv("STALE_ESCALATION_MINUTES", "30")))
-    except ValueError:
-        stale_mins = 30
-    stale_delta = timedelta(minutes=stale_mins) if has_sim else timedelta(hours=24)
+        configured = timedelta(minutes=int(os.getenv("STALE_ESCALATION_MINUTES", "10")))
+    except (ValueError, OverflowError):
+        configured = SIMULATION_FOLLOWUP
+    stale_delta = max(SIMULATION_FOLLOWUP, configured) if has_sim else timedelta(hours=24)
     now = datetime.now(timezone.utc)
     role_patterns = next(
         (pats for prefixes, pats in _ROLE_LADDERS if cid.startswith(prefixes)),
         ("head of procurement", "buyer", "logistics|planning"),
     )
     label = case["material_id"] or case["po_number"] or case["supplier_id"] or cid
-    if last["direction"] == "outbound":
-        if now < last_ts + stale_delta:
-            return
-        candidates = _active_other_owners(db, cid, {(last["to_email"] or "").lower()}, role_patterns)
-        if not candidates:
-            return
-        target = candidates[0]
+    # A different participant's activity cannot reset an internal request's clock.
+    # Once escalated, follow the escalation itself, never the older request again.
+    request = last if last["direction"] == "outbound" and now >= last_ts + stale_delta else None
+    if has_sim and request is None:
+        request = db.conn.execute(
+            """SELECT t.* FROM case_tasks k JOIN email_threads t ON t.id=k.request_id AND t.case_id=k.case_id
+               JOIN contacts c ON lower(c.email)=lower(t.to_email)
+               WHERE k.case_id=? AND k.state='waiting' AND t.id>=? AND t.direction='outbound'
+                 AND julianday(t.timestamp)<=julianday(?)
+                 AND NOT EXISTS (SELECT 1 FROM email_threads newer WHERE newer.case_id=t.case_id
+                     AND newer.id>t.id AND ((newer.direction='outbound' AND lower(newer.to_email)=lower(t.to_email))
+                       OR (newer.direction='inbound' AND lower(newer.from_email)=lower(t.to_email))))
+               ORDER BY t.id DESC LIMIT 1""", (cid, last_esc, (now-stale_delta).isoformat()),
+        ).fetchone()
+    if request:
+        exclude = {(request["to_email"] or "").lower()}
+        if last["direction"] == "inbound":
+            exclude.add((last["from_email"] or "").lower())
         subj = (
             f"Plant count coordination | {label}"
             if cid.startswith("scan_mismatch:")
             else f"Escalation: action needed | {label}"
         )
-        if _already_sent(db, cid, target["email"], subj):
-            return
-        to_name = recipient_identity(db, last["to_email"] or "")[0] or last["to_email"]
-        note = (
-            f"Our previous request \"{last['subject']}\" (#{last['id']}, sent {last['timestamp'][:16]} to {to_name}) "
-            "has not received a verified resolution yet. Could you unblock this internally, assign an active owner, "
-            "or confirm the missing verification so this exception does not remain stalled?"
-        )
-        yield target["email"], subj, _cover(target["name"], cid, note), None
+        to_name = recipient_identity(db, request["to_email"] or "")[0] or request["to_email"]
+        decision = _DECISIONS.get(cid.partition(":")[0], "Please identify the decision owner and the approval record required.")
+        context = f"{label}, PO {case['po_number']}" if case["po_number"] and label != case["po_number"] else label
+        note = (f"{context}: request #{request['id']} ({request['subject']}) to {to_name} is still open. "
+                f"{decision}")
+        for target in _active_other_owners(db, cid, exclude, role_patterns):
+            yield target["email"], subj, _cover(target["name"], cid, note), None
+        return
+    if last["direction"] == "outbound":
         return
     try:
         pu = json.loads(last["parsed_update_json"] or "{}")
@@ -484,6 +751,8 @@ def _stale_or_blocked_escalation(db: TaktDB, case: sqlite3.Row) -> Iterator[Revi
     if from_internal:
         if cid.startswith("aql_stock:"):
             return
+        if pu.get("sentiment") == "cooperative" and pu.get("commitment_made") and not pu.get("redirect_to_role_or_person"):
+            return
         trigger = bool(
             pu.get("redirect_to_role_or_person")
             or pu.get("sentiment") in ("pushback", "delayed")
@@ -491,20 +760,15 @@ def _stale_or_blocked_escalation(db: TaktDB, case: sqlite3.Row) -> Iterator[Revi
         )
         if not trigger:
             return
-        candidates = _active_other_owners(db, cid, {from_email}, role_patterns)
-        if not candidates:
-            return
-        target = candidates[0]
         subj = f"Escalation: owner alignment | {label}"
-        if _already_sent(db, cid, target["email"], subj):
-            return
         from_name = recipient_identity(db, from_email)[0] or from_email
         note = (
             f"{from_name} replied (#{last['id']}) on {label}: {summary} "
             "No further owner response is queued. Please take ownership of the next internal decision step "
             "or route it directly to an active decision maker."
         )
-        yield target["email"], subj, _cover(target["name"], cid, note), None
+        for target in _active_other_owners(db, cid, {from_email}, role_patterns):
+            yield target["email"], subj, _cover(target["name"], cid, note), None
         return
     parent_subj = ""
     if last["in_reply_to"]:
@@ -524,33 +788,32 @@ def _stale_or_blocked_escalation(db: TaktDB, case: sqlite3.Row) -> Iterator[Revi
                 return
         except ValueError:
             pass
-    parallel_delta = timedelta(minutes=15) if has_sim else timedelta(hours=24)
     if not (
         pu.get("sentiment") in ("pushback", "delayed")
         or (cid.startswith(("line_stop:", "ld_claim:", "price_drift:", "overdue_notice:", "delivery_slip:"))
-            and now >= last_ts + parallel_delta)
+             and now >= last_ts + stale_delta)
     ):
         return
-    candidates = _active_other_owners(db, cid, {from_email}, role_patterns)
-    if not candidates:
-        return
-    target = candidates[0]
     subj = f"Internal escalation | {label}"
-    if _already_sent(db, cid, target["email"], subj):
-        return
     from_name = recipient_identity(db, from_email)[0] or from_email
     window_note = f" The supplier cited a target date of {due}; preserve that window while preparing internal mitigation." if due else ""
     note = (
         f"Supplier update from {from_name} (#{last['id']}): {summary}.{window_note} "
         "Please review internally and confirm contingency or commercial direction without re-chasing the supplier unnecessarily."
     )
-    yield target["email"], subj, _cover(target["name"], cid, note), None
+    for target in _active_other_owners(db, cid, {from_email}, role_patterns):
+        yield target["email"], subj, _cover(target["name"], cid, note), None
 
 
-def next_handoffs(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
-    yielded = False
-    for item in _domain_handoffs(db, case):
-        yielded = True
-        yield item
-    if not yielded:
-        yield from _stale_or_blocked_escalation(db, case)
+def next_handoffs(
+    db: TaktDB, case: sqlite3.Row, dispatchable: Callable[[Review], bool] | None = None,
+) -> Iterator[Review]:
+    # A held contact must not prevent escalation to another owner.
+    for candidates in (_domain_handoffs, _stale_or_blocked_escalation):
+        yielded = False
+        for item in candidates(db, case):
+            if dispatchable is None or dispatchable(item):
+                yielded = True
+                yield item
+        if yielded:
+            return

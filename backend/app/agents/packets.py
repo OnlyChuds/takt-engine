@@ -13,6 +13,7 @@ from typing import Any
 from xml.etree import ElementTree
 
 from backend.app.agents.documents import Review, render_pdf, workbook
+from backend.app.agents.followups import SIMULATION_FOLLOWUP
 from backend.app.agents.returns import extract_prose_rfq
 from backend.app.comms.recipients import active_internal_inboxes, recipient_identity
 from backend.app.detect.confirmations import _pdf_text, checked_source, verified_text
@@ -440,7 +441,7 @@ def _award(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
             missing_names = [s for s in sup_names.values() if s not in collected]
             if len(collected) < 2:
                 has_sim = db.autopilot_settings()[1] is not None
-                rfq_delta = timedelta(minutes=30) if has_sim else timedelta(hours=24)
+                rfq_delta = SIMULATION_FOLLOWUP if has_sim else timedelta(hours=24)
                 now = datetime.now(timezone.utc)
                 fup_subject = f"RFQ follow-up | {year} | {mat}"
                 for v in registered:
@@ -459,12 +460,26 @@ def _award(db: TaktDB, case: sqlite3.Row) -> Iterator[Review]:
                         sent_ts = datetime.fromisoformat(sent_row["timestamp"]).astimezone(timezone.utc)
                     except (TypeError, ValueError):
                         continue
-                    if now >= sent_ts + rfq_delta:
+                    # Acknowledging an RFQ is contact, even without usable tiers.
+                    reply = db.conn.execute(
+                        """SELECT timestamp,parsed_update_json FROM email_threads WHERE case_id=?
+                           AND direction='inbound' AND lower(from_email)=lower(?)
+                           AND julianday(timestamp)>=julianday(?) ORDER BY id DESC LIMIT 1""",
+                        (cid, addr, sent_row["timestamp"]),
+                    ).fetchone()
+                    due_at = sent_ts + rfq_delta
+                    if reply:
+                        info = json.loads(reply["parsed_update_json"] or "{}")
+                        if (info.get("sender_out_of_office") or info.get("do_not_follow_up")
+                                or info.get("do_not_resend") or (info.get("response_due_date") or "") >= date.today().isoformat()):
+                            continue
+                        grace = timedelta(minutes=30) if has_sim and info.get("commitment_made") else rfq_delta
+                        due_at = datetime.fromisoformat(reply["timestamp"]).astimezone(timezone.utc) + grace
+                    if now >= due_at:
                         note = (f"Following up on our {year} Volume RFQ for {mat} (sent {sent_row['timestamp'][:16]}). "
                                 "Could you please return the completed RFQ workbook with unit pricing by volume tier, "
                                 "delivery terms, lead time and firm monthly capacity so we can finalize our comparison?")
                         yield addr, fup_subject, _cover(vname, cid, note), None
-            missing_comp = len(collected) >= 2
             if len(collected) >= 2:
                 sections: list[str] = []
                 all_exceptions: list[str] = []

@@ -23,7 +23,7 @@ from backend.app.agents.documents import (
     penalty_basis, prepare_settlement, render_pdf,
     save_document, schedule_attachment, source_proofs,
 )
-from backend.app.agents.followups import next_followup_at
+from backend.app.agents.followups import SIMULATION_FOLLOWUP, next_followup_at
 from backend.app.agents.handoffs import next_handoffs
 from backend.app.agents.packets import PACKET_CASES, pending_packet, revision_schedule
 from backend.app.agents.progress import next_action as evidence_action
@@ -1339,7 +1339,7 @@ def _reply_window(db: TaktDB, cid: str, recipient: str | None = None) -> tuple[s
     _, end = db.autopilot_settings()
     if end is not None:
         # Only accelerate unanswered progress checks, never a supplier commitment.
-        due = min(due, sent + timedelta(minutes=10))
+        due = min(due, sent + SIMULATION_FOLLOWUP)
         if due >= end:
             return "outside_window", None
     if datetime.now(timezone.utc) < due:
@@ -1468,9 +1468,18 @@ def _pending_review(db: TaktDB, case: sqlite3.Row) -> Review | None:
                        AND json_extract(parsed_update_json,'$.do_not_follow_up')=1""", (address,),
                 ).fetchone())
 
+    _BYPASS_OUTSTANDING = (
+        "Directed follow-up |",
+        "Port release urgency |",
+        "ERP net position |",
+        "Tooling commercial brief |",
+        "Claim evidence & strategy |",
+    )
+
     def _dispatchable(handoff: Review) -> bool:
         return (
-            permitted(handoff[0]) and not _outstanding_request(db, case["case_id"], handoff[0])
+            permitted(handoff[0])
+            and (handoff[1].startswith(_BYPASS_OUTSTANDING) or not _outstanding_request(db, case["case_id"], handoff[0]))
             and not db.conn.execute(
                 """SELECT 1 FROM email_threads WHERE case_id=? AND direction='inbound'
                    AND lower(from_email)=lower(?) AND json_extract(parsed_update_json,'$.response_due_date')>=?
@@ -1483,13 +1492,9 @@ def _pending_review(db: TaktDB, case: sqlite3.Row) -> Review | None:
         packet = pending_packet(db, case, permitted)
         if packet:
             return packet
-        for handoff in next_handoffs(db, case):
-            if _dispatchable(handoff):
-                return handoff
-        return None
-    for handoff in next_handoffs(db, case):
-        if _dispatchable(handoff):
-            return handoff
+    handoff = next(next_handoffs(db, case, _dispatchable), None)
+    if handoff or case["case_id"].startswith(PACKET_CASES):
+        return handoff
     review = named_review(db, case) or freight_correction(db, case) or internal_escalation(db, case)
     if not review:
         review = _no_reply_review(db, case) or parallel_review(db, case)
@@ -1690,8 +1695,6 @@ def _collect_followup_plan(db: TaktDB, recipient_clause: str) -> list[tuple[sqli
         f"""
         SELECT c.* FROM cases c
         WHERE c.status = 'agent_sent'
-          AND (SELECT direction FROM email_threads WHERE case_id=c.case_id
-               ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1) = 'outbound'
           {recipient_clause}
         """
     ).fetchall()

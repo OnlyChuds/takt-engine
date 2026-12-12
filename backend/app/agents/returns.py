@@ -253,7 +253,7 @@ def incoming_files(
     source = None
     rfq = bool(parent and (parent["subject"] or "").startswith("Volume RFQ |") and cid.startswith("sourcing_award:"))
     revisions: set[str] = set()
-    if rfq:
+    if rfq and parent is not None:
         source = db.conn.execute(
             """SELECT content,thread_id AS id FROM case_documents WHERE case_id=? AND thread_id=?
                AND kind='sent' AND lower(filename) LIKE '%.xlsx'""", (cid, parent["id"]),

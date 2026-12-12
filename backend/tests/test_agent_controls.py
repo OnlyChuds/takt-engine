@@ -220,6 +220,45 @@ class TestAgentControls(unittest.TestCase):
         self.assertFalse(asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))["processed"])
         self.mail.send_email.assert_called_once()
 
+    def test_silent_internal_followup_survives_other_reply_and_each_escalation_has_its_own_clock(self):
+        now = datetime.now(timezone.utc)
+        self.db.log_audit(None, "User", "autopilot_toggled",
+                          {"enabled": True, "simulation_ends_at": (now+timedelta(hours=2)).isoformat()})
+        self.conn.execute("UPDATE cases SET status='agent_sent',draft_to='hans@acmenew.example' WHERE case_id=?", (self.cid,))
+        self.conn.execute("""INSERT INTO contacts(name,role,email) VALUES
+                          ('Casey Red','Logistics Planner','logistics@acme.example'),
+                          ('Alice Buyer','Buyer','buyer2@acme.example'),
+                          ('Elena Rostova','Head of Procurement','head@acme.example')""")
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {
+            "emails": ["logistics@acme.example", "buyer2@acme.example", "head@acme.example"],
+        })
+        self.message("outbound", {"internal_review": "Shipment reference"}, "Private detail")
+        self.conn.execute("""UPDATE email_threads SET to_email='logistics@acme.example',
+                          subject='Shipment reference', timestamp=?""", ((now-timedelta(minutes=9)).isoformat(),))
+        self.message("inbound", {"response_due_date": (now.date()+timedelta(days=2)).isoformat()}, "Checking.")
+        self.conn.execute("UPDATE email_threads SET timestamp=? WHERE direction='inbound'", (now.isoformat(),))
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        refresh_tasks(self.db, case)
+        self.assertIsNone(agent._pending_review(self.db, case))
+        self.conn.execute("UPDATE email_threads SET timestamp=? WHERE direction='outbound'", ((now-timedelta(minutes=10)).isoformat(),))
+        self.assertEqual(agent.autopilot_decision(self.db, case)[0], "eligible")
+        self.mail.send_email.return_value = {"message_id": "<escalation@example.org>"}
+        result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+        self.assertFalse(result["errors"])
+        sent = self.mail.send_email.call_args.kwargs
+        self.assertEqual(sent["to"], "buyer2@acme.example")
+        self.assertIn("Shipment reference", sent["body"])
+        self.assertNotIn("Private detail", sent["body"])
+        self.assertIsNone(agent._pending_review(self.db, case))
+        self.conn.execute("UPDATE email_threads SET timestamp=? WHERE message_id='<escalation@example.org>'",
+                          ((now-timedelta(minutes=10)).isoformat(),))
+        self.assertEqual(agent._pending_review(self.db, case)[0], "head@acme.example")
+        self.message("inbound", {}, "I have the record.")
+        self.conn.execute("UPDATE email_threads SET from_email='buyer2@acme.example',timestamp=? WHERE id=(SELECT max(id) FROM email_threads)",
+                          (now.isoformat(),))
+        refresh_tasks(self.db, case)
+        self.assertIsNone(agent._pending_review(self.db, case))
+
     def test_old_absence_and_third_party_deadline_do_not_block_the_actual_buyer(self):
         now = datetime.now(timezone.utc)
         self.db.log_audit(None, "User", "autopilot_toggled",
@@ -1259,8 +1298,8 @@ class TestAgentControls(unittest.TestCase):
         self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
                           VALUES (?,'incoterm_clash','high','agent_sent','SUP-0099','CMP-001','Terms','Terms','[]','[]','routine_oa_chase','buyer2@acme.example','2026-12-01','2026-12-01')""",
                           (stale_cid,))
-        fresh_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
-        stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat()
+        fresh_ts = (datetime.now(timezone.utc) - timedelta(minutes=9, seconds=59)).isoformat()
+        stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
         self.conn.execute(
             """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
                VALUES (701,?,'outbound','buyer@acme.example','buyer2@acme.example','Terms check','<tc1@takt>',?)""",
@@ -1314,7 +1353,7 @@ class TestAgentControls(unittest.TestCase):
         q_ho = list(next_handoffs(self.db, ecn_b_row))
         self.assertEqual((q_ho[0][0], q_ho[0][1]), ("quality@acme.example", "Engineering escalation via Quality | ECN-7 | CMP-001"))
 
-        # 5. sourcing_award RFQ follow-up | after 30m for silent supplier
+        # 5. RFQ follow-up after ten minutes for a silent supplier
         self.conn.execute("UPDATE cases SET status='resolved' WHERE case_id=?", (ecn_b,))
         self.conn.execute("""INSERT INTO suppliers(supplier_id,name,contact_name,contact_email,status,qualification_status)
                           VALUES ('SUP-0088','Beta Supply','Bea Beta','bea@beta.example','active','qualified')""")
@@ -1349,8 +1388,18 @@ class TestAgentControls(unittest.TestCase):
             (sa_cid, stale_ts, sa_cid, stale_ts),
         )
         with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
-            fup = pending_packet(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (sa_cid,)).fetchone(), lambda _: True)
+            sa_row = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (sa_cid,)).fetchone()
+            self.conn.execute("UPDATE email_threads SET timestamp=? WHERE case_id=?", (fresh_ts, sa_cid))
+            self.assertIsNone(pending_packet(self.db, sa_row, lambda _: True))
+            self.conn.execute("UPDATE email_threads SET timestamp=? WHERE case_id=?", (stale_ts, sa_cid))
+            self.conn.execute(
+                """INSERT INTO email_threads(case_id,direction,from_email,to_email,subject,body,timestamp)
+                   VALUES (?,'inbound','hans@acmenew.example','buyer@acme.example','Re: RFQ','Checking',?)""",
+                (sa_cid, datetime.now(timezone.utc).isoformat()),
+            )
+            fup = pending_packet(self.db, sa_row, lambda _: True)
         self.assertIsNotNone(fup)
+        self.assertEqual(fup[0], "bea@beta.example")
         self.assertEqual(fup[1], "RFQ follow-up | 2027 | CMP-001")
 
     def test_task_supersede_deduplicate_and_main_db_lock(self):
@@ -1374,3 +1423,132 @@ class TestAgentControls(unittest.TestCase):
         self.assertEqual(open_tasks[0]["note"], "Updated promise")
         main_src = (Path(__file__).resolve().parents[1] / "app" / "api" / "main.py").read_text(encoding="utf-8")
         self.assertIn("db_lock=app.state.db_lock", main_src)
+
+    def test_directed_followup_and_four_deterministic_erp_briefs(self):
+        end = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})
+        self.conn.execute("""INSERT INTO contacts(name,role,email) VALUES
+                          ('Elena Rostova','Head of Procurement','head@acme.example'),
+                          ('Casey Red','Logistics Planner','logistics@acme.example'),
+                          ('Alice Buyer','Buyer','buyer2@acme.example')""")
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {
+            "emails": ["head@acme.example", "logistics@acme.example", "buyer2@acme.example"],
+        })
+        self.conn.execute("INSERT OR IGNORE INTO products(product_id,name,plan_weekly_units,source_file) VALUES ('PROD-1','Motor',1000,'p.csv')")
+        self.conn.execute("INSERT OR IGNORE INTO bom(parent_id,child_id,qty_per,source_file) VALUES ('PROD-1','CMP-001',2,'bom.csv')")
+        self.conn.execute("INSERT OR IGNORE INTO stock_batches(snapshot_date,site,material_id,quantity,days_of_cover,source_file,source_row) VALUES ('2026-12-12','PLT-1','CMP-001',5000,12.5,'s.csv',1)")
+
+        # 1. Directed follow-up bypasses _outstanding_request for target when leadership directs chasing directly
+        ls_cid = "line_stop:CMP-001:4500099001"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,po_number,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+                          VALUES (?,'line_stop','critical','reply_received','SUP-0099','CMP-001','4500099001','Stop','Stop','[]','[]','routine_oa_chase','logistics@acme.example','2026-12-01','2026-12-01')""",
+                          (ls_cid,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp) VALUES
+               (801,?,'outbound','buyer@acme.example','logistics@acme.example','Receiving window','<rwa@takt>','2026-12-12T18:00:00Z'),
+               (802,?,'outbound','buyer@acme.example','head@acme.example','Escalation: action needed | CMP-001','<esc_h@takt>','2026-12-12T18:20:00Z')""",
+            (ls_cid, ls_cid),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp)
+               VALUES (803,?,'inbound','head@acme.example','buyer@acme.example','<esc_h@takt>','Re: Escalation','Casey owns the slot, please chase him directly.','{}','2026-12-12T18:25:00Z')""",
+            (ls_cid,),
+        )
+        ls_case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ls_cid,)).fetchone()
+        self.assertTrue(agent._outstanding_request(self.db, ls_cid, "logistics@acme.example"))
+        pr = agent._pending_review(self.db, ls_case)
+        self.assertIsNotNone(pr)
+        self.assertEqual((pr[0], pr[1]), ("logistics@acme.example", "Directed follow-up | CMP-001"))
+
+        # 2. tracker_stale Port release urgency |
+        ts_cid = "tracker_stale:SHP-900"
+        self.conn.execute("INSERT INTO shipments(shipment_id,supplier_id,po_numbers,material_ids,reference,eta,status,source_file,source_row) VALUES ('SHP-900','SUP-0099','4500099001','CMP-001','CNTR-1','2026-12-12','arrived_port','sh.csv',1)")
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+                          VALUES (?,'tracker_stale','high','reply_received','SUP-0099','CMP-001','Stale','Stale','[]','[]','routine_oa_chase','logistics@acme.example','2026-12-01','2026-12-01')""",
+                          (ts_cid,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,body,parsed_update_json,timestamp)
+               VALUES (810,?,'inbound','logistics@acme.example','buyer@acme.example','Re: Verify','Need free-day clock and whether the parts are needed.','{}','2026-12-12T18:30:00Z')""",
+            (ts_cid,),
+        )
+        ts_ho = list(next_handoffs(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ts_cid,)).fetchone()))
+        self.assertEqual((ts_ho[0][0], ts_ho[0][1]), ("logistics@acme.example", "Port release urgency | SHP-900"))
+        self.assertIn("burn 3,000/wk", ts_ho[0][2])
+
+        # 3. lead_time_shock ERP net position | PDF
+        lts_cid = "lead_time_shock:SUP-0099"
+        old_ts = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+        self.conn.execute("""UPDATE purchase_orders SET promised_date='2026-12-20',order_date='2026-12-01' WHERE po_number='4500099001'""")
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+                          VALUES (?,'lead_time_shock','high','agent_sent','SUP-0099','CMP-001','LTS','LTS','[]','[]','routine_oa_chase','head@acme.example','2026-12-01','2026-12-01')""",
+                          (lts_cid,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp) VALUES
+               (820,?,'outbound','buyer@acme.example','head@acme.example','Planning input needed | CMP-001','<pi8@takt>',?),
+               (822,?,'outbound','buyer@acme.example','logistics@acme.example','Consumption check | CMP-001','<cc8@takt>',?),
+               (823,?,'outbound','buyer@acme.example','buyer2@acme.example','Order coverage check | CMP-001','<oc8@takt>',?),
+               (826,?,'outbound','buyer@acme.example','head@acme.example','Planning recommendation | CMP-001','<pr8@takt>',?),
+               (828,?,'outbound','buyer@acme.example','logistics@acme.example','Net position and plant impact | CMP-001','<np8@takt>',?)""",
+            (lts_cid, old_ts, lts_cid, old_ts, lts_cid, old_ts, lts_cid, old_ts, lts_cid, old_ts),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp) VALUES
+               (821,?,'inbound','head@acme.example','buyer@acme.example','<pi8@takt>','Re: Planning','Ask Casey (planning) and Alice (open order) for a one-page brief.','{}','2026-12-12T18:00:00Z'),
+               (824,?,'inbound','logistics@acme.example','buyer@acme.example','<cc8@takt>','Re: Consumption','Stock checked.','{}','2026-12-12T18:05:00Z'),
+               (825,?,'inbound','buyer2@acme.example','buyer@acme.example','<oc8@takt>','Re: Coverage','Orders checked.','{}','2026-12-12T18:06:00Z'),
+               (827,?,'inbound','head@acme.example','buyer@acme.example','<pr8@takt>','Re: Rec','Show plant impact and net position in one place. Casey owns shipment reality.','{}','2026-12-12T18:10:00Z'),
+               (829,?,'inbound','logistics@acme.example','buyer@acme.example','<np8@takt>','Re: Net','Build it directly from stock_snapshot.csv and weekly_plan.','{}','2026-12-12T18:15:00Z')""",
+            (lts_cid, lts_cid, lts_cid, lts_cid, lts_cid),
+        )
+        erp_ho = list(next_handoffs(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (lts_cid,)).fetchone()))
+        self.assertEqual((erp_ho[0][0], erp_ho[0][1]), ("head@acme.example", "ERP net position | CMP-001"))
+        self.assertIsNotNone(erp_ho[0][3])
+
+        # 4. ecn_compliance Tooling commercial brief | PDF
+        ecn_t = "ecn_compliance:ECN-8:SUP-0099"
+        self.conn.execute("""INSERT INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+                          VALUES (?,'ecn_compliance','high','reply_received','SUP-0099','CMP-001','ECN8','ECN8','[]','[]','routine_oa_chase','head@acme.example','2026-12-01','2026-12-01')""",
+                          (ecn_t,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp) VALUES
+               (830,?,'outbound','buyer@acme.example','hans@acmenew.example','Tooling alternatives | ECN-8 | CMP-001','<ta8@takt>',?),
+               (832,?,'outbound','buyer@acme.example','head@acme.example','Tooling review | ECN-8 | CMP-001','<tr8@takt>',?)""",
+            (ecn_t, old_ts, ecn_t, old_ts),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp) VALUES
+               (831,?,'inbound','hans@acmenew.example','buyer@acme.example','<ta8@takt>','Re: Tooling','USD 18,000 provisional.',?,'2026-12-12T18:10:00Z'),
+               (833,?,'inbound','head@acme.example','buyer@acme.example','<tr8@takt>','Re: Tooling review','Need a one-page decision with 2027 volume implication and commercial give/get.','{}','2026-12-12T18:20:00Z')""",
+            (ecn_t, json.dumps({"summary_en": "USD 18,000 provisional."}), ecn_t),
+        )
+        t_ho = list(next_handoffs(self.db, self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ecn_t,)).fetchone()))
+        self.assertEqual((t_ho[0][0], t_ho[0][1]), ("head@acme.example", "Tooling commercial brief | ECN-8 | CMP-001"))
+        self.assertIsNotNone(t_ho[0][3])
+
+        # 5. ld_claim Claim evidence & strategy | PDF + bounce-back & cooperative-owner guards
+        self.seed_claim()
+        ld_c = "ld_claim:SUP-0099"
+        self.conn.execute("""INSERT OR REPLACE INTO cases(case_id,case_type,severity,status,supplier_id,material_id,title,summary,options_json,evidence_json,autonomy_policy_key,draft_to,created_at,updated_at)
+                          VALUES (?,'ld_claim','high','reply_received','SUP-0099','CMP-001','LD','LD','[]','[]','routine_oa_chase','head@acme.example','2026-12-01','2026-12-01')""",
+                          (ld_c,))
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (840,?,'outbound','buyer@acme.example','head@acme.example','Escalation: owner alignment | CMP-001','<eo8@takt>',?)""",
+            (ld_c, old_ts),
+        )
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,in_reply_to,subject,body,parsed_update_json,timestamp)
+               VALUES (841,?,'inbound','head@acme.example','buyer@acme.example','<eo8@takt>','Re: Owner','Need the delivery record and waiver trail without wrecking the renewal.',?,'2026-12-12T18:20:00Z')""",
+            (ld_c, json.dumps({"sentiment": "cooperative", "commitment_made": True})),
+        )
+        ld_row = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (ld_c,)).fetchone()
+        ld_ho = list(next_handoffs(self.db, ld_row))
+        self.assertEqual((ld_ho[0][0], ld_ho[0][1]), ("head@acme.example", "Claim evidence & strategy | SUP-0099"))
+        self.assertIsNotNone(ld_ho[0][3])
+        # Once Claim evidence & strategy is sent and Head gave a cooperative commitment without redirect, generic escalation must NOT bounce back to prior repliers
+        self.conn.execute(
+            """INSERT INTO email_threads(id,case_id,direction,from_email,to_email,subject,message_id,timestamp)
+               VALUES (842,?,'outbound','buyer@acme.example','head@acme.example','Claim evidence & strategy | SUP-0099','<ces8@takt>',?)""",
+            (ld_c, (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()),
+        )
+        self.assertEqual(list(next_handoffs(self.db, ld_row)), [])
