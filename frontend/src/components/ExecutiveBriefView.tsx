@@ -163,7 +163,7 @@ export function ExecutiveBriefView({
 
         <div className="apple-card px-5 py-4">
           <div className="font-display text-[12px] font-medium text-[#6E6E73]">
-            Recoverable
+            Estimated claims
           </div>
           <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D8348]">
             {formatEur(recoverableCash)}
@@ -432,7 +432,7 @@ export function ExecutiveBriefView({
             <section className="space-y-3">
               <div className="flex items-baseline justify-between gap-2 px-1">
                 <h2 className="font-display text-[15px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
-                  Commercial Recovery
+                  Open commercial claims
                 </h2>
                 <span className="font-mono text-xs font-semibold tabular-nums text-[#1D8348]">
                   {formatEur(recovery.total_recoverable_eur ?? recoverableCash)}

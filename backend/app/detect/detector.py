@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import math
 import re
-import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from backend.app.agents.progress import next_action
+from backend.app.comms.recipients import align_greeting, recipient_identity
+from backend.app.detect.confirmations import confirmation_date, verified_text
 from backend.app.store.db import TaktDB, utc_now_iso
 
 DEFAULT_FX_TO_EUR: dict[str, float] = {
@@ -39,7 +41,11 @@ ACTIVE_PRESERVED_STATUSES = (
     "approved",
     "resolved",
     "dismissed",
+    "awaiting_approval",
 )
+
+# A missing detector signal cannot prove signature, settlement or release.
+REVIEW_REQUIRED = ("contract_cliff:", "amendment_trap:", "governance_block:", "ld_claim:", "price_drift:", "price_notice:")
 
 
 # ---------------------------------------------------------------------------
@@ -693,16 +699,16 @@ def _resolve_scan_qty_for_gr(ej: dict[str, Any], material_id: str | None) -> tup
             if mat_norm and ln_mat and (mat_norm == ln_mat or mat_norm in ln_mat or ln_mat in mat_norm):
                 has_hw = _as_bool(_pick(ln, "has_handwritten_correction", "handwritten_correction"))
                 eff = _as_float(_pick(ln, "final_effective_qty", "effective_qty", "handwritten_qty", "printed_qty"))
-                return has_hw, eff
+                return bool(has_hw), eff
         if len(raw_lines) == 1 and isinstance(raw_lines[0], dict):
             ln = raw_lines[0]
             has_hw = _as_bool(_pick(ln, "has_handwritten_correction", "handwritten_correction"))
             eff = _as_float(_pick(ln, "final_effective_qty", "effective_qty", "handwritten_qty", "printed_qty"))
-            return has_hw, eff
+            return bool(has_hw), eff
         return False, None
     has_hw = _as_bool(_pick(ej, "has_handwritten_correction", "handwritten_correction"))
     eff = _as_float(_pick(ej, "final_effective_qty", "effective_qty", "handwritten_qty", "corrected_qty"))
-    return has_hw, eff
+    return bool(has_hw), eff
 
 
 def _parse_annex_prices(raw_json: str | None) -> dict[str, tuple[float, str | None]]:
@@ -940,7 +946,6 @@ def _detect_line_stop_risk(
         missing_val_eur = adj * unit_eur
 
         if cov_true < 7.0 or (sup_downtimes and cov_true < 10.0):
-            days_exposed = max(1.0, 7.0 - cov_true)
             impact_eur = round(max(daily_line_eur, missing_val_eur), 2)
             severity = "critical"
         else:
@@ -1042,7 +1047,7 @@ def _detect_line_stop_risk(
             options.append(
                 {
                     "id": "quarantine_and_retest",
-                    "label": f"Quarantine compromised lot & trigger 100% inspection / supplier air replacement",
+                    "label": "Quarantine compromised lot & trigger 100% inspection / supplier air replacement",
                     "cost_or_impact": f"Protects lines from {adj:,.0f} pcs defective/phantom stock",
                     "trade_off": "Requires Quality + Category/Procurement sign-off and air-freight expedite.",
                     "recommended": not bool(rush_clause) and not bool(arrived_sh),
@@ -1123,7 +1128,7 @@ def _detect_line_stop_risk(
             f"Please confirm within 4 hours:\n"
             f"1. Exact shipment readiness and dispatch schedule for open PO(s) {', '.join(p['po_number'] for p in mat_open_pos[:3]) or 'pending'}.\n"
             + (f"2. Availability under contractual rush clause ({rush_clause}).\n\n" if rush_clause else "2. Expedited / air-freight pull-forward options to protect line continuity.\n\n")
-            + f"Best regards,\nProcurement Operations"
+            + "Best regards,\nProcurement Operations"
         )
 
         cases.append(
@@ -1311,7 +1316,7 @@ def _detect_line_stop_risk(
         xref = _loads_json(ct.get("part_xref_json"), {})
         if not isinstance(xref, dict):
             xref = {}
-        raw_affected = ej.get("affected_lines") if isinstance(ej.get("affected_lines"), list) else []
+        raw_affected = ej["affected_lines"] if isinstance(ej.get("affected_lines"), list) else []
         mapped_mats: list[str] = []
         for code in raw_affected:
             c_str = str(code).strip()
@@ -1423,6 +1428,37 @@ def _detect_line_stop_risk(
 # ---------------------------------------------------------------------------
 
 
+def incoterm_clashes(db: TaktDB) -> dict[str, list[dict[str, Any]]]:
+    """Use the same supplier/order/line scope for case values and outgoing schedules."""
+    orders: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in db.conn.execute(
+        """SELECT * FROM purchase_orders WHERE lower(coalesce(status,''))!='cancelled'
+           ORDER BY po_number,po_line"""
+    ):
+        orders[row["supplier_id"], row["po_number"]].append(dict(row))
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen: set[tuple[str, str]] = set()
+    for doc in db.conn.execute(
+        """SELECT * FROM extracted_documents WHERE lower(trim(doc_type))='order_confirmation'
+           ORDER BY updated_at DESC,source_file"""
+    ):
+        data = _loads_json(doc["extracted_json"], {})
+        if not isinstance(data, dict):
+            continue
+        term = str(_pick(data, "incoterm", "incoterms", "delivery_terms") or "").strip()
+        po = str(doc["po_number"] or data.get("po_number") or "").strip()
+        sid = doc["supplier_id"]
+        if not sid or not po or not _incoterm_code(term) or (sid, po) in seen:
+            continue
+        seen.add((sid, po))
+        lines = [line for line in orders.get((sid, po), [])
+                 if _incoterm_code(line["incoterm"]) and _incoterm_code(line["incoterm"]) != _incoterm_code(term)]
+        if lines:
+            groups[sid].append({"doc": dict(doc), "po_no": po, "po_lines": lines,
+                                "po_inco": lines[0]["incoterm"], "oa_inco": term})
+    return groups
+
+
 def _detect_execution_gap(
     db: TaktDB,
     ctx: _ContextData,
@@ -1475,13 +1511,13 @@ def _detect_execution_gap(
             continue
 
         days_waiting = (ctx.as_of_date - order_d).days
-        req_dates = [_parse_date(l.get("requested_date")) for l in lines if _parse_date(l.get("requested_date"))]
+        req_dates = [requested for line in lines if (requested := _parse_date(line.get("requested_date")))]
         nearest_req = min(req_dates) if req_dates else None
         total_eur = round(
-            sum(_to_eur(float(l["quantity"] or 0) * float(l["unit_price"] or 0), l.get("currency"), ctx.fx_to_eur) for l in lines),
+            sum(_to_eur(float(line["quantity"] or 0) * float(line["unit_price"] or 0), line.get("currency"), ctx.fx_to_eur) for line in lines),
             2,
         )
-        mats = ", ".join(sorted({str(l.get("material_id") or "") for l in lines if l.get("material_id")}))
+        mats = ", ".join(sorted({str(line["material_id"]) for line in lines if line.get("material_id")}))
         mat0 = lines[0].get("material_id")
         sup_name = ctx.suppliers.get(sid or "", {}).get("name") or (sid or "")
         sup_contact, sup_email = owners.supplier_email(sid)
@@ -1569,27 +1605,7 @@ def _detect_execution_gap(
         )
 
     # 2. PO vs. OA Incoterm / Terms Clash (grouped by supplier)
-    po_lookup: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in db.conn.execute("SELECT * FROM purchase_orders WHERE LOWER(COALESCE(status, '')) != 'cancelled'").fetchall():
-        po_lookup[r["po_number"]].append(dict(r))
-
-    clashes_by_sup: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for d in oa_docs:
-        ej = _loads_json(d.get("extracted_json"), {})
-        if not isinstance(ej, dict):
-            continue
-        oa_inco = str(_pick(ej, "incoterm", "incoterms", "delivery_terms") or "").strip()
-        po_no = str(_pick(d, "po_number") or _pick(ej, "po_number") or "").strip()
-        if not oa_inco or not po_no or po_no not in po_lookup:
-            continue
-        po_lines = po_lookup[po_no]
-        po_inco = str(po_lines[0].get("incoterm") or "").strip()
-        if _incoterm_code(oa_inco) and _incoterm_code(po_inco) and _incoterm_code(oa_inco) != _incoterm_code(po_inco):
-            sid = po_lines[0].get("supplier_id") or d.get("supplier_id")
-            if sid:
-                clashes_by_sup[sid].append({"doc": d, "ej": ej, "po_no": po_no, "po_lines": po_lines, "po_inco": po_inco, "oa_inco": oa_inco})
-
-    for sid, items in sorted(clashes_by_sup.items()):
+    for sid, items in sorted(incoterm_clashes(db).items()):
         sup_name = ctx.suppliers.get(sid, {}).get("name") or sid
         contract = ctx.contracts.get(sid, {})
         c_inco = (contract.get("incoterm") or "").strip()
@@ -1598,8 +1614,8 @@ def _detect_execution_gap(
 
         total_eur = round(
             sum(
-                _to_eur(float(l["quantity"] or 0) * float(l["unit_price"] or 0), l.get("currency"), ctx.fx_to_eur)
-                for it in items for l in it["po_lines"]
+                _to_eur(float(line["quantity"] or 0) * float(line["unit_price"] or 0), line.get("currency"), ctx.fx_to_eur)
+                for it in items for line in it["po_lines"]
             ),
             2,
         )
@@ -1607,7 +1623,7 @@ def _detect_execution_gap(
         sample = items[0]
         loc, quote = _extract_quote(sample["doc"].get("verbatim_quotes_json"), ("exw", "ddp", "incoterm", "freight", "reject", "bill"))
 
-        evidence: list[dict[str, Any]] = [
+        evidence = [
             _make_evidence(
                 sample["doc"]["source_file"],
                 loc,
@@ -1620,6 +1636,10 @@ def _detect_execution_gap(
         ]
         if contract.get("source_file"):
             c_loc, c_quote = _extract_quote(contract.get("verbatim_clauses_json"), ("incoterm", "exw", "ddp", "fob", "delivery"))
+            if not re.search(r"\b(?:incoterms?|exw|ddp|fob|delivery)\b", c_quote or "", re.I):
+                text = verified_text(db, sid, contract["source_file"], "contract")
+                clause = re.search(r"\b(\d+\.\d+) Delivery\. [^.]{1,150}\. [^.]{1,150}\.", text)
+                c_loc, c_quote = (clause[1], clause[0]) if clause else ("Incoterm", "")
             evidence.append(
                 _make_evidence(
                     contract["source_file"],
@@ -1703,22 +1723,22 @@ def _detect_execution_gap(
         owner_name, owner_email = owners.resolve_for_supplier(sid, prefer_buyer=True, escalate_on_vacancy=False)
         sup_contact, sup_email = owners.supplier_email(sid)
         total_eur = round(
-            sum(_to_eur(float(l["quantity"] or 0) * float(l["unit_price"] or 0), l.get("currency"), ctx.fx_to_eur) for l in slipped),
+            sum(_to_eur(float(line["quantity"] or 0) * float(line["unit_price"] or 0), line.get("currency"), ctx.fx_to_eur) for line in slipped),
             2,
         )
-        max_slip = max(l["slip_days"] for l in slipped)
-        po_nums = ", ".join(sorted({l["po_number"] for l in slipped})[:5])
+        max_slip = max(line["slip_days"] for line in slipped)
+        po_nums = ", ".join(sorted({line["po_number"] for line in slipped})[:5])
         evidence = [
             _make_evidence(
-                l["source_file"],
-                f"PO {l['po_number']} line {l['po_line']} (row {l['source_row']})",
-                f"Delivery slip +{l['slip_days']}d on {l.get('material_id')}",
-                f"Requested {l['requested_date']}",
-                f"Promised {l['promised_date']} (+{l['slip_days']}d)",
-                f"Qty {float(l['quantity'] or 0):,.0f} pcs; buyer {l.get('buyer') or 'N/A'}",
+                line["source_file"],
+                f"PO {line['po_number']} line {line['po_line']} (row {line['source_row']})",
+                f"Delivery slip +{line['slip_days']}d on {line.get('material_id')}",
+                f"Requested {line['requested_date']}",
+                f"Promised {line['promised_date']} (+{line['slip_days']}d)",
+                f"Qty {float(line['quantity'] or 0):,.0f} pcs; buyer {line.get('buyer') or 'N/A'}",
                 1.0,
             )
-            for l in slipped[:4]
+            for line in slipped[:4]
         ]
         options = [
             {
@@ -1802,8 +1822,8 @@ def _detect_execution_gap(
         sup_contact, sup_email = owners.supplier_email(sid)
         sup_open_eur = round(
             sum(
-                _to_eur(float(l["quantity"] or 0) * float(l["unit_price"] or 0), l.get("currency"), ctx.fx_to_eur)
-                for l in open_rows if l.get("supplier_id") == sid
+                _to_eur(float(line["quantity"] or 0) * float(line["unit_price"] or 0), line.get("currency"), ctx.fx_to_eur)
+                for line in open_rows if line.get("supplier_id") == sid
             ),
             2,
         )
@@ -1884,30 +1904,28 @@ def _cancelled_reversal_counts(
     sid: str,
 ) -> tuple[set[tuple[str, str]], dict[tuple[str, str, float], int]]:
     """Collect cancelled negative reversal PO lines (e.g. po_line +50 cancellations) for a supplier."""
+    # Resolve each negative entry to at most one positive order line. A receipt
+    # alongside a reversal is a reconciliation question, not proof of recovery.
     rev_rows = db.conn.execute(
-        """
-        SELECT po_number, po_line, material_id, quantity, note
-        FROM purchase_orders
-        WHERE supplier_id = ?
-          AND LOWER(COALESCE(status, '')) = 'cancelled'
-          AND (quantity < 0 OR LOWER(COALESCE(note, '')) LIKE '%cancel%')
-        """,
-        (sid,),
+        """SELECT r.po_number,r.po_line,p.po_line AS original
+           FROM purchase_orders r JOIN purchase_orders p
+             ON p.supplier_id=r.supplier_id AND p.po_number=r.po_number
+            AND p.material_id=r.material_id AND p.quantity=-r.quantity
+            AND p.currency=r.currency AND p.unit_price=r.unit_price
+           WHERE r.supplier_id=? AND lower(r.status)='cancelled' AND r.quantity<0
+             AND lower(p.status)!='cancelled'""", (sid,),
     ).fetchall()
     reversed_lines: set[tuple[str, str]] = set()
-    triple_counts: dict[tuple[str, str, float], int] = defaultdict(int)
+    candidates: dict[tuple[str, str], set[str]] = defaultdict(set)
     for rv in rev_rows:
-        po_no = str(rv["po_number"] or "").strip()
-        mat = str(rv["material_id"] or "").strip()
-        qty = float(rv["quantity"] or 0.0)
-        line_str = str(rv["po_line"] or "").strip()
-        if po_no and line_str.isdigit():
-            orig_line = int(line_str) - 50
-            if orig_line > 0:
-                reversed_lines.add((po_no, str(orig_line)))
-        if po_no and mat and qty != 0:
-            triple_counts[(po_no, mat, round(abs(qty), 2))] += 1
-    return reversed_lines, triple_counts
+        candidates[rv["po_number"], rv["po_line"]].add(rv["original"])
+    for (po, cancel_line), lines in candidates.items():
+        source = str(int(cancel_line) - 50) if cancel_line.isdigit() else ""
+        if source in lines:
+            reversed_lines.add((po, source))
+        elif len(lines) == 1:
+            reversed_lines.add((po, next(iter(lines))))
+    return reversed_lines, {}
 
 
 def _compute_ld_for_supplier(
@@ -1927,7 +1945,8 @@ def _compute_ld_for_supplier(
     window_months = int(ct.get("ld_claim_window_months") or 12)
     cutoff_date = _subtract_months(ctx.as_of_date, window_months)
 
-    reversed_lines, triple_counts = _cancelled_reversal_counts(db, sid)
+    reversed_lines, _ = _cancelled_reversal_counts(db, sid)
+    exclusions: list[dict[str, Any]] = []
 
     rows = db.conn.execute(
         """
@@ -1946,21 +1965,28 @@ def _compute_ld_for_supplier(
     for r in rows:
         po_no = str(r["po_number"] or "").strip()
         line_str = str(r["po_line"] or "").strip()
-        mat = str(r["material_id"] or "").strip()
-        qty_abs = round(abs(float(r["quantity"] or 0.0)), 2)
-        triple = (po_no, mat, qty_abs)
-        if (po_no, line_str) in reversed_lines:
-            if triple_counts.get(triple, 0) > 0:
-                triple_counts[triple] -= 1
-            continue
-        if triple_counts.get(triple, 0) > 0:
-            triple_counts[triple] -= 1
-            continue
-
         prom_d = _parse_date(r["promised_date"])
         act_d = _parse_date(r["actual_delivery_date"])
         if not prom_d or not act_d or act_d <= prom_d or act_d < cutoff_date:
             continue
+        if (po_no, line_str) in reversed_lines:
+            exclusions.append(_make_evidence(
+                r["source_file"], f"PO {po_no} line {line_str}", "Excluded pending reversal review",
+                f"Delivered {act_d}", "Equal opposite cancellation", "Verify posting before settlement.", 1.0,
+            ))
+            continue
+        confirmation = confirmation_date(db, r)
+        if confirmation and confirmation[0] > prom_d:
+            confirmed, path = confirmation
+            exclusions.append(_make_evidence(
+                path, f"PO {po_no} line {line_str}", "Supplier confirmation supersedes earlier ERP date",
+                f"ERP {prom_d}; delivered {act_d}", f"Confirmed {confirmed}",
+                "Excluded: on time against confirmation." if act_d <= confirmed else "Delay reduced using confirmation.",
+                1.0,
+            ))
+            if act_d <= confirmed:
+                continue
+            prom_d = confirmed
         delay_days = (act_d - prom_d).days
         weeks = math.ceil(delay_days / 7.0)
         line_val = float(r["quantity"] or 0.0) * float(r["unit_price"] or 0.0)
@@ -1973,13 +1999,15 @@ def _compute_ld_for_supplier(
         currency = line_cur
         total_native += ld_native
         total_eur += ld_eur
-        late_lines.append({**dict(r), "delay_days": delay_days, "weeks": weeks, "ld_native": ld_native, "ld_eur": ld_eur})
+        late_lines.append({**dict(r), "promised_date": prom_d.isoformat(), "delay_days": delay_days,
+                           "weeks": weeks, "ld_native": ld_native, "ld_eur": ld_eur})
 
     if not late_lines or total_eur <= 0:
         return None
     late_lines.sort(key=lambda x: x["ld_eur"], reverse=True)
     return {
         "late_lines": late_lines,
+        "exclusions": exclusions,
         "count": len(late_lines),
         "avg_delay": sum(x["delay_days"] for x in late_lines) / len(late_lines),
         "max_delay": max(x["delay_days"] for x in late_lines),
@@ -1996,6 +2024,8 @@ def _detect_commercial_leakage(
     db: TaktDB,
     ctx: _ContextData,
     owners: _OwnerResolver,
+    *,
+    schedules: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
 
@@ -2069,8 +2099,8 @@ def _detect_commercial_leakage(
         options = [
             {
                 "id": "execute_renewal_with_ld_leverage",
-                "label": f"Execute LTA renewal amendment with {sup_name} locking current pricing & capacity"
-                + (f", offsetting/waiving {_fmt_money(ld_info['total_native'], ld_info['currency'], ld_info['total_eur'])} LD for concessions" if ld_info else ""),
+                "label": f"Verify signed renewal with {sup_name} preserving pricing and capacity"
+                + (f"; protect {_fmt_money(ld_info['total_native'], ld_info['currency'], ld_info['total_eur'])} accrued claims" if ld_info else ""),
                 "cost_or_impact": f"Protects €{annual_spend_eur:,.0f}/yr spend from list-price reversion",
                 "trade_off": "Must be signed before deadline to avoid unilateral list-price & NET30 fallback.",
                 "recommended": True,
@@ -2127,7 +2157,7 @@ def _detect_commercial_leakage(
         src_name = str(doc.get("source_file") or "").rsplit("/", 1)[-1].rsplit(".", 1)[0]
         if d_type != "contract_amendment_draft" and not (d_type == "contract" and _draft_stem_re.search(src_name)):
             continue
-        sid = doc.get("supplier_id")
+        sid = str(doc.get("supplier_id") or "")
         if not sid or sid not in ctx.contracts:
             continue
         ct = ctx.contracts[sid]
@@ -2262,8 +2292,8 @@ def _detect_commercial_leakage(
                     f"Takt flagged adverse changes in proposed amendment {doc['source_file']} for {sup_name} vs. signed contract {ct.get('contract_no')}:\n"
                     + "".join(f"- {f}\n" for f in adverse_findings)
                     + (f"\nVerbatim redline quote: \"{waiver_quote}\"\n" if waiver_quote else "")
-                    + f"\nRecommended action: strike the retroactive waiver and LD reduction before countersigning, or require binding price/capacity concessions in exchange.\n\n"
-                    f"Regards,\nTakt Commercial Engine"
+                    + "\nRecommended action: strike the retroactive waiver and LD reduction before countersigning, or require binding price/capacity concessions in exchange.\n\n"
+                    "Regards,\nTakt Commercial Engine"
                 ),
             }
         )
@@ -2290,6 +2320,8 @@ def _detect_commercial_leakage(
         overpay_eur = 0.0
         currency = ctx.suppliers.get(sid, {}).get("currency") or "EUR"
         drifted_lines: list[dict[str, Any]] = []
+        reversed_lines, _ = _cancelled_reversal_counts(db, sid)
+        excluded_prices: list[dict[str, Any]] = []
 
         for r in po_rows:
             od = _parse_date(r["order_date"])
@@ -2305,6 +2337,12 @@ def _detect_commercial_leakage(
             po_price = float(r["unit_price"] or 0.0)
             qty = float(r["quantity"] or 0.0)
             if po_price <= base_price + 1e-4 or qty <= 0:
+                continue
+            if (r["po_number"], r["po_line"]) in reversed_lines:
+                excluded_prices.append(_make_evidence(
+                    r["source_file"], f"PO {r['po_number']} line {r['po_line']}", "Excluded from price estimate",
+                    f"{qty:g} units at {po_price:g}", "Matching reversal", "Verify receipt and cancellation together.", 1.0,
+                ))
                 continue
             diff_native = (po_price - base_price) * qty
             line_cur = r["currency"] or base_cur or currency
@@ -2472,19 +2510,25 @@ def _detect_commercial_leakage(
                                 w_eur = _to_eur(w_nat, dl.get("currency") or currency, ctx.fx_to_eur)
                                 window_breach_native += w_nat
                                 window_breach_eur += w_eur
-                                window_breach_lines.append({**dl, "window_prior_price": prior_p, "window_eur": w_eur})
+                                window_breach_lines.append({
+                                    **dl, "window_prior_price": prior_p, "window_eur": w_eur,
+                                    "notice_window": f"{n_d.isoformat()}..{win_end.isoformat()}",
+                                    "all_lines_variance_native": round(overpay_native, 2),
+                                })
                             break
 
         full_money_lbl = _fmt_money(overpay_native, currency, overpay_eur)
-        has_window_split = (not unauthorized) and window_breach_eur > 100.0
+        has_window_split = (not unauthorized) and bool(window_breach_lines)
         enforceable_native = window_breach_native if has_window_split else overpay_native
         enforceable_eur = window_breach_eur if has_window_split else overpay_eur
+        if schedules is not None:
+            schedules[f"price_drift:{sid}"] = window_breach_lines if has_window_split else drifted_lines
         money_lbl = _fmt_money(enforceable_native, currency, enforceable_eur)
 
         if unauthorized:
             classification = "Unauthorized mid-year / unapproved price drift"
         elif has_window_split:
-            classification = f"{notice_days}d notice-window price breach"
+            classification = f"{notice_days}d notice-window price review"
         else:
             classification = "Price increase pending notice-period audit"
 
@@ -2496,7 +2540,7 @@ def _detect_commercial_leakage(
                 ct.get("source_file") or "contract_terms",
                 loc,
                 f"Contract pricing rule ({ct.get('contract_no') or ''})",
-                f"POs billed up to {top_po['unit_price']} {currency}",
+                f"PO unit price {top_po['unit_price']} {currency}",
                 f"Contract Annex A baseline: {top_po['base_price']} {currency} ({ct.get('price_change_rule') or 'see clause'})",
                 quote or (ct.get("price_change_rule") or ""),
                 1.0,
@@ -2504,7 +2548,7 @@ def _detect_commercial_leakage(
             _make_evidence(
                 top_po["source_file"],
                 f"PO {top_po['po_number']} line {top_po['po_line']} (row {top_po['source_row']})",
-                f"Sample overbilled PO across {len(drifted_lines)} PO lines",
+                f"Sample price difference across {len(drifted_lines)} PO lines",
                 f"{top_po['unit_price']} {currency}/pc",
                 f"{top_po['base_price']} {currency}/pc",
                 f"Total Annex A drift across {len(drifted_lines)} PO lines: {full_money_lbl}.",
@@ -2517,12 +2561,12 @@ def _detect_commercial_leakage(
                 _make_evidence(
                     active_windows[0][3],
                     f"{len(window_breach_lines)} PO lines inside {notice_days}d window",
-                    f"Strictly Enforceable {notice_days}d Notice-Window Breach",
-                    f"Applied immediately on notice date ({win_desc})",
-                    f"{money_lbl} enforceable (of {full_money_lbl} total over Annex A)",
+                    f"Potential {notice_days}d Notice-Window Breach",
+                    f"Estimated notice windows ({win_desc})",
+                    f"{money_lbl} under review (of {full_money_lbl} total over Annex A)",
                     (
                         f"{len(window_breach_lines)} PO lines were ordered inside the mandatory {notice_days}-day notice period "
-                        f"for {money_lbl} enforceable recovery; remaining { _fmt_money(overpay_native - window_breach_native, currency, overpay_eur - window_breach_eur) } "
+                        f"for {money_lbl} estimated variance; remaining { _fmt_money(overpay_native - window_breach_native, currency, overpay_eur - window_breach_eur) } "
                         f"depends on supplier proving prior written notice."
                     ),
                     1.0,
@@ -2552,24 +2596,25 @@ def _detect_commercial_leakage(
                     pn["source_file"],
                     p_loc,
                     f"Supplier price notice ({pn.get('effective_date') or 'undated'})",
-                    "Applied immediately in SAP",
+                    "Check against written notice and invoice dates",
                     f"Requires {notice_days}d notice" if notice_days else (ct.get("price_change_rule") or "See contract"),
                     p_quote,
                     float(pn.get("confidence") or 0.95),
                 )
             )
         evidence.extend(_match_market_news(ctx, sid, top_po.get("material_id"), limit=1))
+        evidence.extend(excluded_prices)
 
         options = [
             {
                 "id": "issue_clawback_credit_note",
-                "label": f"Issue formal price-dispute notice & credit-note demand for {money_lbl}",
+                "label": f"Reconcile {money_lbl} in PO differences against invoices and written price authority",
                 "cost_or_impact": (
-                    f"Enforceable {notice_days}d-window clawback: {money_lbl} (total Annex A variance {full_money_lbl})"
+                    f"Estimated {notice_days}d-window variance: {money_lbl} (total Annex A variance {full_money_lbl})"
                     if has_window_split
-                    else f"Recovers {money_lbl} & resets open PO unit prices to Annex A"
+                    else f"Check {money_lbl} before seeking credit; separate open orders from invoiced purchases"
                 ),
-                "trade_off": "Requires Category/Head of Procurement sign-off before sending.",
+                "trade_off": "The supplier may dispute the notice window or the price baseline.",
                 "recommended": True,
             },
             {
@@ -2582,10 +2627,10 @@ def _detect_commercial_leakage(
         ]
 
         title_money = f"{money_lbl} in-window / {full_money_lbl} total" if has_window_split else f"{money_lbl} over Annex A"
-        impact_label = f"{money_lbl} notice breach ({full_money_lbl} total)" if has_window_split else money_lbl
+        impact_label = f"{money_lbl} notice review ({full_money_lbl} total)" if has_window_split else money_lbl
         summary_txt = (
-            f"{len(window_breach_lines)} PO lines with {sup_name} were billed inside the mandatory {notice_days}-day notice window "
-            f"for {money_lbl} strictly enforceable overcharge (out of {full_money_lbl} total over Annex A across {len(drifted_lines)} lines)."
+            f"{len(window_breach_lines)} PO lines with {sup_name} fall inside the estimated {notice_days}-day notice window "
+            f"for {money_lbl} in differences pending invoice and notice evidence (out of {full_money_lbl} total over Annex A across {len(drifted_lines)} lines)."
             if has_window_split
             else f"{len(drifted_lines)} non-cancelled PO lines with {sup_name} exceed Contract {ct.get('contract_no') or ''} Annex A by {money_lbl}. Contract rule: {ct.get('price_change_rule') or 'see agreement'}."
         )
@@ -2619,19 +2664,21 @@ def _detect_commercial_leakage(
                     f"Dear {sup_contact},\n\n"
                     f"A commercial audit against {ct.get('contract_no') or 'our supply agreement'} identified "
                     + (
-                        f"{len(window_breach_lines)} PO line(s) billed inside the mandatory {notice_days}-day notice window ({money_lbl} enforceable clawback, within {full_money_lbl} total over Annex A).\n\n"
+                        f"{len(window_breach_lines)} PO line(s) within the estimated {notice_days}-day notice window ({money_lbl} in differences).\n\n"
                         if has_window_split
-                        else f"{len(drifted_lines)} PO line(s) billed above contracted Annex A unit prices, totaling {money_lbl}.\n\n"
+                        else f"{len(drifted_lines)} PO line(s) priced above Annex A, totaling {money_lbl} in differences.\n\n"
                     )
-                    + f"Under our contract ({ct.get('price_change_rule') or 'pricing terms'}), these increases were not validly executed. "
-                    f"Please issue a credit note for {money_lbl} and confirm immediate reversion of open POs to contracted pricing.\n\n"
-                    f"Sincerely,\nProcurement Operations"
+                    + "Please confirm the applicable written terms, notice dates and invoice references, "
+                    "separating open orders from billed amounts.\n\n"
+                    "Sincerely,\nProcurement Operations"
                 ),
             }
         )
 
     # 3. Claimable Liquidated Damages
     for sid, ld in sorted(ld_by_sup.items()):
+        if schedules is not None:
+            schedules[f"ld_claim:{sid}"] = ld["late_lines"]
         ct = ctx.contracts[sid]
         sup_name = ctx.suppliers.get(sid, {}).get("name") or sid
         owner_name, owner_email = owners.resolve_for_supplier(sid, prefer_buyer=False, escalate_on_vacancy=True)
@@ -2650,6 +2697,7 @@ def _detect_commercial_leakage(
                 1.0,
             )
         ]
+        evidence.extend(ld["exclusions"])
         for ln in ld["late_lines"][:3]:
             evidence.append(
                 _make_evidence(
@@ -2668,7 +2716,7 @@ def _detect_commercial_leakage(
                 "id": "issue_ld_claim",
                 "label": f"Issue formal LD claim / invoice offset notice to {sup_name} for {money_lbl}",
                 "cost_or_impact": f"Direct cash recovery of {money_lbl}",
-                "trade_off": "Requires Procurement leadership approval before formal claim dispatch.",
+                "trade_off": "The supplier may contest delivery dates or the calculation basis.",
                 "recommended": True,
             },
             {
@@ -2743,7 +2791,7 @@ def _detect_commercial_leakage(
         if min_share > 50.0 or min_share <= 0.0:
             min_share = 20.0
         m_loc, m_quote = _extract_quote(mdoc.get("verbatim_quotes_json"), ("share", "award", "price", "release", "capacity"))
-        parts_list = mej.get("parts") if isinstance(mej.get("parts"), list) else []
+        parts_list = mej["parts"] if isinstance(mej.get("parts"), list) else []
 
         for pitem in parts_list:
             if not isinstance(pitem, dict):
@@ -2760,7 +2808,7 @@ def _detect_commercial_leakage(
                 continue
 
             split_by_sid: dict[str, float] = {}
-            raw_splits = pitem.get("current_splits") if isinstance(pitem.get("current_splits"), list) else []
+            raw_splits = pitem["current_splits"] if isinstance(pitem.get("current_splits"), list) else []
             for sp in raw_splits:
                 if not isinstance(sp, dict):
                     continue
@@ -2973,7 +3021,7 @@ def _detect_commercial_leakage(
                         f"Hi {owner_name},\n\n"
                         f"Per {mdoc['source_file']}, here is the 2027 dual-source comparison for {mat_id} ({ann_vol:,.0f} pcs/yr, min share {min_share:.0f}%):\n"
                         + "".join(f"- {sp['name']}: current {sp['cur_share']:.0f}% @ {sp['cur_lbl']} | best quoted {sp['best_share']:.0f}% @ {sp['best_lbl']} ({sp['qual_status']})\n" for sp in supplier_profiles)
-                        + (f"\nPrerequisites before award confirmation:\n- " + "\n- ".join(gates) + "\n" if gates else "")
+                        + ("\nPrerequisites before award confirmation:\n- " + "\n- ".join(gates) + "\n" if gates else "")
                         + f"\nRecommended action: {options[0]['label']}.\n\n"
                         f"Regards,\nTakt Sourcing Engine"
                     ),
@@ -2981,6 +3029,19 @@ def _detect_commercial_leakage(
             )
 
     return cases
+
+
+def commercial_schedules(db: TaktDB) -> dict[str, list[dict[str, Any]]]:
+    """Reconcile all claims against the same order and contract snapshot."""
+    ctx = _load_context(db, DEFAULT_FX_TO_EUR)
+    schedules: dict[str, list[dict[str, Any]]] = {}
+    _detect_commercial_leakage(db, ctx, _OwnerResolver(ctx), schedules=schedules)
+    return schedules
+
+
+def commercial_schedule(db: TaktDB, case_id: str) -> list[dict[str, Any]]:
+    """Use the detector's live eligibility, notice window and contract math for mail."""
+    return commercial_schedules(db).get(case_id, [])
 
 
 # ---------------------------------------------------------------------------
@@ -3480,7 +3541,7 @@ def _detect_erp_governance(
         eff_date_str = str(_pick(ej, "effective_date") or doc.get("effective_date") or "").strip() or "upcoming effective date"
         eff_d = _parse_date(eff_date_str)
         ecn_loc, ecn_quote = _extract_quote(doc.get("verbatim_quotes_json"), ("rev", "ECN", "confirm", "effective", "written"))
-        changes = ej.get("changes") if isinstance(ej.get("changes"), list) else []
+        changes = ej["changes"] if isinstance(ej.get("changes"), list) else []
 
         for chg in changes:
             if not isinstance(chg, dict):
@@ -3647,12 +3708,21 @@ def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str,
     existing_rows = {
         r["case_id"]: dict(r)
         for r in db.conn.execute(
-            "SELECT case_id, status, owner_name, owner_email, draft_to, draft_subject, draft_body, evidence_json, recommended_action, created_at FROM cases"
+            "SELECT case_id, status, supplier_id, po_number, owner_name, owner_email, draft_to, draft_subject, draft_body, evidence_json, recommended_action, created_at FROM cases"
         ).fetchall()
     }
     drafted_case_ids = {
         r["case_id"]
         for r in db.conn.execute("SELECT DISTINCT case_id FROM audit_log WHERE action = 'draft_generated' AND case_id IS NOT NULL").fetchall()
+    }
+    no_resend = {
+        r["case_id"] for r in db.conn.execute(
+            """SELECT t.case_id FROM email_threads t JOIN cases c ON c.case_id=t.case_id
+               WHERE t.direction='inbound' AND lower(t.from_email)=lower(c.draft_to)
+               AND json_valid(t.parsed_update_json)
+               AND (json_extract(t.parsed_update_json,'$.do_not_follow_up')=1
+                    OR json_extract(t.parsed_update_json,'$.do_not_resend')=1)"""
+        )
     }
     escalated_case_ids = {
         r["case_id"]
@@ -3663,15 +3733,68 @@ def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str,
     placeholders = ",".join("?" for _ in ACTIVE_PRESERVED_STATUSES)
     detected_ids = {c["case_id"] for c in detected}
     auto_resolved_ids: list[str] = []
+    # Reopen a sync closure if the signal returns. Explicit buyer decisions
+    # and evidence-backed email resolutions take precedence over sync.
+    sync_closed = {
+        r["case_id"] for r in db.conn.execute(
+            """SELECT case_id, action FROM audit_log
+               WHERE id IN (SELECT MAX(id) FROM audit_log WHERE action IN
+                 ('resolved_by_erp_sync','case_status_changed','reply_ingested','reopened_for_review','erp_disposition_verified')
+                 GROUP BY case_id) AND action IN ('resolved_by_erp_sync','erp_disposition_verified')"""
+        )
+    }
 
     with db.conn:
+        # An unsent commercial alert may also disappear during a partial import.
+        # Preserve the review task until a buyer records the disposition.
+        for cid, prior in existing_rows.items():
+            if cid.startswith(REVIEW_REQUIRED) and prior["status"] == "open" and cid not in detected_ids:
+                prior["status"] = "awaiting_approval"
+                db.conn.execute(
+                    "UPDATE cases SET status='awaiting_approval', updated_at=? WHERE case_id=?", (now, cid)
+                )
         db.conn.execute(
             f"DELETE FROM cases WHERE status NOT IN ({placeholders})",
             ACTIVE_PRESERVED_STATUSES,
         )
 
         for cid, prev in existing_rows.items():
-            if prev["status"] in AUTO_RESOLVABLE_SENT_STATUSES and cid not in detected_ids:
+            if cid.startswith("governance_block:") and cid not in detected_ids and prev["po_number"]:
+                # A recorded PO disposition is stronger evidence than a lost alert.
+                disposition = db.conn.execute(
+                    """SELECT po_line, status, note FROM purchase_orders
+                       WHERE supplier_id=? AND po_number=? AND status IN ('cancelled','open','delivered')
+                       AND (lower(note) LIKE '%approval declined%' OR lower(note) LIKE '%approved%')
+                       AND NOT EXISTS (SELECT 1 FROM purchase_orders WHERE supplier_id=? AND status='awaiting_approval')
+                       ORDER BY status='cancelled' DESC LIMIT 1""",
+                    (prev["supplier_id"], prev["po_number"], prev["supplier_id"]),
+                ).fetchone()
+                if disposition and (cid in sync_closed or prev["status"] in AUTO_RESOLVABLE_SENT_STATUSES):
+                    detail = f"PO {prev['po_number']} line {disposition['po_line']}: {disposition['status']} — {disposition['note']}"
+                    if db.conn.execute("SELECT 1 FROM cases WHERE case_id=? AND status='resolved' AND summary=?", (cid, detail)).fetchone():
+                        continue
+                    db.conn.execute(
+                        """UPDATE cases SET status='resolved',title=?,summary=?,recommended_action=?,
+                           updated_at=? WHERE case_id=?""",
+                        (f"ERP disposition recorded: {prev['po_number']}", detail,
+                         "No outstanding approval holds for this supplier.", now, cid),
+                    )
+                    db.conn.execute(
+                        "INSERT INTO audit_log(case_id,actor,action,details_json,timestamp) VALUES(?,?,?,?,?)",
+                        (cid, "Takt Sync", "erp_disposition_verified", json.dumps({"reason": detail}), now),
+                    )
+                    continue
+            if (prev["status"] == "resolved" and cid in sync_closed
+                    and (cid in detected_ids or cid.startswith(REVIEW_REQUIRED))):
+                prev["status"] = "awaiting_approval"
+                db.conn.execute("UPDATE cases SET status=?, updated_at=? WHERE case_id=?", (prev["status"], now, cid))
+                db.conn.execute(
+                    "INSERT INTO audit_log(case_id,actor,action,details_json,timestamp) VALUES(?,?,?,?,?)",
+                    (cid, "Takt Sync", "reopened_for_review",
+                     json.dumps({"reason": "Returned signal or decision requiring explicit evidence"}), now),
+                )
+            if (prev["status"] in AUTO_RESOLVABLE_SENT_STATUSES and cid not in detected_ids
+                    and not cid.startswith(REVIEW_REQUIRED)):
                 db.conn.execute(
                     "UPDATE cases SET status = 'resolved', updated_at = ? WHERE case_id = ?",
                     (now, cid),
@@ -3680,7 +3803,7 @@ def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str,
 
         for c in detected:
             cid = c["case_id"]
-            prev = existing_rows.get(cid)
+            prev = existing_rows.get(cid, {})
             if prev and prev["status"] in ACTIVE_PRESERVED_STATUSES:
                 c["status"] = prev["status"]
                 c["created_at"] = prev["created_at"]
@@ -3693,13 +3816,19 @@ def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str,
                     c["draft_to"] = prev.get("draft_to") or c["draft_to"]
                     c["owner_name"] = prev.get("owner_name") or c["owner_name"]
                     c["owner_email"] = prev.get("owner_email") or c["owner_email"]
-                if prev["status"] in ("reply_received", "resolved"):
+                if cid in no_resend:
+                    c["draft_body"] = ""
+                    c["recommended_action"] = "Do not resend the schedule. Await the agreed response or review with the buyer."
+                if prev["status"] in ("reply_received", "resolved") and cid not in no_resend:
                     c["recommended_action"] = prev.get("recommended_action") or c["recommended_action"]
-                    prev_ev = _loads_json(prev.get("evidence_json"), [])
-                    new_ev = _loads_json(c["evidence_json"], [])
-                    reply_ev = [e for e in prev_ev if isinstance(e, dict) and str(e.get("source_file", "")).startswith("email:")]
-                    if reply_ev:
-                        c["evidence_json"] = json.dumps(reply_ev + new_ev, ensure_ascii=False)
+                if cid not in no_resend:
+                    c["recommended_action"] = next_action(db, c) or c["recommended_action"]
+                prev_ev = _loads_json(prev.get("evidence_json"), [])
+                new_ev = _loads_json(c["evidence_json"], [])
+                reply_ev = [e for e in prev_ev if isinstance(e, dict) and str(e.get("source_file", "")).startswith("email:")]
+                if reply_ev:
+                    c["evidence_json"] = json.dumps(reply_ev + new_ev, ensure_ascii=False)
+                c["draft_body"] = align_greeting(c["draft_body"], recipient_identity(db, c["draft_to"])[0])
                 db.conn.execute(
                     """
                     UPDATE cases SET
@@ -3736,6 +3865,7 @@ def _persist_cases(db: TaktDB, detected: list[dict[str, Any]]) -> list[dict[str,
                     c["draft_to"] = prev.get("draft_to") or c["draft_to"]
                     c["owner_name"] = prev.get("owner_name") or c["owner_name"]
                     c["owner_email"] = prev.get("owner_email") or c["owner_email"]
+                c["draft_body"] = align_greeting(c["draft_body"], recipient_identity(db, c["draft_to"])[0])
                 db.conn.execute(
                     """
                     INSERT INTO cases (

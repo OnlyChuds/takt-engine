@@ -67,7 +67,7 @@ class GeminiClient:
         timeout_seconds: float = 45.0,
     ) -> None:
         load_env()
-        self.api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+        self.api_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY is required in .env")
         self.fast_model = fast_model or os.getenv("GEMINI_FAST_MODEL", "gemini-3.1-flash-lite")
@@ -110,8 +110,8 @@ class GeminiClient:
         payload: dict[str, Any],
         client: httpx.AsyncClient,
     ) -> dict[str, Any]:
-        url = f"{GEMINI_BASE_URL}/models/{model}:generateContent?key={self.api_key}"
-        resp = await client.post(url, json=payload)
+        url = f"{GEMINI_BASE_URL}/models/{model}:generateContent"
+        resp = await client.post(url, json=payload, headers={"x-goog-api-key": self.api_key})
         resp.raise_for_status()
         return resp.json()
 
@@ -210,7 +210,7 @@ class GeminiClient:
         cleaned = text.strip()
         if not cleaned:
             return []
-        url = f"{GEMINI_BASE_URL}/models/{self.embed_model}:embedContent?key={self.api_key}"
+        url = f"{GEMINI_BASE_URL}/models/{self.embed_model}:embedContent"
         payload = {
             "model": f"models/{self.embed_model}",
             "content": {"parts": [{"text": cleaned[:8000]}]},
@@ -219,7 +219,7 @@ class GeminiClient:
         async with httpx.AsyncClient(timeout=20.0) as client:
             for attempt in range(3):
                 try:
-                    resp = await client.post(url, json=payload)
+                    resp = await client.post(url, json=payload, headers={"x-goog-api-key": self.api_key})
                     resp.raise_for_status()
                     data = resp.json()
                     return [float(x) for x in data["embedding"]["values"]]

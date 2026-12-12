@@ -14,6 +14,7 @@ import {
   Reply,
   Send,
 } from "lucide-react";
+import { DocumentLink } from "./DocumentLink";
 import {
   approveCase,
   formatEur,
@@ -111,7 +112,7 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
     <div className="mt-3 space-y-3 rounded-lg bg-[#F5F5F7] p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-display text-[12px] font-semibold text-[#1D1D1F]">
-          Extracted Commitment
+          {update.formal_shutdown_quote ? "Formal notice" : update.commitment_quote ? "Written commitment" : "Reply analysis"}
         </span>
         <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium">
           {update.sentiment && (
@@ -137,8 +138,19 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
           {update.summary_en}
         </p>
       )}
+      {(update.formal_shutdown_quote || update.commitment_quote) && (
+        <blockquote className="border-l-2 border-[#5856D6] pl-3 text-xs text-[#1D1D1F]">
+          {update.formal_shutdown_quote || update.commitment_quote}
+        </blockquote>
+      )}
 
       <dl className="grid grid-cols-1 gap-x-4 gap-y-2 border-t border-black/[0.06] pt-3 text-xs sm:grid-cols-3">
+        {update.response_due_date && (
+          <div>
+            <dt className="text-[10px] font-medium text-[#6E6E73]">Response due</dt>
+            <dd className="mt-1 font-mono font-semibold">{update.response_due_date}</dd>
+          </div>
+        )}
         {update.new_promised_date && (
           <div>
             <dt className="text-[10px] font-medium text-[#6E6E73]">
@@ -182,7 +194,7 @@ function ExtractedCommitmentStrip({ update }: { update: ParsedReplyUpdate }) {
         {update.next_recommended_action && (
           <div className="sm:col-span-3">
             <dt className="text-[10px] font-medium text-[#6E6E73]">
-              Next Action
+              Suggested when received
             </dt>
             <dd className="mt-1 text-xs text-[#6E6E73]">
               {update.next_recommended_action}
@@ -453,7 +465,7 @@ export function CaseWorkbench({
           : `Re: ${msg.subject}`
       );
     }
-    const nextHint = msg.parsed_update?.next_recommended_action;
+    const nextHint = caseDetail.recommended_action || msg.parsed_update?.next_recommended_action;
     setCustomInstruction(
       nextHint
         ? `Follow up on reply from ${msg.from_email}: ${nextHint}`
@@ -467,10 +479,15 @@ export function CaseWorkbench({
   };
 
   const handleStatusUpdate = async (nextStatus: "resolved" | "dismissed") => {
+    const note = nextStatus === "resolved"
+      ? window.prompt("What confirms resolution? Cite the decision, signed document or receipt.")?.trim()
+      : undefined;
+    if (nextStatus === "resolved" && !note) return;
     setStatusUpdating(nextStatus);
     try {
       await updateCaseStatus(caseDetail.case_id, {
         status: nextStatus,
+        note,
         actor: actor.trim() || caseDetail.owner_name || undefined,
       });
       setConfirmDismiss(false);
@@ -659,6 +676,46 @@ export function CaseWorkbench({
             ))}
           </div>
         </header>
+
+        {caseDetail.status === "resolved" ? (
+          <section className="rounded-lg bg-[#F5F5F7] px-4 py-3 text-[13px]">
+            <h2 className="mb-1 font-semibold">Closure record</h2>
+            {caseDetail.closure_record || "No supporting record found. Review the closure with the case owner."}
+          </section>
+        ) : !isClosedCase && caseDetail.recommended_action && (
+          <section className="rounded-lg bg-[#5856D6]/5 px-4 py-3 text-[13px] leading-relaxed">
+            <h2 className="mb-1 font-semibold text-[#4846B5]">Next action</h2>
+            {caseDetail.recommended_action}
+            {caseDetail.agent_reason && (
+              <p className="mt-2 text-xs text-[#555560]">{caseDetail.agent_reason}</p>
+            )}
+            {caseDetail.finding && (
+              <div className="mt-3 border-t border-[#5856D6]/10 pt-3">
+                <h3 className="mb-1 text-xs font-semibold">Evidence check</h3>
+                <p>{caseDetail.finding}</p>
+                {caseDetail.checked_at && caseDetail.next_check_at && (
+                  <p className="mt-1 text-[11px] tabular-nums text-[#555560]">
+                    Checked {new Date(caseDetail.checked_at).toLocaleTimeString("en-GB", { timeZone: "Europe/Berlin" })}
+                    {" · "}Next check {new Date(caseDetail.next_check_at).toLocaleTimeString("en-GB", { timeZone: "Europe/Berlin", timeZoneName: "short" })}
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {!!caseDetail.documents?.length && (
+          <section className="rounded-lg border border-black/[0.08] p-4">
+            <h2 className="mb-2 text-sm font-semibold">Case documents</h2>
+            {caseDetail.documents.map((doc) => (
+              <DocumentLink
+                key={doc.id}
+                file={doc}
+                recipient={caseDetail.threads.find((msg) => msg.id === doc.thread_id)?.to_email}
+              />
+            ))}
+          </section>
+        )}
 
         {/* ERP vs Ground-Truth Cover Divergence */}
         {showCoverAlert && (
@@ -882,6 +939,11 @@ export function CaseWorkbench({
             <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
               Message
             </label>
+            {draftBody.includes("ERP schedule (") && (
+              <p className="mb-2 text-xs text-[#1D8348]">
+                The verified schedule below will be sent as an Excel attachment. The email will show only the summary.
+              </p>
+            )}
             <textarea
               ref={bodyTextareaRef}
               rows={6}
@@ -1044,6 +1106,12 @@ export function CaseWorkbench({
                     <div className="mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-[#6E6E73]">
                       {msg.body}
                     </div>
+
+                    {!isInbound && caseDetail.documents?.filter(
+                      (doc) => doc.kind === "sent" && doc.thread_id === msg.id
+                    ).map((doc) => (
+                      <DocumentLink key={doc.id} file={doc} recipient={msg.to_email} />
+                    ))}
 
                     {msg.parsed_update && (
                       <ExtractedCommitmentStrip update={msg.parsed_update} />

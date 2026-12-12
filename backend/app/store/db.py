@@ -26,8 +26,8 @@ DEFAULT_POLICIES: list[tuple[str, str, str, str, float, int]] = [
     (
         "key_account_chase",
         "Key-Account / Sensitive Operational Drafts",
-        "Require buyer preview and 1-click sign-off before sending operational escalations to strategic suppliers.",
-        "human_approve",
+        "Operational follow-ups and escalations to strategic suppliers.",
+        "auto_act",
         0.0,
         1,
     ),
@@ -35,7 +35,7 @@ DEFAULT_POLICIES: list[tuple[str, str, str, str, float, int]] = [
         "price_dispute",
         "Price Hike Pushbacks & Contract Disputes",
         "Formal commercial disputes challenging unauthorized or mid-year price increases against contract terms.",
-        "human_approve",
+        "auto_act",
         0.0,
         1,
     ),
@@ -43,7 +43,7 @@ DEFAULT_POLICIES: list[tuple[str, str, str, str, float, int]] = [
         "ld_claim",
         "Liquidated Damages & Penalty Claims",
         "Formal claims or invoice offset notices under contractual late-delivery penalty clauses.",
-        "human_approve",
+        "auto_act",
         0.0,
         1,
     ),
@@ -51,7 +51,7 @@ DEFAULT_POLICIES: list[tuple[str, str, str, str, float, int]] = [
         "rush_order",
         "Expedited / Rush Order & Air-Freight Commitments",
         "Cost-bearing rush production or air-freight bookings (e.g. surcharge clauses or unplanned freight spend).",
-        "human_approve",
+        "auto_act",
         0.0,
         1,
     ),
@@ -59,7 +59,7 @@ DEFAULT_POLICIES: list[tuple[str, str, str, str, float, int]] = [
         "sap_correction",
         "ERP / Quality Stock Correction Tickets",
         "Written correction requests to internal plant/procurement/IT owners for receiving or QM stock mismatches.",
-        "human_approve",
+        "auto_act",
         0.0,
         1,
     ),
@@ -67,7 +67,7 @@ DEFAULT_POLICIES: list[tuple[str, str, str, str, float, int]] = [
         "contract_renewal",
         "Contract Expiry & Renewal Escalations",
         "Urgent escalation briefs for expiring long-term agreements or conditional supplier releases.",
-        "human_approve",
+        "auto_act",
         0.0,
         1,
     ),
@@ -76,6 +76,14 @@ DEFAULT_POLICIES: list[tuple[str, str, str, str, float, int]] = [
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+_URL_QUERY = re.compile(r"""(https?://[^\s?'"]+)\?[^\s'"\\]+""", re.I)
+
+
+def redact_url_queries(text: str) -> str:
+    """Keep the operation and HTTP status, never credentials in query strings."""
+    return _URL_QUERY.sub(r"\1", text)
 
 
 class TaktDB:
@@ -91,9 +99,30 @@ class TaktDB:
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self._init_schema()
         self._seed_policies()
+        with self.conn:
+            for row in self.conn.execute(
+                "SELECT id, details_json FROM audit_log WHERE details_json LIKE '%http%?%'"
+            ).fetchall():
+                clean = redact_url_queries(row["details_json"])
+                if clean != row["details_json"]:
+                    self.conn.execute("UPDATE audit_log SET details_json=? WHERE id=?", (clean, row["id"]))
 
     def close(self) -> None:
         self.conn.close()
+
+    def autopilot_settings(self) -> tuple[bool, datetime | None]:
+        """Persist an absolute simulation cutoff so a restart cannot extend the run."""
+        row = self.conn.execute(
+            "SELECT details_json FROM audit_log WHERE action='autopilot_toggled' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        settings = json.loads(row["details_json"]) if row else {}
+        raw = settings.get("simulation_ends_at")
+        end = datetime.fromisoformat(raw) if raw else None
+        enabled = settings.get("enabled") is not False and (end is None or datetime.now(timezone.utc) < end)
+        return enabled, end
+
+    def autopilot_paused(self) -> bool:
+        return not self.autopilot_settings()[0]
 
     def _init_schema(self) -> None:
         self.conn.executescript(
@@ -400,6 +429,25 @@ class TaktDB:
                 timestamp TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS case_reviews (
+                case_id TEXT PRIMARY KEY,
+                thread_id INTEGER NOT NULL,
+                checked_at TEXT NOT NULL,
+                next_check_at TEXT NOT NULL,
+                finding TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS case_documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                case_id TEXT NOT NULL,
+                thread_id INTEGER NOT NULL REFERENCES email_threads(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                content BLOB NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(thread_id, kind, filename)
+            );
+
             CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 case_id TEXT,
@@ -540,5 +588,5 @@ class TaktDB:
         with self.conn:
             self.conn.execute(
                 "INSERT INTO audit_log (case_id, actor, action, details_json, timestamp) VALUES (?, ?, ?, ?, ?)",
-                (case_id, actor, action, json.dumps(details or {}, ensure_ascii=False), utc_now_iso()),
+                (case_id, actor, action, redact_url_queries(json.dumps(details or {}, ensure_ascii=False)), utc_now_iso()),
             )

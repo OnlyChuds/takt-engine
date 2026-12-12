@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator
+from typing import Any, AsyncGenerator
 
 
 class EventBus:
@@ -37,7 +37,7 @@ class EventBus:
             return []
         return list(self._history)[-limit:]
 
-    async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+    async def subscribe(self) -> AsyncGenerator[dict[str, Any], None]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
         self._subscribers.add(queue)
         try:

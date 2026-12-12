@@ -31,6 +31,8 @@ const STATUS_OPTIONS: Array<{ key: string; label: string }> = [
   { key: "active", label: "Active" },
   { key: "open", label: "Open" },
   { key: "resolved", label: "Resolved" },
+  { key: "approved", label: "Approved" },
+  { key: "dismissed", label: "Dismissed" },
 ];
 
 function matchesStatusFilter(status: string, filter: string): boolean {
@@ -38,9 +40,6 @@ function matchesStatusFilter(status: string, filter: string): boolean {
   if (filter === "all" || !filter) return true;
   if (filter === "active") return s === "agent_sent" || s === "reply_received";
   if (filter === "open") return s === "open" || s === "awaiting_approval";
-  if (filter === "resolved") {
-    return s === "resolved" || s === "approved" || s === "dismissed";
-  }
   return s === filter.toLowerCase();
 }
 

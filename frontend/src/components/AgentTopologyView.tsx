@@ -23,6 +23,7 @@ import type {
 import type { ActiveTab } from "@/components/TopBar";
 
 export interface AgentTopologyViewProps {
+  simulationEnd?: string | null;
   dashboard: DashboardData | null;
   cases: CaseSummary[];
   policies: PolicyItem[];
@@ -60,6 +61,39 @@ interface AgentNodeSpec {
 const VIEW_W = 1120;
 const VIEW_H = 470;
 const NODE_W = 244;
+
+const holdLabels: Record<string, string> = {
+  contact_hold: "Commitment or contact restriction",
+  unverified_recipient: "Recipient not verified",
+  unavailable_mailbox: "Internal inbox unavailable",
+  plant_review: "Receiving or inventory owner needed for posting review",
+  owner_needed: "Handoff needs a verified internal owner",
+  awaiting_evidence: "Request already sent · waiting for new evidence",
+  threshold: "Above policy threshold",
+  unknown_send_time: "Send time unavailable",
+  no_outbound: "No outbound message to follow up",
+  paused: "Autopilot paused",
+  outside_window: "Next reminder falls after the simulation cutoff",
+  simulation_ended: "Simulation finished",
+};
+
+function berlinTime(value: string) {
+  return new Date(value).toLocaleString("en-GB", {
+    timeZone: "Europe/Berlin", day: "numeric", month: "short",
+    hour: "2-digit", minute: "2-digit", timeZoneName: "short",
+  });
+}
+
+function holdLabel(c: CaseSummary) {
+  if (c.agent_reason) {
+    const next = c.next_check_at || c.followup_due_at;
+    return next ? `${c.agent_reason} Next check: ${berlinTime(next)}` : c.agent_reason;
+  }
+  if (c.autopilot_state === "waiting_for_reply" && c.followup_due_at) {
+    return `Next internal check: ${berlinTime(c.followup_due_at)}`;
+  }
+  return holdLabels[c.autopilot_state ?? ""] ?? "On hold";
+}
 
 function summarizeAuditDetails(details: Record<string, unknown>): string {
   if (!details || Object.keys(details).length === 0) return "";
@@ -100,6 +134,7 @@ function summarizeAuditDetails(details: Record<string, unknown>): string {
 }
 
 export function AgentTopologyView({
+  simulationEnd,
   dashboard,
   cases,
   policies,
@@ -155,15 +190,10 @@ export function AgentTopologyView({
     const humanPolicies = enabledPolicies.filter(
       (p) => p.autonomy_mode !== "auto_act"
     );
-    const autoActPolicyKeys = new Set(
-      autoActPolicies.map((p) => p.policy_key)
-    );
-
-    const eligibleAutoCases = cases.filter(
-      (c) =>
-        (c.status === "open" || c.status === "awaiting_approval") &&
-        autoActPolicyKeys.has(c.autonomy_policy_key)
-    );
+    const eligibleAutoCases = cases.filter((c) => c.autopilot_state === "eligible");
+    const heldAutoCases = cases
+      .filter((c) => c.autopilot_state && !["eligible", "inactive", "policy"].includes(c.autopilot_state))
+      .sort((a, b) => Number(a.status === "agent_sent") - Number(b.status === "agent_sent"));
 
     return {
       filesSynced,
@@ -179,6 +209,7 @@ export function AgentTopologyView({
       activeThreads: dashboard?.active_threads ?? 0,
       totalMessages: dashboard?.total_thread_messages ?? 0,
       eligibleAutoCases,
+      heldAutoCases,
       exposureEur: dashboard?.line_stop_exposure_eur ?? 0,
       recoverableEur: dashboard?.recoverable_eur ?? 0,
     };
@@ -404,7 +435,7 @@ export function AgentTopologyView({
         statusLabel: stats.totalCases > 0 ? "Ready" : "Standby",
         primaryMetricLabel: "Exposure",
         primaryMetricValue: formatEur(stats.exposureEur),
-        secondaryMetricLabel: "Recoverable",
+        secondaryMetricLabel: "Est. claims",
         secondaryMetricValue: formatEur(stats.recoverableEur),
         icon: FileText,
       },
@@ -1241,13 +1272,18 @@ export function AgentTopologyView({
                 <div className="font-display text-[12px] font-semibold text-[#1D1D1F]">
                   Auto-Act Eligible Queue ({stats.eligibleAutoCases.length})
                 </div>
+                {simulationEnd && (
+                  <p className="text-xs text-[#5856D6]">
+                    Checks within 10 minutes · Simulation cutoff: {berlinTime(simulationEnd)}
+                  </p>
+                )}
                 {stats.eligibleAutoCases.length === 0 ? (
                   <p className="text-xs text-[#6E6E73]">
-                    No open cases currently under an Auto-Act policy.
+                    No automatic emails are due right now.
                   </p>
                 ) : (
-                  <div className="divide-y divide-black/[0.06]">
-                    {stats.eligibleAutoCases.slice(0, 3).map((c) => (
+                  <div className="max-h-40 divide-y divide-black/[0.06] overflow-y-auto">
+                    {stats.eligibleAutoCases.map((c) => (
                       <button
                         key={c.case_id}
                         type="button"
@@ -1255,13 +1291,33 @@ export function AgentTopologyView({
                         className="flex w-full items-center justify-between py-2 text-left text-xs transition-colors hover:text-[#5856D6]"
                       >
                         <span className="truncate font-medium text-[#1D1D1F]">
-                          {c.title}
+                          {c.agent_reason || c.title}
                         </span>
                         <span className="ml-2 shrink-0 text-[11px] font-medium text-[#5856D6]">
                           Inspect →
                         </span>
                       </button>
                     ))}
+                  </div>
+                )}
+                {stats.heldAutoCases.length > 0 && (
+                  <div>
+                    <div className="text-xs font-semibold text-[#1D1D1F]">
+                      Waiting or on hold ({stats.heldAutoCases.length})
+                    </div>
+                    <div className="max-h-40 divide-y divide-black/[0.06] overflow-y-auto">
+                      {stats.heldAutoCases.map((c) => (
+                        <button
+                          key={c.case_id}
+                          type="button"
+                          onClick={() => onJumpToCase(c.case_id)}
+                          className="block w-full py-2 text-left text-xs hover:text-[#5856D6]"
+                        >
+                          <span className="block truncate font-medium">{c.title}</span>
+                          <span className="text-[11px] text-[#6E6E73]">{holdLabel(c)}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1278,7 +1334,7 @@ export function AgentTopologyView({
                   </div>
                 </div>
                 <div className="pl-4">
-                  <div className="text-[11px] text-[#6E6E73]">Recoverable</div>
+                  <div className="text-[11px] text-[#6E6E73]">Estimated claims</div>
                   <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#1D8348]">
                     {formatEur(stats.recoverableEur)}
                   </div>

@@ -54,6 +54,12 @@ export interface CaseSummary {
   evidence: EvidenceItem[];
   autonomy_policy_key: string;
   autonomy_mode?: "auto_act" | "human_approve" | string;
+  autopilot_state?: string;
+  agent_reason?: string;
+  checked_at?: string;
+  next_check_at?: string;
+  finding?: string;
+  followup_due_at?: string | null;
   thread_count?: number;
   status: CaseStatus | string;
   draft_to: string | null;
@@ -75,6 +81,9 @@ export interface ParsedReplyUpdate {
   summary_en?: string;
   sentiment?: string;
   commitment_made?: boolean;
+  commitment_quote?: string | null;
+  response_due_date?: string | null;
+  formal_shutdown_quote?: string | null;
   new_promised_date?: string | null;
   confirmed_qty?: number | null;
   po_updates?: ParsedPoUpdate[];
@@ -135,7 +144,23 @@ export interface SupplierRecord {
   preferred_language: string;
 }
 
+export interface CaseDocument {
+  id: number;
+  thread_id: number;
+  filename: string;
+  kind: "settlement" | "sent";
+  created_at: string;
+}
+
+export interface WorkbookSheet {
+  name: string;
+  rows: string[][];
+  truncated: boolean;
+}
+
 export interface CaseDetail extends CaseSummary {
+  closure_record?: string | null;
+  documents?: CaseDocument[];
   threads: EmailThreadItem[];
   audit_log: AuditLogItem[];
   policy: PolicyItem | null;
@@ -170,6 +195,9 @@ export interface LastSyncSummary {
 
 export interface AgentPerformanceSummary {
   resolved_cases: number;
+  documented_closures: number;
+  commitment_flags: number;
+  settlements_pending_review: number;
   resolved_value_eur: number;
   commitments_secured: number;
   po_schedules_updated: number;

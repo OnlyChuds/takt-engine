@@ -71,8 +71,8 @@ export function TopBar({
   }, [menuOpen]);
 
   return (
-    <header className="sticky top-0 z-30 h-14 shrink-0 border-b border-black/[0.06] bg-white/80 px-6 backdrop-blur-2xl backdrop-saturate-[180%]">
-      <div className="mx-auto flex h-full max-w-[1440px] items-center justify-between gap-4">
+    <header className="sticky top-0 z-30 shrink-0 border-b border-black/[0.06] bg-white/80 px-3 py-2 backdrop-blur-2xl backdrop-saturate-[180%] lg:h-14 lg:px-6">
+      <div className="mx-auto grid h-full max-w-[1440px] grid-cols-[1fr_auto] items-center gap-2 lg:grid-cols-[1fr_auto_1fr] lg:gap-4">
         {/* Left: Brand mark + Apple Display Title */}
         <div className="flex shrink-0 items-center gap-3">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#5856D6] text-white shadow-[0_1px_2px_rgba(88,86,214,0.28)]">
@@ -98,7 +98,7 @@ export function TopBar({
         <nav
           aria-label="Primary views"
           role="tablist"
-          className="flex items-center rounded-lg bg-black/[0.045] p-1"
+          className="order-last col-span-full flex max-w-full items-center justify-self-center overflow-x-auto rounded-lg bg-black/[0.045] p-1 lg:order-none lg:col-span-1"
         >
           {TABS.map((tab) => {
             const active = activeTab === tab.id;
@@ -133,7 +133,7 @@ export function TopBar({
         </nav>
 
         {/* Right: Compact ⌘K button, Workspace Popover Menu, Autopilot CTA */}
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2 lg:justify-self-end">
           <button
             type="button"
             onClick={onOpenSearch}

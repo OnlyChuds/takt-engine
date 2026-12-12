@@ -32,7 +32,8 @@ def _compute_deterministic_brief_context(
     as_of_date = (snap_row["as_of_date"] if snap_row and snap_row["as_of_date"] else utc_now_iso()[:10])
 
     agg_row = db.conn.execute(
-        "SELECT COUNT(*) AS total_cases, COALESCE(MAX(updated_at), '') AS latest_updated_at FROM cases"
+        """SELECT COUNT(*) AS total_cases, COALESCE(MAX(updated_at), '') AS latest_updated_at
+           FROM cases WHERE status NOT IN ('resolved','dismissed')"""
     ).fetchone()
     total_cases = int(agg_row["total_cases"]) if agg_row else 0
     latest_updated_at = str(agg_row["latest_updated_at"]) if agg_row else ""
@@ -67,11 +68,11 @@ def _compute_deterministic_brief_context(
 
     by_type = {
         r["case_type"]: int(r["cnt"])
-        for r in db.conn.execute("SELECT case_type, COUNT(*) AS cnt FROM cases GROUP BY case_type").fetchall()
+        for r in db.conn.execute("SELECT case_type, COUNT(*) AS cnt FROM cases WHERE status NOT IN ('resolved','dismissed') GROUP BY case_type").fetchall()
     }
     by_severity = {
         r["severity"]: int(r["cnt"])
-        for r in db.conn.execute("SELECT severity, COUNT(*) AS cnt FROM cases GROUP BY severity").fetchall()
+        for r in db.conn.execute("SELECT severity, COUNT(*) AS cnt FROM cases WHERE status NOT IN ('resolved','dismissed') GROUP BY severity").fetchall()
     }
 
     active_threads_row = db.conn.execute(
@@ -85,10 +86,8 @@ def _compute_deterministic_brief_context(
         """
         SELECT COALESCE(SUM(impact_eur), 0.0) AS total
         FROM cases
-        WHERE case_id LIKE 'price_drift:%'
-           OR case_id LIKE 'ld_claim:%'
-           OR case_id LIKE 'scan_mismatch:%'
-           OR case_id LIKE 'aql_stock:%'
+        WHERE status NOT IN ('resolved','dismissed')
+          AND (case_id LIKE 'price_drift:%' OR case_id LIKE 'ld_claim:%')
         """
     ).fetchone()
     recoverable_eur = round(float(recoverable_row["total"] if recoverable_row else 0.0), 2)
@@ -97,14 +96,15 @@ def _compute_deterministic_brief_context(
         """
         SELECT COALESCE(SUM(impact_eur), 0.0) AS total
         FROM cases
-        WHERE case_id LIKE 'contract_cliff:%'
-           OR case_id LIKE 'governance_block:%'
+        WHERE status NOT IN ('resolved','dismissed')
+          AND (case_id LIKE 'contract_cliff:%' OR case_id LIKE 'governance_block:%')
         """
     ).fetchone()
     spend_at_risk_eur = round(float(spend_at_risk_row["total"] if spend_at_risk_row else 0.0), 2)
 
     line_stop_row = db.conn.execute(
-        "SELECT COALESCE(SUM(impact_eur), 0.0) AS total FROM cases WHERE case_type = 'line_stop_risk'"
+        """SELECT COALESCE(SUM(impact_eur), 0.0) AS total FROM cases
+           WHERE case_type = 'line_stop_risk' AND status NOT IN ('resolved','dismissed')"""
     ).fetchone()
     line_stop_exposure_eur = round(float(line_stop_row["total"] if line_stop_row else 0.0), 2)
 
@@ -115,6 +115,7 @@ def _compute_deterministic_brief_context(
                owner_name, recommended_action, options_json, status
         FROM cases
         WHERE case_type = 'line_stop_risk'
+          AND status NOT IN ('resolved','dismissed')
         ORDER BY
           CASE LOWER(severity) WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC,
           COALESCE(days_of_cover_true, 9999.0) ASC,
@@ -152,6 +153,7 @@ def _compute_deterministic_brief_context(
                po_number, impact_eur, impact_label, owner_name, recommended_action, status
         FROM cases
         WHERE case_type IN ('commercial_leakage', 'erp_governance')
+          AND status NOT IN ('resolved','dismissed')
         ORDER BY COALESCE(impact_eur, 0.0) DESC,
           CASE LOWER(severity) WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC
         LIMIT 12
@@ -183,7 +185,7 @@ def _compute_deterministic_brief_context(
         "total_cases": total_cases,
         "by_type": by_type,
         "by_severity": by_severity,
-        "at_risk_parts": by_type.get("line_stop_risk", 0),
+        "at_risk_parts": len({c["material_id"] for c in line_stop_cases if c["material_id"]}),
         "active_threads": active_threads,
         "total_thread_messages": total_thread_messages,
         "recoverable_eur": recoverable_eur,
@@ -191,6 +193,16 @@ def _compute_deterministic_brief_context(
         "line_stop_exposure_eur": line_stop_exposure_eur,
     }
     return metrics, line_stop_cases, commercial_cases, contacts, latest_updated_at, latest_thread_ts
+
+
+def _cache_key(db: TaktDB, metrics: dict[str, Any], updated: str, thread_ts: str) -> dict[str, Any]:
+    return {
+        "db_path": str(db.db_path), "metrics": metrics, "latest_updated_at": updated,
+        "latest_thread_ts": thread_ts,
+        "active_cases": [list(r) for r in db.conn.execute(
+            "SELECT case_id,status FROM cases WHERE status NOT IN ('resolved','dismissed') ORDER BY case_id"
+        )],
+    }
 
 
 def read_cached_brief(db: TaktDB) -> tuple[dict[str, Any] | None, bool]:
@@ -204,16 +216,14 @@ def read_cached_brief(db: TaktDB) -> tuple[dict[str, Any] | None, bool]:
     if not isinstance(payload.get("brief"), dict):
         return None, False
     metrics, _, _, _, latest_updated_at, latest_thread_ts = _compute_deterministic_brief_context(db)
-    cache_key = {
-        "db_path": str(db.db_path),
-        "total_cases": metrics["total_cases"],
-        "latest_updated_at": latest_updated_at,
-        "latest_thread_ts": latest_thread_ts,
-    }
+    cache_key = _cache_key(db, metrics, latest_updated_at, latest_thread_ts)
+    if payload.get("_cache_key", {}).get("active_cases") != cache_key["active_cases"]:
+        return None, False
+    if payload["_cache_key"].get("db_path") != cache_key["db_path"]:
+        return None, False
     fresh = payload.get("_cache_key") == cache_key
     result = dict(payload["brief"])
-    if fresh:
-        result["metrics"] = metrics
+    result["metrics"] = metrics
     result["cached"] = True
     return result, fresh
 
@@ -225,12 +235,7 @@ async def generate_executive_brief(
 ) -> dict[str, Any]:
     """Generate (or return cached) 1-Page Executive Brief with Line-Down Risk first."""
     metrics, line_stop_cases, commercial_cases, contacts, latest_updated_at, latest_thread_ts = _compute_deterministic_brief_context(db)
-    cache_key = {
-        "db_path": str(db.db_path),
-        "total_cases": metrics["total_cases"],
-        "latest_updated_at": latest_updated_at,
-        "latest_thread_ts": latest_thread_ts,
-    }
+    cache_key = _cache_key(db, metrics, latest_updated_at, latest_thread_ts)
 
     if not force_refresh and DEFAULT_BRIEF_CACHE_PATH.exists():
         try:
@@ -248,7 +253,7 @@ async def generate_executive_brief(
 Follow this strict prioritization rule:
 1. **Line-Down Risk First**: Highlight assembly/production continuity threats with true vs. ERP days of cover, concrete decision options, trade-offs, and a clear recommendation.
 2. **Top Decisions Needed**: Surface the highest-impact decisions requiring executive or owner sign-off (line-down escalations, expiring contracts, commercial claims, ERP governance blocks).
-3. **Commercial Recovery & Valuation Summary**: Summarize recoverable EUR across commercial leakage and ERP/QM governance gaps with exact breakdown categories and actions.
+3. **Commercial Recovery & Valuation Summary**: Report only estimated open price and delay claims, never realized savings. Exclude inventory adjustments and duplicate waiver exposure.
 
 Strict grounding rules:
 - Use ONLY exact `case_id`s, numbers, days of cover, owner names, and EUR totals from the deterministic data below.
@@ -308,19 +313,19 @@ Return strictly valid JSON with this exact structure:
     commercial_summary = parsed.get("commercial_recovery_summary")
     if not isinstance(commercial_summary, dict):
         commercial_summary = {}
-    commercial_summary.setdefault("total_recoverable_eur", metrics["recoverable_eur"])
+    commercial_summary["total_recoverable_eur"] = metrics["recoverable_eur"]
     if not isinstance(commercial_summary.get("breakdown"), list):
         commercial_summary["breakdown"] = []
 
+    line_ids = {c["case_id"] for c in line_stop_cases}
+    decision_ids = line_ids | {c["case_id"] for c in commercial_cases}
     brief: dict[str, Any] = {
         "headline": str(parsed.get("headline") or f"Supply & Commercial Brief ({metrics['as_of_date']})").strip(),
         "executive_summary": str(parsed.get("executive_summary") or "").strip(),
-        "line_down_priorities": parsed.get("line_down_priorities")
-        if isinstance(parsed.get("line_down_priorities"), list)
-        else [],
-        "top_decisions": parsed.get("top_decisions")
-        if isinstance(parsed.get("top_decisions"), list)
-        else [],
+        "line_down_priorities": [r for r in parsed.get("line_down_priorities") or []
+                                 if isinstance(r, dict) and r.get("case_id") in line_ids],
+        "top_decisions": [r for r in parsed.get("top_decisions") or []
+                          if isinstance(r, dict) and r.get("case_id") in decision_ids],
         "commercial_recovery_summary": commercial_summary,
         "metrics": metrics,
         "generated_at": utc_now_iso(),

@@ -1,0 +1,646 @@
+"""Offline regression checks for agent actions, replay, and reporting."""
+
+import asyncio
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+from openpyxl import load_workbook
+from pypdf import PdfReader
+
+from backend.app.agents import action_agent as agent
+from backend.app.agents import brief_agent
+from backend.app.agents.documents import extract_tables, render_pdf, source_proofs
+from backend.app.agents.followups import next_followup_at
+from backend.app.agents.reviews import review_due_cases
+from backend.app.agents.resolution import commercial_question, confirmed_shutdown, verified_commitment
+from backend.app.api.routes import AutopilotToggleRequest, dashboard, list_cases, set_autopilot_status
+from backend.app.comms.mail_client import MailClient
+from backend.app.detect.detector import commercial_schedule, run_detectors
+from backend.app.store.db import TaktDB
+from backend.app.sync.portal_sync import sync_from_portal
+from backend.tests import test_unseen_sync as fixtures
+
+
+class TestAgentControls(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.portal = self.root / "portal"
+        fixtures.TestUnseenSyncAndResilience()._seed_minimal_portal(self.portal)
+        self.db = TaktDB(self.root / "test.db")
+        self.addCleanup(self.db.close)
+        self.conn = self.db.conn
+        self.sync()
+        self.cid = "missing_oa:SUP-0099:4500099001"
+        self.conn.execute("UPDATE cases SET autonomy_policy_key='routine_oa_chase'")
+        self.conn.commit()
+        self.mail = Mock(address="buyer@acme.example")
+
+    def sync(self):
+        asyncio.run(sync_from_portal(self.db, self.portal, fetch_remote=False))
+        run_detectors(self.db)
+
+    def message(self, direction, payload, body=""):
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO email_threads
+                   (case_id,direction,from_email,to_email,body,parsed_update_json,timestamp)
+                   VALUES (?,?,'hans@acmenew.example','buyer@acme.example',?,?,'2025-01-01')""",
+                (self.cid, direction, body, json.dumps(payload)),
+            )
+
+    def test_response_and_port_dates_cannot_change_po_on_replay(self):
+        self.message("inbound", {"new_promised_date": "2026-12-26"}, "Finance review on 2026-12-26.")
+        update = {"po_number": "4500099001", "delivery_status": "confirmed", "confirmed_date": "2026-12-14"}
+        self.message("inbound", {"po_updates": [update]}, "PO 4500099001 customs release confirmed 2026-12-14.")
+        self.message("inbound", {"po_updates": [dict(update, material_id="WRONG")]},
+                     "PO 4500099001 delivery confirmed 2026-12-14.")
+        self.sync()
+        self.assertFalse(self.conn.execute("SELECT promised_date FROM purchase_orders").fetchone()[0])
+
+    def test_line_scope_and_sender_are_required(self):
+        with self.conn:
+            self.conn.execute("""INSERT INTO purchase_orders
+                (po_number,po_line,supplier_id,material_id,status,source_file,source_row)
+                VALUES ('4500099001','2','SUP-0099','CMP-001','open','erp.csv',3)""")
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        update = {"po_number": "4500099001", "material_id": "CMP-001", "delivery_status": "confirmed",
+                  "confirmed_date": "2026-12-14"}
+        parsed = {"from_email": "hans@acmenew.example", "po_updates": [update],
+                  "body": "PO 4500099001 line 2 delivery confirmed 2026-12-14."}
+        agent._project_po_updates(self.db, case, parsed)
+        self.assertFalse(self.conn.execute("SELECT COUNT(*) FROM purchase_orders WHERE promised_date != ''").fetchone()[0])
+        update["po_line"] = "2"
+        agent._project_po_updates(self.db, case, dict(parsed, from_email="wrong@example.com"))
+        self.assertFalse(self.conn.execute("SELECT COUNT(*) FROM purchase_orders WHERE promised_date != ''").fetchone()[0])
+        agent._project_po_updates(self.db, case, parsed)
+        rows = list(self.conn.execute("SELECT po_line,promised_date FROM purchase_orders ORDER BY po_line"))
+        self.assertFalse(rows[0][1])
+        self.assertEqual(rows[1][1], "2026-12-14")
+
+    def test_reminders_and_immediate_replies_share_holds_and_policies(self):
+        self.message("inbound", {"commitment_made": True, "response_due_date": (date.today()+timedelta(days=3)).isoformat()})
+        self.message("outbound", {})
+        with patch.dict(os.environ, AUTOPILOT_FULL_AUTO="1"):
+            for status in ("agent_sent", "reply_received"):
+                self.conn.execute("UPDATE cases SET status=?", (status,))
+                result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+                self.assertEqual(result["eligible"], 0)
+            self.conn.execute("DELETE FROM email_threads WHERE direction='inbound'")
+            self.conn.execute("UPDATE cases SET status='agent_sent'")
+            self.assertEqual(len(agent._collect_followup_plan(self.db, agent._RECIPIENT_CLAUSE)), 1)
+            self.conn.execute("UPDATE policies SET autonomy_mode='human_approve'")
+            self.assertEqual(agent._collect_followup_plan(self.db, agent._RECIPIENT_CLAUSE), [])
+        self.mail.send_email.assert_not_called()
+
+    def test_unanswered_mail_uses_one_hour_or_explicit_deadline(self):
+        sent = datetime(2026, 12, 12, 10, 30, tzinfo=timezone.utc)
+        examples = {
+            "Any news?": sent + timedelta(hours=1),
+            "Order date 2026-12-01.\n> Please reply by 2027-02-01": sent + timedelta(hours=1),
+            "Please respond within two hours.": sent + timedelta(hours=2),
+            "Please reply by EOD tomorrow.": sent.replace(day=13, hour=17, minute=0),
+            "Please confirm by December 14, 2026, 12:00 CET.": sent.replace(day=14, hour=11, minute=0),
+            "Please respond by 15 December 2026.": sent.replace(day=15, hour=23, minute=59, second=59, microsecond=999999),
+        }
+        for body, due in examples.items():
+            with self.subTest(body=body):
+                self.assertEqual(next_followup_at(sent, body), due)
+
+    def test_queue_matches_dispatch_for_reopened_and_due_mail(self):
+        def queue_item():
+            cases = asyncio.run(list_cases(None, None, None, None, self.db))
+            return next(c for c in cases if c["case_id"] == self.cid)
+
+        sent = datetime.now(timezone.utc) - timedelta(hours=3)
+        deadline = (sent + timedelta(days=3)).date()
+        self.conn.execute("UPDATE cases SET status='open', draft_to='hans@acmenew.example'")
+        self.message("outbound", {}, f"Please confirm by {deadline.isoformat()}.")
+        self.conn.execute("UPDATE email_threads SET timestamp=?", (sent.isoformat(),))
+        item = queue_item()
+        self.assertEqual(item["autopilot_state"], "waiting_for_reply")
+        self.assertEqual(datetime.fromisoformat(item["followup_due_at"]).date(), deadline)
+        result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+        self.assertEqual(result["eligible"], 0)
+        self.mail.send_email.assert_not_called()
+
+        self.conn.execute("UPDATE email_threads SET body='Any news?'")
+        self.conn.execute("UPDATE cases SET status='agent_sent'")
+        self.assertEqual(queue_item()["autopilot_state"], "eligible")
+        self.conn.execute("UPDATE cases SET draft_to='unverified@example.com'")
+        self.assertEqual(queue_item()["autopilot_state"], "unverified_recipient")
+
+    def test_simulation_checks_after_ten_minutes_preserves_holds_and_stops_at_cutoff(self):
+        now = datetime.now(timezone.utc)
+        end = now + timedelta(hours=5)
+        request = Mock()
+        request.app.state.db = self.db
+        request.app.state.autopilot_wake = None
+        for enabled, cutoff in [(True, end), (False, None), (True, None)]:
+            payload = AutopilotToggleRequest(enabled=enabled, simulation_ends_at=cutoff)
+            asyncio.run(set_autopilot_status(request, payload, asyncio.Lock()))
+            self.assertEqual(self.db.autopilot_settings(), (enabled, end))
+        self.conn.execute("UPDATE cases SET status='agent_sent',draft_to='hans@acmenew.example'")
+        self.message("outbound", {}, "Please respond within two days.")
+        self.conn.execute("UPDATE email_threads SET timestamp=?", ((now - timedelta(minutes=9)).isoformat(),))
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        self.assertEqual(agent.autopilot_decision(self.db, case), ("waiting_for_reply", now + timedelta(minutes=1)))
+        self.conn.execute("UPDATE email_threads SET timestamp=?", ((now - timedelta(minutes=11)).isoformat(),))
+        self.assertTrue(agent._allowed_to_automate(self.db, case))
+        self.message("inbound", {"commitment_made": True, "response_due_date": (now.date()+timedelta(days=2)).isoformat()})
+        self.assertEqual(agent.autopilot_decision(self.db, case)[0], "contact_hold")
+        self.conn.execute("DELETE FROM email_threads WHERE direction='inbound'")
+        self.db.log_audit(None, "User", "autopilot_toggled",
+                          {"enabled": True, "simulation_ends_at": (now - timedelta(seconds=1)).isoformat()})
+        self.assertTrue(self.db.autopilot_paused())
+        self.assertEqual(asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))["eligible"], 0)
+        self.mail.send_email.assert_not_called()
+
+    def test_review_clock_does_not_repeat_a_request_or_mistake_another_owner_for_a_reply(self):
+        end = datetime.now(timezone.utc) + timedelta(hours=1)
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})
+        self.conn.execute("UPDATE cases SET status='agent_sent',draft_to='anna@acme.example'")
+        self.message("outbound", {}, "Please identify the posting approval path.")
+        self.conn.execute("UPDATE email_threads SET to_email='anna@acme.example'")
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        self.assertEqual(agent.autopilot_decision(self.db, case)[0], "awaiting_evidence")
+        self.assertFalse(asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))["processed"])
+        self.mail.send_email.assert_not_called()
+        self.message("inbound", {}, "The supplier has no posting authority.")
+        self.assertEqual(agent.autopilot_decision(self.db, case)[0], "awaiting_evidence")
+        self.conn.execute("UPDATE cases SET status='reply_received'")
+        self.conn.execute("UPDATE email_threads SET from_email='anna@acme.example' WHERE direction='inbound'")
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        self.assertEqual(agent.autopilot_decision(self.db, case)[0], "eligible")
+        self.message("inbound", {"redirect_to_role_or_person": "Receiving"}, "Receiving owns the count.")
+        self.conn.execute("UPDATE email_threads SET from_email='anna@acme.example' WHERE direction='inbound'")
+        self.assertEqual(agent.autopilot_decision(self.db, case)[0], "owner_needed")
+
+    def test_no_reply_escalates_to_verified_buyer_without_forwarding_or_looping(self):
+        now = datetime.now(timezone.utc)
+        self.db.log_audit(None, "User", "autopilot_toggled",
+                          {"enabled": True, "simulation_ends_at": (now+timedelta(hours=2)).isoformat()})
+        self.conn.execute("UPDATE contacts SET role='Buyer' WHERE name='Anna Weber'")
+        self.conn.execute("UPDATE cases SET status='agent_sent',draft_to='hans@acmenew.example'")
+        self.message("outbound", {}, "Supplier-only text")
+        self.conn.execute("UPDATE email_threads SET to_email='hans@acmenew.example',timestamp=?",
+                          ((now-timedelta(minutes=9)).isoformat(),))
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        self.assertIsNone(agent._pending_review(self.db, case))
+        self.conn.execute("UPDATE email_threads SET timestamp=?", ((now-timedelta(minutes=11)).isoformat(),))
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {"emails": []})
+        self.assertIsNone(agent._pending_review(self.db, case))
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {"emails": ["anna@acme.example"]})
+        self.mail.send_email.return_value = {"message_id": "<handoff@example.org>"}
+        result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+        self.assertFalse(result["errors"])
+        args = self.mail.send_email.call_args.kwargs
+        self.assertEqual(args["to"], "anna@acme.example")
+        self.assertNotIn("Supplier-only text", args["body"])
+        self.assertNotIn("attachments", args)
+        self.assertFalse(args["references"])
+        self.conn.execute("UPDATE email_threads SET timestamp=?", ((now-timedelta(minutes=11)).isoformat(),))
+        self.assertEqual(agent.autopilot_decision(self.db, case)[0], "awaiting_evidence")
+        self.assertFalse(asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))["processed"])
+        self.mail.send_email.assert_called_once()
+
+    def test_old_absence_and_third_party_deadline_do_not_block_the_actual_buyer(self):
+        now = datetime.now(timezone.utc)
+        self.db.log_audit(None, "User", "autopilot_toggled",
+                          {"enabled": True, "simulation_ends_at": (now+timedelta(hours=2)).isoformat()})
+        self.conn.execute("UPDATE contacts SET role='Buyer' WHERE name='Anna Weber'")
+        self.conn.execute("UPDATE cases SET status='agent_sent',draft_to='hans@acmenew.example'")
+        self.message("inbound", {"sender_out_of_office": True,
+                                 "response_due_date": (now.date()-timedelta(days=1)).isoformat()})
+        self.conn.execute("UPDATE email_threads SET from_email='anna@acme.example'")
+        self.message("inbound", {"response_due_date": (now.date()+timedelta(days=5)).isoformat()})
+        self.message("outbound", {}, "We have sent the evidence.")
+        self.conn.execute("UPDATE email_threads SET to_email='hans@acmenew.example' WHERE direction='outbound'")
+        self.message("inbound", {"sender_out_of_office": True,
+                                 "response_due_date": (now.date()+timedelta(days=8)).isoformat()})
+        self.conn.execute("UPDATE email_threads SET from_email='max@acme.example' WHERE id=(SELECT max(id) FROM email_threads)")
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        self.assertTrue(agent._contact_on_hold(self.db, self.cid))
+        self.assertEqual(agent._pending_review(self.db, case)[0], "anna@acme.example")
+        self.conn.execute("UPDATE cases SET draft_to='anna@acme.example'")
+        self.assertFalse(agent._contact_on_hold(self.db, self.cid))
+        self.assertTrue(agent._absent(self.db, "max@acme.example"))
+        self.assertFalse(agent._absent(self.db, "anna@acme.example"))
+
+    def test_local_review_rechecks_on_source_change_and_obeys_pause(self):
+        self.seed_claim()
+        end = datetime.now(timezone.utc) + timedelta(hours=1)
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})
+        self.assertGreater(review_due_cases(self.db), 0)
+        self.assertEqual(review_due_cases(self.db), 0)
+        self.assertIn("€500.00", self.conn.execute(
+            "SELECT finding FROM case_reviews WHERE case_id=?", (self.cid,),
+        ).fetchone()[0])
+        self.message("inbound", {"commitment_made": True}, "Finance review is pending.")
+        self.assertEqual(review_due_cases(self.db), 1)
+        self.conn.execute("UPDATE case_reviews SET next_check_at='2020-01-01'")
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": False, "simulation_ends_at": end.isoformat()})
+        self.assertEqual(review_due_cases(self.db), 0)
+
+    def test_undated_review_can_propose_reversal_investigation_only_with_receipt(self):
+        self.seed_claim()
+        self.conn.execute("UPDATE cases SET draft_to='hans@acmenew.example',status='reply_received' WHERE case_id=?",
+                          (self.cid,))
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        end = datetime.now(timezone.utc) + timedelta(hours=1)
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})
+        self.message("inbound", {"commitment_made": True}, "PO 4500099001 line 1 and reversal 51 are separate.")
+        self.conn.execute("""INSERT INTO purchase_orders
+            (po_number,po_line,supplier_id,material_id,quantity,unit_price,currency,status,source_file,source_row)
+            VALUES ('4500099001','51','SUP-0099','CMP-001',-1000,12.5,'EUR','cancelled','test.csv',3)""")
+        self.conn.execute("DELETE FROM goods_receipts")
+        self.assertIsNone(commercial_question(self.db, case))
+        self.conn.execute("""INSERT INTO goods_receipts
+            (gr_number,po_number,po_line,supplier_id,material_id,qty_received,gr_date,source_file,source_row)
+            VALUES ('5000410000','4500099001','1','SUP-0099','CMP-001',1000,'2026-12-10','test.csv',3)""")
+        self.assertIn("5000410000", commercial_question(self.db, case)[1])
+        self.conn.execute("UPDATE email_threads SET timestamp=?", (datetime.now(timezone.utc).isoformat(),))
+        self.assertIsNone(commercial_question(self.db, case))
+        self.conn.execute("UPDATE email_threads SET timestamp='2025-01-01',parsed_update_json=?",
+                          (json.dumps({"commitment_made": True,"do_not_follow_up": True}),))
+        self.assertIsNone(commercial_question(self.db, case))
+
+    def test_all_policies_auto_and_unlimited_reminders_to_same_recipient(self):
+        policies = self.conn.execute("SELECT * FROM policies").fetchall()
+        self.assertEqual(len(policies), 7)
+        self.assertTrue(all(p["enabled"] and p["autonomy_mode"] == "auto_act" for p in policies))
+        self.cid = "contract_cliff:SUP-0099"
+        self.conn.execute("""UPDATE cases SET case_id=?, status='agent_sent',
+            autonomy_policy_key='contract_renewal',draft_to='hans@acmenew.example'""", (self.cid,))
+        for _ in range(5):
+            self.message("outbound", {}, "Please confirm.")
+            self.db.log_audit(self.cid, "Takt Autopilot", "auto_followup")
+        self.mail.send_email.return_value = {"message_id": "<reminder@example.com>"}
+        llm = fixtures._FakeGeminiClient({"subject": "Renewal", "body": "Dear Hans,\nPlease confirm."})
+        with patch.dict(os.environ, MAX_AUTOPILOT_TURNS_PER_CASE="3"):
+            result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, llm))
+        self.assertEqual(len(result["processed"]), 1)
+        self.assertEqual(self.mail.send_email.call_args.kwargs["to"], "hans@acmenew.example")
+        self.assertEqual(agent._collect_followup_plan(self.db, agent._RECIPIENT_CLAUSE), [])
+
+    def test_schedule_opt_out_only_permits_an_exact_status_question(self):
+        self.cid = "ld_claim:SUP-0099"
+        self.conn.execute("""UPDATE cases SET case_id=?,status='reply_received',
+                          draft_to='hans@acmenew.example',autonomy_policy_key='ld_claim'""", (self.cid,))
+        end = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})
+        self.message("inbound", {"do_not_follow_up": True}, "No need to resend the schedule.")
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        subject, body = commercial_question(self.db, case)
+        with self.assertRaises(ValueError):
+            asyncio.run(agent.approve_and_send_case(
+                self.db, self.mail, Mock(), self.cid, actor="Takt Autopilot",
+                draft_subject=subject, draft_body=body + "\nERP schedule (EUR)",
+            ))
+        self.mail.send_email.return_value = {"message_id": "<status@example.com>"}
+        result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+        self.assertEqual(len(result["processed"]), 1)
+        self.assertEqual(self.mail.send_email.call_args.kwargs["body"], body)
+        self.assertNotIn("ERP schedule", body)
+        self.assertIsNone(commercial_question(self.db, case))
+        self.message("inbound", {"sentiment": "pushback"}, "Do not contact us again.")
+        self.assertIsNone(commercial_question(self.db, case))
+        self.assertTrue(agent._declined_resend(self.db, self.cid, case["draft_to"]))
+
+    def test_written_promise_does_not_close_a_notice_request(self):
+        promise = "We will issue the final notice on Friday."
+        data = {"commitment_made": True, "firm_commitment": True, "commitment_quote": promise}
+        self.assertEqual(verified_commitment(data, promise), promise)
+        self.assertIsNone(verified_commitment(data, "No.\n> " + promise))
+        self.assertFalse(confirmed_shutdown(data, promise))
+        quote = "Final shutdown: 2027-01-28. Production restarts 2027-02-10."
+        notice = {"formal_shutdown_notice": True, "formal_shutdown_quote": quote,
+                  "shutdown_start": "2027-01-28", "restart_date": "2027-02-10"}
+        self.assertTrue(confirmed_shutdown(notice, quote))
+        self.assertFalse(confirmed_shutdown(notice, "Pending approval: " + quote))
+        self.assertFalse(confirmed_shutdown(notice, promise))
+
+    def test_dashboard_separates_flags_quotes_and_unsupported_closures(self):
+        self.message("inbound", {"commitment_made": True, "commitment_quote": "Made up."}, "Still reviewing.")
+        self.conn.execute("UPDATE cases SET status='resolved' WHERE case_id=?", (self.cid,))
+        self.db.log_audit(self.cid, "Buyer", "case_status_changed", {"new_status": "resolved", "note": None})
+        performance = asyncio.run(dashboard(self.db))["agent_performance"]
+        self.assertEqual(performance["commitment_flags"], 1)
+        self.assertEqual(performance["commitments_secured"], 0)
+        self.assertEqual(performance["documented_closures"], 0)
+        quote = "We will send the schedule by Friday."
+        self.message("inbound", {"commitment_made": True, "commitment_quote": quote}, quote)
+        self.db.log_audit(self.cid, "Buyer", "case_status_changed",
+                          {"new_status": "resolved", "note": "Confirmed by signed OA 712."})
+        performance = asyncio.run(dashboard(self.db))["agent_performance"]
+        self.assertEqual(performance["commitments_secured"], 1)
+        self.assertEqual(performance["documented_closures"], 1)
+
+    def test_ooo_absence_does_not_delay_the_reachable_recipient(self):
+        self.db.log_audit(None, "User", "internal_inboxes_configured", {"emails": ["anna@acme.example"]})
+        self.conn.execute("UPDATE cases SET draft_to='anna@acme.example', status='reply_received'")
+        self.message("inbound", {"sender_out_of_office": True,
+                                 "response_due_date": (date.today()+timedelta(days=10)).isoformat()})
+        self.conn.execute("UPDATE email_threads SET from_email='anna@acme.example'")
+        self.assertTrue(agent._contact_on_hold(self.db, self.cid))
+        self.conn.execute("UPDATE cases SET draft_to='hans@acmenew.example'")
+        self.assertFalse(agent._contact_on_hold(self.db, self.cid))
+
+    def test_pausing_while_drafting_prevents_smtp_and_persists(self):
+        async def pause(*args, **kwargs):
+            self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": False})
+            return {"draft_subject": "Hello", "draft_body": "Message"}
+
+        with patch.object(agent, "generate_case_draft", side_effect=pause) as draft:
+            asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+            draft.assert_awaited_once()
+        self.mail.send_email.assert_not_called()
+        reopened = TaktDB(self.db.db_path)
+        self.addCleanup(reopened.close)
+        self.assertTrue(reopened.autopilot_paused())
+
+    def test_internal_recipient_gets_review_instead_of_supplier_demand(self):
+        llm = fixtures._FakeGeminiClient({
+            "subject": "Amendment", "body": "Dear Hans,\n\nSend us the revised agreement.",
+        })
+        draft = asyncio.run(agent.generate_case_draft(
+            self.db, llm, self.cid, draft_to="ANNA@acme.example"
+        ))
+        self.assertTrue(draft["draft_body"].startswith("Dear Anna Weber,"))
+        self.assertIn("Please review", draft["draft_body"])
+        self.assertNotIn("Send us the revised agreement", draft["draft_body"])
+
+    def test_final_recipient_wins_on_approval_without_losing_inline_content(self):
+        self.mail.send_email.return_value = {"message_id": "<mock@example.com>"}
+        asyncio.run(agent.approve_and_send_case(
+            self.db, self.mail, Mock(), self.cid, draft_to="anna@acme.example",
+            draft_body="Dear Alex Weber, Please review.\n\n> Dear Hans,",
+        ))
+        expected = "Dear Anna Weber, Please review.\n\n> Dear Hans,"
+        self.assertEqual(self.mail.send_email.call_args.kwargs["body"], expected)
+        self.assertEqual(self.conn.execute("SELECT body FROM email_threads").fetchone()[0], expected)
+
+    def seed_claim(self):
+        with self.conn:
+            self.conn.execute("""UPDATE purchase_orders SET promised_date='2026-12-02',
+                actual_delivery_date='2026-12-10',status='delivered'""")
+            self.conn.execute("""INSERT INTO contract_terms
+                (supplier_id,contract_no,ld_rate_per_week,ld_cap,source_file)
+                VALUES ('SUP-0099','PC-0099',0.02,0.10,'contract.pdf')""")
+        run_detectors(self.db)
+        self.cid = "ld_claim:SUP-0099"
+        return self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+
+    def add_pdf(self, path, role, text):
+        content = render_pdf("Test document", self.cid, text)[1]
+        local = self.portal / path
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(content)
+        self.conn.execute("""INSERT INTO synced_files(path,sha256,bytes,file_role,supplier_id)
+                             VALUES(?,?,?,?,'SUP-0099')""",
+                          (path, hashlib.sha256(content).hexdigest(), len(content), role))
+        return content
+
+    def test_schedule_mime_archive_and_finance_confirmation(self):
+        self.seed_claim()
+        self.message("inbound", {"sentiment": "pushback"}, "Please send the PO numbers and claimed basis.")
+        self.conn.execute("UPDATE cases SET status='reply_received',draft_to='hans@acmenew.example' WHERE case_id=?",
+                          (self.cid,))
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        path = "suppliers/SUP-0099_Acme_New/contracts/terms.pdf"
+        pdf = self.add_pdf(path, "contract", "Contract PC-0099")
+        self.conn.execute("UPDATE contract_terms SET source_file=?", (path,))
+        subject, body = agent._resolution_question(self.db, case)
+        smtp = MagicMock()
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)), patch.object(MailClient, "_smtp_session",
+                                                                                 return_value=smtp):
+            client = MailClient(address="ops@example.org", app_password="test")
+            asyncio.run(agent.approve_and_send_case(self.db, client, Mock(), self.cid,
+                                                    draft_subject=subject, draft_body=body))
+            msg = smtp.__enter__.return_value.send_message.call_args.args[0]
+            self.assertNotIn("4500099001", msg.get_body().get_content())
+            excel, original = list(msg.iter_attachments())
+            self.assertEqual(original.get_payload(decode=True), pdf)
+            self.assertEqual(excel.get_content_subtype(), "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            book = load_workbook(io.BytesIO(excel.get_payload(decode=True)))
+            sheet = book["Schedule"]
+            self.assertEqual(sheet["A2"].value, "4500099001")
+            self.assertEqual(sheet["E2"].value.date(), date(2026, 12, 2))
+            self.assertEqual(sheet["I2"].value, 500)
+            self.assertEqual(sheet["I3"].value, 500)
+            self.assertEqual(sheet.auto_filter.ref, "A1:I2")
+            self.assertIn("PC-0099", book["Calculation basis"]["A2"].value)
+            self.assertEqual([r[0] for r in self.conn.execute("SELECT content FROM case_documents ORDER BY id")],
+                             [excel.get_payload(decode=True), pdf])
+            self.assertFalse(source_proofs(self.db, case, case["draft_to"], body, brief=False, schedule=True))
+            self.assertIsNone(agent._resolution_question(self.db, case))
+            run_detectors(self.db)
+            action = self.conn.execute("SELECT recommended_action FROM cases WHERE case_id=?", (self.cid,)).fetchone()[0]
+            self.assertIn("written line-by-line position", action)
+        self.message("inbound", {}, "The reconciled amount is EUR 500.00. Please send a formal settlement document.")
+        self.conn.execute("UPDATE cases SET status='reply_received' WHERE case_id=?", (self.cid,))
+        self.assertEqual(agent.prepare_finance_documents(self.db), 0)
+        self.conn.execute("UPDATE email_threads SET in_reply_to=? WHERE direction='inbound'", (str(msg["Message-ID"]),))
+        self.conn.execute("UPDATE purchase_orders SET quantity=900")
+        self.assertEqual(agent.prepare_finance_documents(self.db), 0)
+        self.conn.execute("UPDATE purchase_orders SET quantity=1000")
+        self.assertEqual(agent.prepare_finance_documents(self.db), 1)
+        agent.prepare_finance_documents(self.db)
+        packets = self.conn.execute("SELECT content FROM case_documents WHERE kind='settlement'").fetchall()
+        self.assertEqual(len(packets), 1)
+        self.assertIn("NOT authorized", PdfReader(io.BytesIO(packets[0][0])).pages[0].extract_text())
+
+    def test_proofs_require_case_supplier_recipient_and_matching_bytes(self):
+        self.seed_claim()
+        path = "suppliers/SUP-0099_Acme_New/contracts/terms.pdf"
+        pdf = self.add_pdf(path, "contract", "Signed terms")
+        self.conn.execute("UPDATE contract_terms SET source_file=?", (path,))
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        def proofs(address="hans@acmenew.example"):
+            return source_proofs(self.db, case, address, "", brief=False, schedule=True)
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            self.assertEqual(proofs(), [("terms.pdf", pdf)])
+            self.assertFalse(proofs("other@elsewhere.example"))
+            self.conn.execute("UPDATE synced_files SET supplier_id='SUP-0100' WHERE path=?", (path,))
+            self.assertFalse(proofs())
+            self.conn.execute("UPDATE synced_files SET supplier_id='SUP-0099' WHERE path=?", (path,))
+            (self.portal / path).write_bytes(pdf[:-1] + b"!")
+            self.assertFalse(proofs())
+
+    def test_correct_incomplete_buyer_schedule_once_using_all_materials(self):
+        self.cid = "incoterm_clash:SUP-0099"
+        self.conn.execute("UPDATE contacts SET role='Buyer' WHERE name='Anna Weber'")
+        self.conn.execute("""UPDATE cases SET case_id=?,draft_to='anna@acme.example',
+                          status='agent_sent',impact_eur=12700 WHERE case_id LIKE 'missing_oa:%'""", (self.cid,))
+        self.conn.execute("""INSERT INTO purchase_orders
+            (po_number,po_line,supplier_id,material_id,quantity,unit_price,currency,order_date,status,
+             buyer,incoterm,source_file,source_row)
+            VALUES ('4500099001','2','SUP-0099','CMP-002',100,2,'EUR','2026-12-02','open',
+                    'Anna Weber','DAP','erp.csv',3)""")
+        self.conn.execute("""INSERT INTO extracted_documents
+            (source_file,doc_type,supplier_id,po_number,extracted_json,verbatim_quotes_json,confidence,updated_at)
+            VALUES ('oa.pdf','order_confirmation','SUP-0099','4500099001','{"incoterm":"EXW"}','[]',1,'2026-12-03')""")
+        prior = "| PO | Line | Date |\n| 4500099001 | 1 | 202-12-01 |\nTotal €12,700.00"
+        self.message("outbound", {}, prior)
+        self.conn.execute("UPDATE email_threads SET to_email='anna@acme.example'")
+        self.db.log_audit(None, "User", "autopilot_toggled", {
+            "enabled": True, "simulation_ends_at": (datetime.now(timezone.utc)+timedelta(hours=1)).isoformat(),
+        })
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        self.assertEqual(agent._build_itemized_po_schedule(self.db, case, None)["total_lines"], 2)
+        self.conn.execute("UPDATE purchase_orders SET order_date='202-12-02' WHERE po_line='2'")
+        self.assertIsNone(agent._pending_review(self.db, case))
+        self.conn.execute("UPDATE purchase_orders SET order_date='2026-12-02',unit_price=3 WHERE po_line='2'")
+        self.assertIsNone(agent._pending_review(self.db, case))
+        self.conn.execute("UPDATE purchase_orders SET unit_price=2 WHERE po_line='2'")
+        with self.assertRaisesRegex(ValueError, "Inline order"):
+            asyncio.run(agent.approve_and_send_case(self.db, self.mail, Mock(), self.cid, draft_body=prior))
+        self.mail.send_email.return_value = {"message_id": "<corrected@example.com>"}
+        asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+        args = self.mail.send_email.call_args.kwargs
+        self.assertEqual(args["to"], "anna@acme.example")
+        self.assertNotIn("202-12", args["body"])
+        rows = list(load_workbook(io.BytesIO(args["attachments"][0][1])).active.values)
+        self.assertEqual([r[2] for r in rows[1:-1]], ["CMP-001", "CMP-002"])
+        self.assertEqual(rows[-1][-1], 12700)
+        self.assertIsNone(agent._pending_review(self.db, case))
+        self.mail.send_email.assert_called_once()
+
+    def test_two_column_table_moves_to_excel_without_formula_execution(self):
+        cover, (_, data) = extract_tables("test", "Please review.\nPO | Item\n00007 | =1+1\n\nRegards")
+        self.assertNotIn("00007", cover)
+        sheet = load_workbook(io.BytesIO(data)).active
+        self.assertEqual(sheet["A2"].value, "00007")
+        self.assertEqual(sheet["B2"].data_type, "s")
+
+    def test_inspection_review_requires_named_reachable_owner_and_exact_lot(self):
+        self.cid = "aql_stock:5000413001"
+        self.conn.execute("""UPDATE cases SET case_id=?, po_number='4500099000',status='reply_received',
+                          draft_to='quality@example.org' WHERE case_id LIKE 'missing_oa:%'""", (self.cid,))
+        self.conn.execute("""INSERT INTO contacts(name,role,email) VALUES
+                          ('Morgan Green','Quality Manager','quality@example.org'),
+                          ('Casey Red','Logistics Planner','logistics@example.org')""")
+        self.message("inbound", {"sentiment": "pushback"}, "Physical containment is with the plant and Casey.")
+        self.conn.execute("UPDATE email_threads SET from_email='quality@example.org'")
+        path = "acme/receiving/PLT-1/inspection.pdf"
+        pdf = self.add_pdf(path, "inspection_report", "5000413001 4500099000 CMP-001 SUP-0099")
+        details = {"supplier_id": "SUP-0099", "material_id": "CMP-001", "po_number": "4500099000",
+                   "lot_size": 500, "aql_passed": False}
+        self.conn.execute("""INSERT INTO extracted_documents
+            (source_file,supplier_id,gr_number,doc_type,extracted_json,verbatim_quotes_json,updated_at)
+            VALUES (?,'SUP-0099','5000413001','inspection_report',?,'[]','2026-12-12')""",
+            (path, json.dumps(details)))
+        end = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.db.log_audit(None, "User", "autopilot_toggled", {"enabled": True, "simulation_ends_at": end.isoformat()})
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            self.db.log_audit(None, "User", "internal_inboxes_configured", {"emails": ["quality@example.org"]})
+            self.assertIsNone(agent._pending_review(self.db, case))
+            self.db.log_audit(None, "User", "internal_inboxes_configured",
+                              {"emails": ["quality@example.org", "logistics@example.org"]})
+            self.conn.execute("UPDATE goods_receipts SET qty_received=400")
+            self.assertIsNone(agent._pending_review(self.db, case))
+            self.conn.execute("UPDATE goods_receipts SET qty_received=500")
+            _, subject, body, _ = agent._pending_review(self.db, case)
+            with self.assertRaises(ValueError):
+                asyncio.run(agent.approve_and_send_case(self.db, self.mail, Mock(), self.cid, actor="Takt Autopilot",
+                                                        draft_subject=subject, draft_body=body, draft_to="other@example.org"))
+            self.mail.send_email.return_value = {"message_id": "<internal@example.org>"}
+            result = asyncio.run(agent.run_autonomous_chases(self.db, self.mail, Mock()))
+            self.assertFalse(result["errors"])
+            self.assertEqual(self.mail.send_email.call_args.kwargs["to"], "logistics@example.org")
+            self.assertEqual(self.mail.send_email.call_args.kwargs["attachments"], (("inspection.pdf", pdf),))
+            self.assertIsNone(agent._pending_review(self.db, case))
+            self.assertEqual(self.conn.execute("SELECT draft_to FROM cases WHERE case_id=?", (self.cid,)).fetchone()[0],
+                             "quality@example.org")
+
+    def test_authenticated_confirmation_and_exact_price_reversal(self):
+        self.seed_claim()
+        path = "suppliers/SUP-0099_Acme_New/order_confirmations/OA123_4500099001.pdf"
+        self.add_pdf(path, "order_confirmation", "PO 4500099001\n00010 CMP-001 1000 12.50 EUR 2026-12-12")
+        with patch.dict(os.environ, TAKT_DATA_DIR=str(self.portal)):
+            self.assertFalse(commercial_schedule(self.db, self.cid))
+            self.assertEqual(self.conn.execute("SELECT promised_date FROM purchase_orders").fetchone()[0], "2026-12-02")
+            self.conn.execute("UPDATE synced_files SET sha256='wrong' WHERE path=?", (path,))
+            self.assertEqual(len(commercial_schedule(self.db, self.cid)), 1)
+        self.conn.execute("""UPDATE contract_terms SET annex_prices_json=?,price_requires_written_agreement=1""",
+                          (json.dumps([{"material_id": "CMP-001", "unit_price": 10, "currency": "EUR"}]),))
+        self.conn.execute("""INSERT INTO purchase_orders
+            (po_number,po_line,supplier_id,material_id,quantity,unit_price,currency,status,source_file,source_row)
+            VALUES ('4500099001','51','SUP-0099','CMP-001',-1000,12.51,'EUR','cancelled','test.csv',3)""")
+        self.assertEqual(len(commercial_schedule(self.db, "price_drift:SUP-0099")), 1)
+        self.conn.execute("UPDATE purchase_orders SET unit_price=12.50 WHERE po_line='51'")
+        self.assertFalse(commercial_schedule(self.db, "price_drift:SUP-0099"))
+        self.assertFalse(commercial_schedule(self.db, self.cid))
+
+    def test_disputed_reference_requires_matching_receipt_and_respects_no_resend(self):
+        self.seed_claim()
+        self.conn.execute("UPDATE cases SET status='reply_received',draft_to='hans@acmenew.example' WHERE case_id=?",
+                          (self.cid,))
+        case = self.conn.execute("SELECT * FROM cases WHERE case_id=?", (self.cid,)).fetchone()
+        self.message("outbound", {}, "PO 4500099002 Line 1, PO 4500099001 Line 1 Promised 2026-12-02 Delivered 2026-12-10")
+        self.conn.execute("UPDATE email_threads SET to_email='hans@acmenew.example' WHERE direction='outbound'")
+        self.message("inbound", {"do_not_resend": True}, "Please clarify 4500099002 versus 4500099001. Do not resend.")
+        self.assertNotIn("Correction", commercial_question(self.db, case)[0])
+        self.conn.execute("""UPDATE goods_receipts SET po_number='4500099001',qty_received=1000,gr_date='2026-12-10'""")
+        subject, body = commercial_question(self.db, case)
+        self.assertIn("Correction", subject)
+        self.assertIn("receipt 5000413001", body)
+        self.assertNotIn("ERP schedule", body)
+        self.message("inbound", {}, "Do not contact us again.")
+        self.assertIsNone(commercial_question(self.db, case))
+
+    def test_claim_tampering_and_stale_routing_stop_before_smtp(self):
+        self.seed_claim()
+        cid = self.cid
+        llm = fixtures._FakeGeminiClient({"body":"Invented PO 4500000000", "subject":"Claim"})
+        draft = asyncio.run(agent.generate_case_draft(self.db, llm, cid))
+        body = draft["draft_body"]
+        self.assertNotIn("4500000000", body)
+        self.assertIn("EUR 500.00", body)
+        for edit in ({"draft_to":"other@supplier.example"}, {"draft_body":body.replace("500.00","800.00")},
+                     {"draft_body":body.replace("4500099001","4500099002")}, {"draft_subject":"PO 123"}):
+            with self.assertRaises(ValueError):
+                asyncio.run(agent.approve_and_send_case(self.db, self.mail, llm, cid, **edit))
+        self.conn.execute("UPDATE purchase_orders SET quantity=900")
+        with self.assertRaises(ValueError):
+            asyncio.run(agent.approve_and_send_case(self.db, self.mail, llm, cid))
+        self.mail.send_email.assert_not_called()
+
+    def test_sync_cannot_close_contract_and_stale_brief_is_rejected(self):
+        cid = "contract_cliff:SUP-0099"
+        self.conn.execute("UPDATE cases SET case_id=?, case_type='commercial_leakage',status='agent_sent'", (cid,))
+        run_detectors(self.db)
+        self.assertEqual(self.conn.execute("SELECT status FROM cases WHERE case_id=?", (cid,)).fetchone()[0], "agent_sent")
+        self.conn.execute("UPDATE cases SET status='resolved' WHERE case_id=?", (cid,))
+        self.db.log_audit(cid, "Takt Sync", "resolved_by_erp_sync")
+        run_detectors(self.db)
+        self.assertEqual(self.conn.execute("SELECT status FROM cases WHERE case_id=?", (cid,)).fetchone()[0], "awaiting_approval")
+        llm = Mock(generate_json=AsyncMock(return_value=({"top_decisions":[{"case_id":cid}]}, "fake")))
+        with patch.object(brief_agent, "DEFAULT_BRIEF_CACHE_PATH", self.root/"brief.json"):
+            asyncio.run(brief_agent.generate_executive_brief(self.db, llm))
+            self.conn.execute("UPDATE cases SET status='resolved'")
+            self.assertEqual(brief_agent.read_cached_brief(self.db), (None, False))
+            brief = asyncio.run(brief_agent.generate_executive_brief(self.db, llm))
+            self.assertEqual(brief["top_decisions"], [])
+            self.assertEqual(brief["metrics"]["spend_at_risk_eur"], 0)
+        self.assertEqual(asyncio.run(dashboard(self.db))["agent_performance"]["coverage_pct"], 0)
+
+    def test_audit_redacts_http_query_strings_on_insert_and_reopen(self):
+        details = {"errors":["429 https://example.org/generate?key=sample&x=y"]}
+        self.db.log_audit(None, "extractor", "test", details)
+        self.conn.execute("INSERT INTO audit_log(actor,action,details_json,timestamp) VALUES ('old','test',?,'2026')",
+                          (json.dumps(details),))
+        self.conn.commit()
+        reopened = TaktDB(self.db.db_path)
+        self.addCleanup(reopened.close)
+        for row in reopened.conn.execute("SELECT details_json FROM audit_log WHERE action='test'"):
+            self.assertEqual(json.loads(row[0])["errors"], ["429 https://example.org/generate"])

@@ -81,7 +81,7 @@ def _extract_body(msg: email.message.Message) -> str:
             if ctype not in ("text/plain", "text/html"):
                 continue
             payload = part.get_payload(decode=True)
-            if payload is None:
+            if not isinstance(payload, bytes):
                 continue
             decoded = _decode_bytes(payload, part.get_content_charset())
             if ctype == "text/plain":
@@ -95,7 +95,7 @@ def _extract_body(msg: email.message.Message) -> str:
         return ""
 
     payload = msg.get_payload(decode=True)
-    if payload is None:
+    if not isinstance(payload, bytes):
         return ""
     decoded = _decode_bytes(payload, msg.get_content_charset())
     if msg.get_content_type() == "text/html":
@@ -139,10 +139,10 @@ class MailClient:
         self.sender_name = (
             sender_name if sender_name is not None else os.getenv("MAIL_SENDER_NAME", "")
         ).strip()
-        self.smtp_host = smtp_host or os.getenv("SMTP_HOST", "smtp.gmail.com")
-        self.smtp_port = int(smtp_port or os.getenv("SMTP_PORT", "465"))
-        self.imap_host = imap_host or os.getenv("IMAP_HOST", "imap.gmail.com")
-        self.imap_port = int(imap_port or os.getenv("IMAP_PORT", "993"))
+        self.smtp_host = smtp_host or os.getenv("SMTP_HOST") or "smtp.gmail.com"
+        self.smtp_port = smtp_port or int(os.getenv("SMTP_PORT", "465"))
+        self.imap_host = imap_host or os.getenv("IMAP_HOST") or "imap.gmail.com"
+        self.imap_port = imap_port or int(os.getenv("IMAP_PORT", "993"))
 
     def _require_credentials(self) -> None:
         if not self.address:
@@ -185,8 +185,9 @@ class MailClient:
         body: str,
         in_reply_to: str | None = None,
         references: str | None = None,
+        attachments: tuple[tuple[str, bytes], ...] = (),
     ) -> dict[str, str]:
-        """Send a plain-text email over SMTP_SSL with proper threading headers."""
+        """Send a threaded message with generated documents supplied as bytes."""
         self._require_credentials()
         domain = self.address.split("@", 1)[1] if "@" in self.address else "localhost"
         msg_id = make_msgid(domain=domain)
@@ -205,6 +206,15 @@ class MailClient:
         elif in_reply_to:
             msg["References"] = in_reply_to
         msg.set_content(body)
+        types = {
+            ".pdf": (b"%PDF-", "pdf"),
+            ".xlsx": (b"PK\x03\x04", "vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        }
+        for filename, content in attachments:
+            kind = types.get(Path(filename).suffix)
+            if not kind or not re.fullmatch(r"[\w.-]+", filename) or not content.startswith(kind[0]):
+                raise ValueError("Expected a generated PDF or Excel attachment.")
+            msg.add_attachment(content, maintype="application", subtype=kind[1], filename=filename)
 
         context = ssl.create_default_context()
         with self._smtp_session(context) as smtp:
@@ -268,7 +278,7 @@ class MailClient:
     def _filter_unseen_uids(imap: imaplib.IMAP4_SSL, uids: list[bytes], skip_keys: set[str]) -> list[bytes]:
         """Batch-fetch Message-ID headers only and drop UIDs already known."""
         status, hdr_data = imap.uid(
-            "fetch", b",".join(uids), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
+            "fetch", b",".join(uids).decode("ascii"), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
         )
         if status != "OK" or not hdr_data:
             return uids
@@ -317,7 +327,7 @@ class MailClient:
                 if s_status != "OK":
                     continue
 
-                status, data = imap.uid("search", None, criteria)
+                status, data = imap.uid("search", criteria)
                 if status != "OK" or not data or not data[0]:
                     continue
 

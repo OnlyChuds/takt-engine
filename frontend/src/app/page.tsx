@@ -63,6 +63,7 @@ export default function TaktCommandCenter() {
   const [briefLoading, setBriefLoading] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [autopilotEnabled, setAutopilotEnabledState] = useState<boolean>(true);
+  const [simulationEnd, setSimulationEnd] = useState<string | null>(null);
 
   const [sseConnected, setSseConnected] = useState<boolean>(false);
   const [recentEvents, setRecentEvents] = useState<SseEvent[]>([]);
@@ -109,6 +110,7 @@ export default function TaktCommandCenter() {
       setWorkspace(wsRes);
       if (autoRes !== null) {
         setAutopilotEnabledState(autoRes.enabled);
+        setSimulationEnd(autoRes.simulation_ends_at ?? null);
       }
 
       setSelectedCaseId((prev) => {
@@ -233,9 +235,11 @@ export default function TaktCommandCenter() {
         if (
           [
             "sync_completed",
+            "evidence_reviewed",
             "email_sent",
             "email_reply_received",
             "policy_updated",
+            "autopilot_toggled",
             "case_status_changed",
             "case_draft_generated",
           ].includes(evt.type)
@@ -244,6 +248,9 @@ export default function TaktCommandCenter() {
             briefAttemptedRef.current = false;
           }
           const evtCid = evt.payload?.case_id;
+          if (evt.type === "evidence_reviewed" || evt.type === "autopilot_toggled") {
+            pendingDetailCid = selectedCaseIdRef.current;
+          }
           if (
             typeof evtCid === "string" &&
             evtCid === selectedCaseIdRef.current
@@ -416,11 +423,16 @@ export default function TaktCommandCenter() {
 
               <div className="apple-card px-5 py-4">
                 <div className="font-display text-[12px] font-medium text-[#6E6E73]">
-                  Recoverable
+                  Est. claims
                 </div>
                 <div className="mt-1 font-mono text-[24px] font-semibold tracking-[-0.025em] tabular-nums text-[#1D8348]">
                   {formatEur(dashboard?.recoverable_eur)}
                 </div>
+                {dashboard?.agent_performance?.settlements_pending_review != null && (
+                  <div className="mt-1 text-[11px] text-[#6E6E73]">
+                    Finance review: {dashboard.agent_performance.settlements_pending_review}
+                  </div>
+                )}
               </div>
 
               <div className="apple-card px-5 py-4">
@@ -446,10 +458,11 @@ export default function TaktCommandCenter() {
                   {dashboard?.active_threads ?? "—"}
                 </div>
                 {dashboard?.agent_performance && (
-                  <div className="mt-1 truncate text-[11px] font-medium text-[#6E6E73] tabular-nums">
-                    {dashboard.agent_performance.resolved_cases} resolved ·{" "}
-                    {dashboard.agent_performance.commitments_secured} commitments ·{" "}
-                    {dashboard.total_thread_messages} msgs
+                  <div className="mt-1 text-[11px] font-medium text-[#6E6E73] tabular-nums">
+                    {dashboard.agent_performance.documented_closures ?? "—"}/{dashboard.agent_performance.resolved_cases} closures documented
+                    {dashboard.agent_performance.commitment_flags != null && (
+                      <div>{dashboard.agent_performance.commitments_secured} supplier quotes · {dashboard.agent_performance.commitment_flags} flagged cases</div>
+                    )}
                   </div>
                 )}
               </div>
@@ -500,6 +513,7 @@ export default function TaktCommandCenter() {
         {activeTab === "agents" && (
           <div className="h-full overflow-y-auto">
             <AgentTopologyView
+              simulationEnd={simulationEnd}
               dashboard={dashboard}
               cases={cases}
               policies={policies}

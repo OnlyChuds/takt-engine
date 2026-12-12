@@ -6,6 +6,7 @@ import type {
   PolicyItem,
   SearchHit,
   SseEvent,
+  WorkbookSheet,
   WorkspaceConfig,
 } from "./types";
 
@@ -38,6 +39,14 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function rawFileUrl(filePath: string): string {
   return `${API_BASE}/api/files/raw?path=${encodeURIComponent(filePath)}`;
+}
+
+export function caseDocumentUrl(id: number, inline = false): string {
+  return `${API_BASE}/api/case-documents/${id}${inline ? "?inline=true" : ""}`;
+}
+
+export function fetchWorkbook(id: number, signal: AbortSignal) {
+  return apiFetch<WorkbookSheet[]>(`/api/case-documents/${id}/sheets`, { signal });
 }
 
 export function fetchDashboard(): Promise<DashboardData> {
@@ -110,6 +119,7 @@ export function updateCaseStatus(
 export function fetchAutopilotStatus(): Promise<{
   enabled: boolean;
   running: boolean;
+  simulation_ends_at?: string | null;
 }> {
   return apiFetch("/api/agents/autopilot");
 }

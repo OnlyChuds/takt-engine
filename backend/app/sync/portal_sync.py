@@ -811,7 +811,7 @@ def _reload_canonical_tables(
             for row in _read_csv_rows(abs_path):
                 nr = _build_norm_row(row)
                 name = _pick_str(nr, ("name", "full_name"))
-                role = _pick_str(nr, ("role", "title"))
+                role = _pick_str(nr, ("role", "title")) or ""
                 if not name or not role:
                     continue
                 db.conn.execute(

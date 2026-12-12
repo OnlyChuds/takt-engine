@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import io
 import json
 import logging
 import mimetypes
 import os
 import sqlite3
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
+from zipfile import BadZipFile
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from openpyxl import load_workbook
 from pydantic import BaseModel, Field
 
+from backend.app.agents.progress import closure_record
 from backend.app.comms.mail_client import MailClient
 from backend.app.detect.detector import run_detectors
 from backend.app.extract.doc_extractor import extract_priority_documents
@@ -164,6 +168,12 @@ def _get_case_detail(db: TaktDB, case_id: str) -> dict[str, Any]:
 
     return {
         **case_dict,
+        **_import_action_agent().automation_summary(db, row),
+        "closure_record": closure_record(db, case_id) if row["status"] == "resolved" else None,
+        "documents": [dict(row) for row in db.conn.execute(
+            """SELECT id,thread_id,kind,filename,created_at FROM case_documents
+               WHERE case_id=? ORDER BY id DESC""", (case_id,),
+        )],
         "threads": threads,
         "audit_log": audit_log,
         "policy": dict(policy_row) if policy_row else None,
@@ -241,6 +251,7 @@ class AutopilotRequest(BaseModel):
 
 class AutopilotToggleRequest(BaseModel):
     enabled: bool
+    simulation_ends_at: datetime | None = None
 
 
 class SyncRequest(BaseModel):
@@ -284,7 +295,8 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
 
     case_rows = [dict(r) for r in db.conn.execute("SELECT * FROM cases").fetchall()]
     total_cases = len(case_rows)
-    at_risk_parts = sum(1 for c in case_rows if c.get("case_type") == "line_stop_risk")
+    active = [c for c in case_rows if c["status"] not in ("resolved", "dismissed")]
+    at_risk_parts = len({c["material_id"] for c in active if c["case_type"] == "line_stop_risk" and c["material_id"]})
 
     active_threads = sum(
         1 for c in case_rows if c.get("status") in ("agent_sent", "reply_received")
@@ -294,23 +306,23 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
     recoverable_eur = round(
         sum(
             float(c.get("impact_eur") or 0.0)
-            for c in case_rows
-            if str(c.get("case_id") or "").startswith(("price_drift:", "ld_claim:", "scan_mismatch:", "aql_stock:"))
+            for c in active
+            if c["case_id"].startswith(("price_drift:", "ld_claim:"))
         ),
         2,
     )
     spend_at_risk_eur = round(
         sum(
             float(c.get("impact_eur") or 0.0)
-            for c in case_rows
-            if str(c.get("case_id") or "").startswith(("contract_cliff:", "governance_block:", "amendment_trap:"))
+            for c in active
+            if c["case_id"].startswith(("contract_cliff:", "governance_block:"))
         ),
         2,
     )
     line_stop_exposure_eur = round(
         sum(
             float(c.get("impact_eur") or 0.0)
-            for c in case_rows
+            for c in active
             if c.get("case_type") == "line_stop_risk"
         ),
         2,
@@ -329,7 +341,7 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         by_severity[sev] = by_severity.get(sev, 0) + 1
         by_status[st] = by_status.get(st, 0) + 1
 
-        if ctype == "line_stop_risk" and c.get("material_id"):
+        if st not in ("resolved", "dismissed") and ctype == "line_stop_risk" and c.get("material_id"):
             mat = str(c["material_id"])
             cov_true = c.get("days_of_cover_true")
             prev = line_stop_by_mat.get(mat)
@@ -354,7 +366,7 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
     extracted_docs_count = int(db.conn.execute("SELECT COUNT(*) FROM extracted_documents").fetchone()[0])
     contract_terms_count = int(db.conn.execute("SELECT COUNT(*) FROM contract_terms").fetchone()[0])
     doc_chunks_count = int(db.conn.execute("SELECT COUNT(*) FROM doc_chunks").fetchone()[0])
-    last_sync_tables = last_sync_details.get("tables") if isinstance(last_sync_details.get("tables"), dict) else {}
+    last_sync_tables = last_sync_details["tables"] if isinstance(last_sync_details.get("tables"), dict) else {}
     erp_rows_count = sum(
         int(v) for v in last_sync_tables.values() if isinstance(v, (int, float))
     )
@@ -448,31 +460,46 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         sum(float(c.get("impact_eur") or 0.0) for c in case_rows if c.get("status") == "resolved"),
         2,
     )
-    contacted_cases = sum(
-        1
-        for c in case_rows
-        if c.get("status") in ("agent_sent", "reply_received", "resolved", "approved", "emailed", "awaiting_reply")
-    )
+    contacted_cases = db.conn.execute(
+        """SELECT COUNT(DISTINCT t.case_id) FROM email_threads t JOIN cases USING(case_id)
+           WHERE t.direction='outbound'"""
+    ).fetchone()[0]
     inbound_rows = db.conn.execute(
-        "SELECT parsed_update_json FROM email_threads WHERE direction = 'inbound'"
+        """SELECT t.case_id,t.body,t.parsed_update_json,s.supplier_id FROM email_threads t
+           LEFT JOIN cases c ON c.case_id=t.case_id LEFT JOIN suppliers s
+           ON s.supplier_id=c.supplier_id AND lower(s.contact_email)=lower(t.from_email)
+           WHERE t.direction='inbound'"""
     ).fetchall()
-    commitments_secured = sum(
-        1
-        for r in inbound_rows
-        if bool((_loads_json(r["parsed_update_json"], {}) or {}).get("commitment_made"))
-    )
+    commitment_flags = len({
+        r["case_id"] for r in inbound_rows
+        if (_loads_json(r["parsed_update_json"], {}) or {}).get("commitment_made") is True
+    })
+    quoted = set()
+    for r in inbound_rows:
+        data = _loads_json(r["parsed_update_json"], {}) or {}
+        quote = data.get("commitment_quote")
+        if (r["supplier_id"] and data.get("commitment_made") is True and isinstance(quote, str)
+                and quote.strip() and quote in (r["body"] or "")):
+            quoted.add(r["case_id"])
     outbound_sent = int(
         db.conn.execute("SELECT COUNT(*) FROM email_threads WHERE direction = 'outbound'").fetchone()[0]
     )
     po_schedules_updated = int(
         db.conn.execute(
-            "SELECT COUNT(*) FROM purchase_orders WHERE note LIKE '%Reply confirmed%' OR note LIKE '%Supplier reported delivered%'"
+            "SELECT COUNT(*) FROM purchase_orders WHERE note LIKE '%Reply confirmed%'"
         ).fetchone()[0]
     )
     agent_performance = {
         "resolved_cases": resolved_cases,
         "resolved_value_eur": resolved_value_eur,
-        "commitments_secured": commitments_secured,
+        "documented_closures": sum(bool(closure_record(db, c["case_id"])) for c in case_rows
+                                   if c["status"] == "resolved"),
+        "commitment_flags": commitment_flags,
+        "commitments_secured": len(quoted),
+        "settlements_pending_review": db.conn.execute(
+            """SELECT count(DISTINCT d.case_id) FROM case_documents d JOIN cases c USING(case_id)
+               WHERE d.kind='settlement' AND c.status NOT IN ('resolved','dismissed')"""
+        ).fetchone()[0],
         "po_schedules_updated": po_schedules_updated,
         "outbound_sent": outbound_sent,
         "inbound_replies": len(inbound_rows),
@@ -496,6 +523,70 @@ async def dashboard(db: TaktDB = Depends(get_db)) -> dict[str, Any]:
         "last_sync": last_sync,
         "stock_summary": stock_summary,
     }
+
+
+@router.get("/case-documents")
+async def sent_documents(db: TaktDB = Depends(get_db)) -> list[dict[str, Any]]:
+    """List actual outbound attachments, including repeated files sent to different recipients."""
+    return [dict(row) for row in db.conn.execute(
+        """SELECT d.id,d.thread_id,d.filename,d.kind,d.created_at,d.case_id,
+                  e.to_email,e.subject,e.timestamp AS sent_at,c.title AS case_title,
+                  COALESCE((SELECT name FROM contacts WHERE lower(email)=lower(e.to_email) LIMIT 1),
+                           (SELECT contact_name FROM suppliers WHERE supplier_id=c.supplier_id
+                            AND lower(contact_email)=lower(e.to_email))) AS recipient
+           FROM case_documents d JOIN email_threads e ON e.id=d.thread_id AND e.case_id=d.case_id
+           JOIN cases c ON c.case_id=d.case_id
+           WHERE d.kind='sent' AND e.direction='outbound'
+           ORDER BY e.id DESC,d.id ASC"""
+    )]
+
+
+def _workbook_preview(content: bytes) -> list[dict[str, Any]]:
+    """Display the archived values, never recompute a schedule from current ERP data."""
+    book = load_workbook(io.BytesIO(content), read_only=True, data_only=True, keep_links=False)
+    try:
+        sheets = []
+        for sheet in book.worksheets:
+            rows = []
+            for row in sheet.iter_rows(max_row=min(sheet.max_row, 1000), max_col=min(sheet.max_column, 50)):
+                values = []
+                for cell in row:
+                    value = cell.value
+                    if isinstance(value, datetime):
+                        value = value.date().isoformat()
+                    elif isinstance(value, (float, int)) and cell.number_format == "#,##0.00":
+                        value = f"{value:,.2f}"
+                    values.append("" if value is None else str(value))
+                rows.append(values)
+            sheets.append({"name": sheet.title, "rows": rows,
+                           "truncated": sheet.max_row > 1000 or sheet.max_column > 50})
+        return sheets
+    finally:
+        book.close()
+
+
+@router.get("/case-documents/{document_id}/sheets")
+async def case_document_sheets(document_id: int, db: TaktDB = Depends(get_db)) -> list[dict[str, Any]]:
+    row = db.conn.execute(
+        "SELECT content FROM case_documents WHERE id=? AND lower(filename) LIKE '%.xlsx'", (document_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Workbook not found")
+    try:
+        return await asyncio.to_thread(_workbook_preview, row["content"])
+    except (BadZipFile, KeyError, ValueError, OSError) as exc:
+        raise HTTPException(422, "Unable to preview this workbook") from exc
+
+
+@router.get("/case-documents/{document_id}")
+async def case_document(document_id: int, db: TaktDB = Depends(get_db), inline: bool = False) -> Response:
+    row = db.conn.execute("SELECT filename,content FROM case_documents WHERE id=?", (document_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Document not found")
+    name = row["filename"]
+    disposition = "inline" if inline and name.lower().endswith(".pdf") else "attachment"
+    return Response(content=row["content"], media_type=MEDIA_TYPE_MAP[Path(name).suffix],
+                    headers={"Content-Disposition": f'{disposition}; filename="{name}"', "Cache-Control": "private, no-store"})
 
 
 @router.get("/cases")
@@ -547,7 +638,14 @@ async def list_cases(
             c.case_id ASC
     """
     rows = db.conn.execute(sql, params).fetchall()
-    return [_serialize_case(r) for r in rows]
+    agent = _import_action_agent()
+    result = []
+    for row in rows:
+        result.append({
+            **_serialize_case(row),
+            **agent.automation_summary(db, row),
+        })
+    return result
 
 
 @router.post("/cases/{case_id:path}/draft")
@@ -632,6 +730,8 @@ async def update_case_status(
     new_status = payload.status.strip()
     if not new_status:
         raise HTTPException(status_code=400, detail="Status must not be empty")
+    if new_status == "resolved" and not (payload.note or "").strip():
+        raise HTTPException(status_code=400, detail="Add the evidence or decision supporting closure.")
 
     now = utc_now_iso()
     async with db_lock:
@@ -683,7 +783,11 @@ async def get_autopilot_status(
             "off",
         )
         request.app.state.autopilot_enabled = enabled
-    return {"enabled": bool(enabled), "running": db_lock.locked()}
+    allowed, end = request.app.state.db.autopilot_settings()
+    return {
+        "enabled": bool(enabled and allowed), "running": db_lock.locked(),
+        "simulation_ends_at": end.isoformat() if end else None,
+    }
 
 
 @router.post("/agents/autopilot")
@@ -692,13 +796,25 @@ async def set_autopilot_status(
     payload: AutopilotToggleRequest,
     db_lock: asyncio.Lock = Depends(get_autopilot_lock),
 ) -> dict[str, Any]:
+    db = request.app.state.db
+    _, end = db.autopilot_settings()
+    settings: dict[str, Any] = {"enabled": bool(payload.enabled)}
+    now = datetime.now(timezone.utc)
+    if payload.simulation_ends_at is not None:
+        requested = payload.simulation_ends_at
+        if requested.tzinfo is None or not now < requested <= now + timedelta(hours=6):
+            raise HTTPException(422, "Set a timezone-aware simulation cutoff within the next six hours.")
+        end = min(end, requested) if end and end > now else requested
+    if end and end > now:
+        settings["simulation_ends_at"] = end.isoformat()
     request.app.state.autopilot_enabled = bool(payload.enabled)
+    db.log_audit(None, "User", "autopilot_toggled", settings)
     if payload.enabled:
         wake_event: asyncio.Event | None = getattr(request.app.state, "autopilot_wake", None)
         if wake_event is not None and not db_lock.locked():
             wake_event.set()
     event_bus.publish("autopilot_toggled", {"enabled": bool(payload.enabled)})
-    return {"enabled": bool(payload.enabled), "running": db_lock.locked()}
+    return {**settings, "running": db_lock.locked()}
 
 
 @router.post("/agents/run-autopilot")
@@ -876,8 +992,8 @@ async def patch_policy(
         if payload.autonomy_mode is not None
         else old["autonomy_mode"]
     )
-    if not new_mode:
-        raise HTTPException(status_code=400, detail="autonomy_mode must not be empty")
+    if new_mode not in ("human_approve", "auto_act"):
+        raise HTTPException(status_code=400, detail="Unknown autonomy mode")
 
     new_thresh = (
         float(payload.threshold_eur)

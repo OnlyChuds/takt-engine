@@ -15,6 +15,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.agents.action_agent import poll_and_process_replies, run_autonomous_chases
+from backend.app.agents.progress import refresh_next_actions
+from backend.app.agents.reviews import review_due_cases
 from backend.app.api.routes import get_data_dir, router
 from backend.app.comms.mail_client import MailClient, load_env
 from backend.app.detect.detector import run_detectors
@@ -25,6 +27,20 @@ from backend.app.store.events import event_bus
 from backend.app.sync.portal_sync import sync_from_portal
 
 logger = logging.getLogger(__name__)
+
+
+async def _local_review_loop(app: FastAPI) -> None:
+    """Keep checking ERP evidence independently of IMAP, model and SMTP availability."""
+    while True:
+        try:
+            if app.state.autopilot_enabled:
+                async with app.state.db_lock:
+                    count = review_due_cases(app.state.db)
+                if count:
+                    event_bus.publish("evidence_reviewed", {"cases": count})
+        except Exception:
+            logger.exception("Local evidence review failed")
+        await asyncio.sleep(15)
 
 
 async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> None:
@@ -86,7 +102,7 @@ async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> N
                 gemini = GeminiClient()
                 autopilot_lock: asyncio.Lock = app.state.autopilot_lock
                 async with autopilot_lock:
-                    db: TaktDB | None = getattr(app.state, "db", None)
+                    db = getattr(app.state, "db", None)
                     if db is not None:
                         poll_res = await poll_and_process_replies(
                             db,
@@ -104,6 +120,9 @@ async def _background_autopilot_loop(app: FastAPI, interval_seconds: float) -> N
                             )
                         now_mono = time.monotonic()
                         autopilot_enabled = bool(getattr(app.state, "autopilot_enabled", True))
+                        if autopilot_enabled and db.autopilot_paused():
+                            app.state.autopilot_enabled = autopilot_enabled = False
+                            event_bus.publish("autopilot_toggled", {"enabled": False})
                         if autopilot_enabled and now_mono >= smtp_cooldown_until:
                             auto_res = await run_autonomous_chases(
                                 db,
@@ -152,6 +171,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if existing is not None:
             existing.close()
         app.state.db = TaktDB(db_path)
+    refresh_next_actions(app.state.db)
     if getattr(app.state, "db_lock", None) is None:
         app.state.db_lock = asyncio.Lock()
     if getattr(app.state, "autopilot_lock", None) is None:
@@ -159,7 +179,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if getattr(app.state, "autopilot_wake", None) is None:
         app.state.autopilot_wake = asyncio.Event()
     if getattr(app.state, "autopilot_enabled", None) is None:
-        app.state.autopilot_enabled = os.getenv("AUTOPILOT_CONTINUOUS", "1").strip().lower() not in (
+        app.state.autopilot_enabled = not app.state.db.autopilot_paused() and os.getenv("AUTOPILOT_CONTINUOUS", "1").strip().lower() not in (
             "0",
             "false",
             "no",
@@ -174,10 +194,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     poller_task: asyncio.Task[None] | None = None
     if poll_interval > 0:
         poller_task = asyncio.create_task(_background_autopilot_loop(app, poll_interval))
+    reviews = asyncio.create_task(_local_review_loop(app))
 
     try:
         yield
     finally:
+        reviews.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reviews
         if poller_task is not None:
             poller_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
