@@ -1366,7 +1366,7 @@ export function AgentTopologyView({
                 </div>
                 {simulationEnd && (
                   <p className="text-xs text-[#5856D6]">
-                    Checks within 10 minutes · Simulation cutoff: {berlinTime(simulationEnd)}
+                    Checks within 10 minutes
                   </p>
                 )}
                 {stats.eligibleAutoCases.length === 0 ? (
