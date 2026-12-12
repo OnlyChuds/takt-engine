@@ -1269,6 +1269,260 @@ class TestUnseenSyncAndResilience(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_poll_deduplicates_identical_message_id_within_same_batch(self) -> None:
+        class _DupBatchMail:
+            address = "desk@acme.example"
+
+            def fetch_messages(self, from_filter: str | None = None, limit: int = 100, skip_message_ids: set[str] | None = None) -> list[dict[str, str]]:
+                msg = {
+                    "uid": "10",
+                    "message_id": "<dup-ses-id@mail.example>",
+                    "in_reply_to": "",
+                    "references": "",
+                    "from_raw": "Hans <hans@acmenew.example>",
+                    "from_email": "hans@acmenew.example",
+                    "subject": "Re: Status [Ref: missing_oa:SUP-0099:4500099001]",
+                    "date": "Sat, 12 Dec 2026 16:00:00 +0100",
+                    "body": "Confirmed ETA 2026-12-19.",
+                }
+                return [msg, dict(msg, uid="11")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                run_detectors(db)
+                fake_gemini = _FakeGeminiClient(
+                    payload={
+                        "summary_en": "Confirmed Dec 19.",
+                        "sentiment": "cooperative",
+                        "commitment_made": True,
+                        "po_updates": [{"po_number": "4500099001", "material_id": "CMP-001", "confirmed_date": "2026-12-19", "delivery_status": "confirmed"}],
+                        "next_recommended_action": "Monitor",
+                        "resolves_case": False,
+                    }
+                )
+                res = asyncio.run(poll_and_process_replies(db, _DupBatchMail(), fake_gemini, data_dir=portal_dir))
+                self.assertEqual(res["processed"], 1)
+                cnt = db.conn.execute("SELECT COUNT(*) FROM email_threads WHERE message_id = '<dup-ses-id@mail.example>'").fetchone()[0]
+                self.assertEqual(cnt, 1)
+            finally:
+                db.close()
+
+    def test_ld_claim_excludes_cancelled_reversal_lines_and_matches_schedule(self) -> None:
+        from backend.app.agents.action_agent import _build_itemized_po_schedule
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099010,1,SUP-0099,CMP-001,PLT-1,1000,10.00,EUR,2026-08-01,2026-08-10,2026-08-10,2026-08-17,delivered,Anna Weber,DAP,\n"
+                "4500099010,2,SUP-0099,CMP-001,PLT-1,2000,10.00,EUR,2026-08-01,2026-08-10,2026-08-10,2026-08-17,delivered,Anna Weber,DAP,\n"
+                "4500099010,52,SUP-0099,CMP-001,PLT-1,-2000,10.00,EUR,2026-08-01,2026-08-10,2026-08-10,,cancelled,Anna Weber,DAP,cancellation\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        """
+                        INSERT INTO contract_terms (
+                            supplier_id, contract_no, effective_date, incoterm, payment_terms,
+                            ld_rate_per_week, ld_cap, ld_claim_window_months, source_file
+                        ) VALUES ('SUP-0099', 'PC-0099', '2025-01-01', 'DAP', 'NET30', 0.01, 0.05, 12, 'contracts/c.pdf')
+                        """
+                    )
+                cases = run_detectors(db)
+                ld_case = next(c for c in cases if c["case_id"] == "ld_claim:SUP-0099")
+                self.assertAlmostEqual(ld_case["impact_eur"], 100.0, places=2)
+                ct_row = db.conn.execute("SELECT * FROM contract_terms WHERE supplier_id = 'SUP-0099'").fetchone()
+                c_row = db.conn.execute("SELECT * FROM cases WHERE case_id = 'ld_claim:SUP-0099'").fetchone()
+                sched = _build_itemized_po_schedule(db, c_row, ct_row)
+                self.assertEqual(sched["total_lines"], 1)
+                self.assertAlmostEqual(sched["total_native"], 100.0, places=2)
+            finally:
+                db.close()
+
+    def test_price_drift_itemized_schedule_scoped_to_notice_window(self) -> None:
+        from backend.app.agents.action_agent import _build_itemized_po_schedule
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099021,1,SUP-0099,CMP-001,PLT-1,100,11.00,EUR,2026-03-10,2026-04-01,2026-04-01,2026-04-01,delivered,Anna Weber,DAP,\n"
+                "4500099022,1,SUP-0099,CMP-001,PLT-1,5000,11.00,EUR,2026-10-01,2026-10-20,2026-10-20,2026-10-20,delivered,Anna Weber,DAP,\n",
+            )
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        """
+                        INSERT INTO contract_terms (
+                            supplier_id, contract_no, effective_date, incoterm, payment_terms,
+                            price_notice_days, price_fixed_calendar_year, price_requires_written_agreement,
+                            annex_prices_json, source_file
+                        ) VALUES ('SUP-0099', 'PC-0099', '2025-01-01', 'DAP', 'NET30', 60, 0, 0, ?, 'contracts/c.pdf')
+                        """,
+                        (json.dumps([{"material_id": "CMP-001", "unit_price": 10.0, "currency": "EUR"}]),),
+                    )
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, effective_date, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (
+                            'suppliers/SUP-0099_Acme_New/notices/Price_list_20260301.xlsx', 'notice', 'SUP-0099', '2026-03-01', ?, '[]', 1.0, '2026-12-12T10:00:00+01:00'
+                        )
+                        """,
+                        (
+                            json.dumps({
+                                "notice_kind": "price_list",
+                                "effective_date": "2026-03-01",
+                                "price_changes": [{"part_code": "CMP-001", "old_price": 10.0, "new_price": 11.0}],
+                            }),
+                        ),
+                    )
+                run_detectors(db)
+                ct_row = db.conn.execute("SELECT * FROM contract_terms WHERE supplier_id = 'SUP-0099'").fetchone()
+                c_row = db.conn.execute("SELECT * FROM cases WHERE case_id = 'price_drift:SUP-0099'").fetchone()
+                sched = _build_itemized_po_schedule(db, c_row, ct_row)
+                self.assertEqual(sched["schedule_scope"], "notice_window_breach")
+                self.assertEqual(sched["total_lines"], 1)
+                self.assertEqual(sched["items"][0]["po_number"], "4500099021")
+                self.assertAlmostEqual(sched["total_variance_native"], 100.0, places=2)
+            finally:
+                db.close()
+
+    def test_ecn_compliance_flags_unconfirmed_rev_supplier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "acme/erp/purchase_orders_erp.csv",
+                "po_number,po_line,supplier_id,material_id,plant,quantity,unit_price,currency,order_date,requested_date,promised_date,actual_delivery_date,status,buyer,incoterm,note\n"
+                "4500099031,1,SUP-0099,CMP-001,PLT-1,1000,12.50,EUR,2026-12-01,2026-12-20,2026-12-20,,open,Anna Weber,DAP,\n",
+            )
+            self.assertEqual(classify_file("acme/context/engineering_change_ECN-2026-118_119.pdf")[0], "ecn")
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, effective_date, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (
+                            'acme/context/engineering_change_ECN-2026-118_119.pdf', 'ecn', NULL, '2026-12-14', ?, ?, 1.0, '2026-12-12T10:00:00+01:00'
+                        )
+                        """,
+                        (
+                            json.dumps({
+                                "doc_type": "ecn",
+                                "effective_date": "2026-12-14",
+                                "changes": [{"ecn_id": "ECN-2026-118", "material_id": "CMP-001", "old_rev": "B", "new_rev": "C", "disposition": "New POs Rev C only", "reason": "Reinforced hub"}],
+                            }),
+                            json.dumps([{"locator": "Page 1", "quote": "Purchasing informs every supplier of the part and has the new revision confirmed in writing."}]),
+                        ),
+                    )
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, effective_date, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (
+                            'suppliers/SUP-0099_Acme_New/notices/Quotation_2027.pdf', 'notice', 'SUP-0099', '2027-01-01', ?, '[]', 1.0, '2026-12-12T12:00:00+01:00'
+                        )
+                        """,
+                        (json.dumps({"summary": "CMP-001 quoted to drawing rev. B"}),),
+                    )
+                cases = run_detectors(db)
+                ecn_case = next(c for c in cases if c["case_id"] == "ecn_compliance:ECN-2026-118:SUP-0099")
+                self.assertEqual(ecn_case["case_type"], "erp_governance")
+                self.assertEqual(ecn_case["severity"], "critical")
+                self.assertIn("Rev. B -> Rev. C", ecn_case["title"])
+            finally:
+                db.close()
+
+    def test_sourcing_award_computes_dual_source_tier_savings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            portal_dir = tmp_path / "portal"
+            self._seed_minimal_portal(portal_dir)
+            _write_csv(
+                portal_dir / "suppliers/SUP-0088_Alt_Works/profile.csv",
+                "supplier_id,name,category,country,city,currency,payment_terms,incoterm,status,qualification_status,contact_name,contact_email,preferred_language\n"
+                "SUP-0088,Alt Castings Ltd,Castings,DE,Hamburg,EUR,NET30,DAP,active,qualified,Rajesh,rajesh@alt.example,en\n",
+            )
+            _write_csv(
+                portal_dir / "suppliers/SUP-0088_Alt_Works/components.csv",
+                "supplier_id,component_id,description,share,unit_price,currency,lead_time_days,moq,is_primary\n"
+                "SUP-0088,CMP-001,Housing Cast,0.2,13.00,EUR,21,100,N\n",
+            )
+            self.assertEqual(classify_file("acme/context/memo_2027_volume_round.docx")[0], "sourcing_memo")
+            db = TaktDB(db_path=tmp_path / "takt.db")
+            try:
+                asyncio.run(sync_from_portal(db, data_dir=portal_dir, fetch_remote=False))
+                with db.conn:
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, effective_date, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (
+                            'acme/context/memo_2027_volume_round.docx', 'sourcing_memo', NULL, '2026-12-11', ?, ?, 1.0, '2026-12-12T10:00:00+01:00'
+                        )
+                        """,
+                        (
+                            json.dumps({
+                                "doc_type": "sourcing_memo",
+                                "min_share_pct": 20.0,
+                                "parts": [{
+                                    "material_id": "CMP-001",
+                                    "annual_volume": 100000,
+                                    "current_splits": [
+                                        {"supplier_name": "Acme New GmbH", "share_pct": 80.0},
+                                        {"supplier_name": "Alt Castings Ltd", "share_pct": 20.0},
+                                    ],
+                                }],
+                                "rules": ["No source below 20%."],
+                            }),
+                            json.dumps([{"locator": "Memo", "quote": "No source below 20%."}]),
+                        ),
+                    )
+                    db.conn.execute(
+                        """
+                        INSERT INTO extracted_documents (
+                            source_file, doc_type, supplier_id, effective_date, extracted_json, verbatim_quotes_json, confidence, updated_at
+                        ) VALUES (
+                            'suppliers/SUP-0088_Alt_Works/notices/Quotation_2027.pdf', 'notice', 'SUP-0088', '2027-01-01', ?, '[]', 1.0, '2026-12-12T12:00:00+01:00'
+                        )
+                        """,
+                        (
+                            json.dumps({
+                                "notice_kind": "price_list",
+                                "price_changes": [
+                                    {"part_code": "CMP-001", "new_price": 10.0, "currency": "EUR", "reason": "60% or more share"},
+                                ],
+                            }),
+                        ),
+                    )
+                cases = run_detectors(db)
+                award = next(c for c in cases if c["case_id"] == "sourcing_award:CMP-001")
+                self.assertEqual(award["case_type"], "commercial_leakage")
+                self.assertGreater(award["impact_eur"], 100000.0)
+                self.assertIn("Alt Castings Ltd", award["title"])
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

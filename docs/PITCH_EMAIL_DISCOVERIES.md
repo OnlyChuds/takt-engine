@@ -264,3 +264,26 @@ Across **Wave 1 (`2026-12-11 21:00–22:18 CET`)** and **Wave 2 (`2026-12-12 11:
 - **PE Industrial Roll-Ups & Competitive Software Benchmarks:**
   - PE Buyout & Integration: CohnReznick (`cohnreznick.com`), Axia Growth (`axiagrowth.com`), V7 Labs (`v7labs.com`), SourcingIQ (`sourcingiq.com`), Formation Search & Pemeco (`formationsearch.com`, `pemeco.com`).
   - Procurement & Quality Competitors: SAP / Ariba Business Network (`sap.com`, `ariba.com`), Coupa mid-market & DACH ERP integration reviews (`flowtaris.com`, `procurer.io`), Celonis (`celonis.com`), Lio Series A & enterprise positioning (`lio.ai`, `techcrunch.com`, `munich-startup.de`), and eQMS pricing benchmarks (`mastercontrol.com`, `capterra.com`, `g2.com`).
+
+
+---
+
+## 9. Wave 3 Campaigns, `17:00` Portal Sync & Negotiation Posture Lab (`2026-12-12 16:34–17:15 CET`)
+
+### A. Wave 3 Multi-Turn Outcomes (`8/8` Cases Replied Across 2 Rounds)
+1. **`SUP-0010` Hwaseong (`ld_claim:SUP-0010`):** Doubled goodwill credit a second time from **`$30,000` → `USD 60,000`** against 2027 invoices (`1%/wk`, `5%` cap), confirmed **H1 2027 `600,000` MCB reservation in writing**, and escalated surge capacity above `600k` to Operations/Management ahead of Dec 15 Amendment 3.
+2. **`SUP-0028` Karton Nowak (`ld_claim:SUP-0028`):** Caught 2 ERP reversal lines (`po_line 52`, `-128k`/`-158k`, `status='cancelled'`) + early delivery (`4500318822`), **accepted the restated `13`-line settlement (`€1,190.73` / `€1,187`)** for Finance credit-note issuance, and re-confirmed `8,000` physical sets on `PO 4500318976`.
+3. **`SUP-0019` Dongguan (`unordered_gr`, `price_drift`, `ld_claim`):** Disclosed Finance **is preparing an invoice for the `78,000` unordered `DG-CAP-040` caps** (`Dec 18` ERP clearing proposal); conceded § 5.2 Annex A pricing across all `55` disputed lines while proving **Acme placed `PO 4500319000` at `6.46 CNY`**; scheduled a **`Dec 16 16:00 CST` conference call** on top-3 LD lines (`56,509 CNY`).
+4. **`SUP-0029` ProRotor (`lead_time_shock:SUP-0029`):** Locked **`63d` standard lead time** for all new `CMP-ECP-004` (`PR-RA-2207`) POs received before `Dec 31`; expedited schedule due `Dec 16`.
+5. **`SUP-0018` Pune Diecast (`aql_stock:5000413585`):** Aligned `PO 4500319002` internal `awaiting_approval` status vs open `4500318955`/`65`; `Dec 14` deadline locked for PPAP transmittal ID, 8D, and Hamburg rework plan.
+6. **`SUP-0011` Boise Semi (`price_drift:SUP-0011`):** **Aligned on updating SAP vendor master & future POs from `DDP Hamburg` → `EXW Boise` (`§ 4.1`)**, while exposing an out-of-window date scope flaw in our draft schedule—subsequently fixed and verified (`$59,082.00` strictly across `28` lines).
+
+### B. Negotiation Posture Experiments (`6/6` Replied) & Portal Drops (`440` Files)
+Testing distinct strategic postures against the `memo_2027_volume_round.docx` rules (`≥20%` min share, total landed cost), `ECN-2026-118/119` (`effective 2026-12-14`), and `NEWS-2026-1212-05/06` revealed how Takt should pick negotiation strategies dynamically:
+
+| Posture Tested | Supplier | Concessions & Hidden Truths Unlocked | Strategic Takeaway |
+|---|---|---|---|
+| **Harsh Should-Cost + Displacement Threat** (`EXP2`) | `SUP-0019` Dongguan (`en + zh`) | **Withdrew `+6%` on `CMP-ECP-003`** (PPS plastic, not aluminium); **cut die-cast hikes `+6% → +4.5%`**; revealed **`Rev. C` already active since Aug 7**; quoted `87.06 CNY` (`60%–80%`) / `91.04 CNY` (`<60%`) on `CMP-ECP-007` & `6.33 CNY` (`80%`) on `CMP-ECP-003`. | **Best posture for uncontracted price hikes:** should-cost math + competing quote forces immediate rollbacks rather than weeks-long Finance stalls. |
+| **Firm Dual-Source Competitive Squeeze** (`EXP5`, `EXP1`) | `SUP-0010` Hwaseong (`en + ko`)<br>`SUP-0011` Boise (`en`) | Hwaseong unlocked **`80%+` discount tier (`$9.60` / `$5.29` vs `$9.80` / `$5.40`)** while holding `600k` H1 cap (`NEWS-2026-1212-06` capacity crunch). Boise revealed **`50%` tier (`$10.65` / `$5.95` EXW + `~6%` landed)** — proving `20%–30%` hedge role. | **Best posture for dual-source renewals:** reveals hidden volume-break tiers & real landed spreads. |
+| **Collaborative Give-to-Get** (`EXP3`, `EXP6`) | `SUP-0029` ProRotor (`en + zh`)<br>`SUP-0028` Karton Nowak (`pl`) | ProRotor revealed **missing `Rev. C` drawings (`$18k` insert + `4 wks`)** → **offered `50/50` `$9k` split** at `≥40%` share while citing **§ 6.2** across `201.5k` open Rev. B units. Karton Nowak cited **§ 6.2** demanding `Rev. B` artwork + written release before Dec 14 changeover. | **Best posture when suppliers hold CapEx / tooling / § 6.2 leverage:** secures cost-sharing without triggering transition freezes. |
+| **Growth Incentive + PP-07 Gate** (`EXP4` + `17:00` Drop) | `SUP-0018` Pune Diecast (`en`) | Quoted **`974.78 INR` (`~€10.72`) at `50%`** & **`995.52 INR` (`~€10.95`) at `40%`** (`Quotation_2027_volumes.pdf`), undercutting Dongguan's `87.06 CNY` (`~€11.32 + 4.5%`), gated by PP-07 (`43d/60d` retro window) + `GR 5000413585` containment. | **Uncovered `€123,988/yr` sourcing arbitrage** on `CMP-ECP-007` (and **`€123,901/yr`** on `CMP-ECP-003` + **`€60,940/yr`** on `CMP-ECP-001/002` = **`€308,829/yr`** total detected automatically by `sourcing_award:*`). |

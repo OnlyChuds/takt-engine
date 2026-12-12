@@ -10,7 +10,7 @@ import os
 import re
 import smtplib
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,54 @@ def _subtract_months_safe(ref: date, months: int) -> date:
     return date(year, month, min(ref.day, days_in_month))
 
 
+def _cancelled_reversal_counts(
+    db: TaktDB,
+    sid: str,
+) -> tuple[set[tuple[str, str]], dict[tuple[str, str, float], int]]:
+    rev_rows = db.conn.execute(
+        """
+        SELECT po_number, po_line, material_id, quantity
+        FROM purchase_orders
+        WHERE supplier_id = ?
+          AND LOWER(COALESCE(status, '')) = 'cancelled'
+          AND (quantity < 0 OR LOWER(COALESCE(note, '')) LIKE '%cancel%')
+        """,
+        (sid,),
+    ).fetchall()
+    reversed_lines: set[tuple[str, str]] = set()
+    triple_counts: dict[tuple[str, str, float], int] = {}
+    for rv in rev_rows:
+        po_no = str(rv["po_number"] or "").strip()
+        mat = str(rv["material_id"] or "").strip()
+        qty = float(rv["quantity"] or 0.0)
+        line_str = str(rv["po_line"] or "").strip()
+        if po_no and line_str.isdigit():
+            orig_line = int(line_str) - 50
+            if orig_line > 0:
+                reversed_lines.add((po_no, str(orig_line)))
+        if po_no and mat and qty != 0:
+            key = (po_no, mat, round(abs(qty), 2))
+            triple_counts[key] = triple_counts.get(key, 0) + 1
+    return reversed_lines, triple_counts
+
+
+def _extract_notice_date_for_schedule(doc: sqlite3.Row, ej: dict[str, Any]) -> date | None:
+    sf = str(doc["source_file"] or "")
+    fname = sf.rsplit("/", 1)[-1]
+    iso_m = re.search(r"(\d{4}-\d{2}-\d{2})", fname)
+    if iso_m:
+        d = _parse_date_safe(iso_m.group(1))
+        if d:
+            return d
+    compact_m = re.search(r"(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", fname)
+    if compact_m:
+        try:
+            return date(int(compact_m.group(1)), int(compact_m.group(2)), int(compact_m.group(3)))
+        except ValueError:
+            pass
+    return _parse_date_safe(ej.get("notice_date") or ej.get("issued_date") or ej.get("effective_date") or doc["effective_date"])
+
+
 def _build_itemized_po_schedule(
     db: TaktDB,
     case: sqlite3.Row,
@@ -104,6 +152,7 @@ def _build_itemized_po_schedule(
             cap /= 100.0
         window_m = int(contract["ld_claim_window_months"] or 12)
         cutoff = _subtract_months_safe(as_of, window_m)
+        reversed_lines, triple_counts = _cancelled_reversal_counts(db, sid)
         rows = db.conn.execute(
             """
             SELECT po_number, po_line, material_id, quantity, unit_price, currency,
@@ -118,6 +167,18 @@ def _build_itemized_po_schedule(
         total_native = 0.0
         currency = "EUR"
         for r in rows:
+            po_no = str(r["po_number"] or "").strip()
+            line_str = str(r["po_line"] or "").strip()
+            mat = str(r["material_id"] or "").strip()
+            qty_abs = round(abs(float(r["quantity"] or 0.0)), 2)
+            triple = (po_no, mat, qty_abs)
+            if (po_no, line_str) in reversed_lines:
+                if triple_counts.get(triple, 0) > 0:
+                    triple_counts[triple] -= 1
+                continue
+            if triple_counts.get(triple, 0) > 0:
+                triple_counts[triple] -= 1
+                continue
             prom_d = _parse_date_safe(r["promised_date"])
             act_d = _parse_date_safe(r["actual_delivery_date"])
             if not prom_d or not act_d or act_d <= prom_d or act_d < cutoff:
@@ -218,6 +279,7 @@ def _build_itemized_po_schedule(
                     "po_line": r["po_line"],
                     "material_id": mid,
                     "order_date": od.isoformat() if od else r["order_date"],
+                    "_order_date_obj": od,
                     "qty": qty,
                     "contract_price": base_p,
                     "billed_price": po_p,
@@ -226,9 +288,90 @@ def _build_itemized_po_schedule(
                     "status": r["status"],
                 }
             )
+
+        fixed_year = bool(contract["price_fixed_calendar_year"])
+        req_written = bool(contract["price_requires_written_agreement"])
+        notice_days = int(contract["price_notice_days"] or 0)
+        unauthorized = fixed_year or req_written
+
+        if not unauthorized and notice_days > 0:
+            active_windows: list[tuple[date, date, dict[str, float]]] = []
+            doc_rows = db.conn.execute(
+                "SELECT source_file, doc_type, effective_date, extracted_json FROM extracted_documents WHERE supplier_id = ?",
+                (sid,),
+            ).fetchall()
+            for d in doc_rows:
+                ej = _safe_json_loads(d["extracted_json"], {})
+                if not isinstance(ej, dict):
+                    ej = {}
+                doc_t = str(d["doc_type"] or "").lower()
+                n_kind = str(ej.get("notice_kind") or "").lower()
+                if doc_t == "price_list" or n_kind == "price_list" or (doc_t == "notice" and "price" in str(d["source_file"] or "").lower()):
+                    n_d = _extract_notice_date_for_schedule(d, ej)
+                    e_d = _parse_date_safe(ej.get("effective_date") or d["effective_date"]) or n_d
+                    if not n_d or not e_d or e_d > as_of or (e_d - n_d).days >= notice_days:
+                        continue
+                    win_end = n_d + timedelta(days=notice_days)
+                    old_map: dict[str, float] = {}
+                    for ch in (ej.get("price_changes") or []):
+                        if not isinstance(ch, dict):
+                            continue
+                        part = str(ch.get("part_code") or "").strip()
+                        try:
+                            old_p = float(ch.get("old_price"))
+                        except (TypeError, ValueError):
+                            old_p = 0.0
+                        if part and old_p > 0:
+                            old_map[part] = old_p
+                    active_windows.append((n_d, win_end, old_map))
+
+            if active_windows:
+                win_items: list[dict[str, Any]] = []
+                win_total = 0.0
+                for it in items:
+                    od_obj = it.get("_order_date_obj")
+                    if not isinstance(od_obj, date):
+                        continue
+                    for n_d, win_end, old_map in active_windows:
+                        if n_d <= od_obj < win_end:
+                            prior_p = old_map.get(it["material_id"], float(it["contract_price"]))
+                            if it["billed_price"] > prior_p + 1e-4:
+                                w_nat = round((it["billed_price"] - prior_p) * it["qty"], 2)
+                                win_total += w_nat
+                                win_items.append(
+                                    {
+                                        "po_number": it["po_number"],
+                                        "po_line": it["po_line"],
+                                        "material_id": it["material_id"],
+                                        "order_date": it["order_date"],
+                                        "qty": it["qty"],
+                                        "contract_price": prior_p,
+                                        "billed_price": it["billed_price"],
+                                        "currency": it["currency"],
+                                        "variance_native": w_nat,
+                                        "notice_window": f"{n_d.isoformat()}..{win_end.isoformat()}",
+                                        "status": it["status"],
+                                    }
+                                )
+                            break
+                if win_items:
+                    win_items.sort(key=lambda x: x["variance_native"], reverse=True)
+                    return {
+                        "schedule_type": "price_variance",
+                        "schedule_scope": "notice_window_breach",
+                        "total_lines": len(win_items),
+                        "total_variance_native": round(win_total, 2),
+                        "all_lines_variance_native": round(total_var, 2),
+                        "currency": currency,
+                        "items": win_items[:60],
+                    }
+
+        for it in items:
+            it.pop("_order_date_obj", None)
         items.sort(key=lambda x: x["variance_native"], reverse=True)
         return {
             "schedule_type": "price_variance",
+            "schedule_scope": "full_annex_a",
             "total_lines": len(items),
             "total_variance_native": round(total_var, 2),
             "currency": currency,
@@ -1372,7 +1515,11 @@ async def _ingest_replies(
 
     for msg in messages:
         msg_id = (msg.get("message_id") or "").strip()
-        if msg_id and msg_id in ignored_ids:
+        if msg_id and (
+            msg_id in ignored_ids
+            or db.conn.execute("SELECT 1 FROM email_threads WHERE message_id = ? LIMIT 1", (msg_id,)).fetchone()
+        ):
+            ignored_ids.add(msg_id)
             skipped += 1
             continue
 
@@ -1446,6 +1593,7 @@ Return strictly valid JSON matching this schema:
   "resolves_case": true or false
 }}
 Set "resolves_case": true if the counterparty gives a concrete operational resolution or approval closing the immediate action (e.g., confirmed dispatch/AWB/pickup/delivery schedule covering the open POs, written approval of a conditional release/exception or MIGO posting, or written agreement to issue a credit note / honor contract pricing); false if pushing back, requesting more documentation, or only deferring to a future internal review.
+Do NOT include annual/half-year LTA capacity caps or framework volume reservations (e.g., 600,000 H1 boards) in po_updates; po_updates must strictly contain specific purchase order delivery dates or statuses.
 """
         parsed_raw, _ = await gemini.generate_json(prompt, reasoning=False, temperature=0.0)
         po_updates = _normalize_po_updates(parsed_raw.get("po_updates"))
@@ -1506,6 +1654,8 @@ Set "resolves_case": true if the counterparty gives a concrete operational resol
                     now,
                 ),
             )
+            if msg_id:
+                ignored_ids.add(msg_id)
             db.conn.execute(
                 """
                 UPDATE cases

@@ -1879,6 +1879,37 @@ def _detect_execution_gap(
 # ---------------------------------------------------------------------------
 
 
+def _cancelled_reversal_counts(
+    db: TaktDB,
+    sid: str,
+) -> tuple[set[tuple[str, str]], dict[tuple[str, str, float], int]]:
+    """Collect cancelled negative reversal PO lines (e.g. po_line +50 cancellations) for a supplier."""
+    rev_rows = db.conn.execute(
+        """
+        SELECT po_number, po_line, material_id, quantity, note
+        FROM purchase_orders
+        WHERE supplier_id = ?
+          AND LOWER(COALESCE(status, '')) = 'cancelled'
+          AND (quantity < 0 OR LOWER(COALESCE(note, '')) LIKE '%cancel%')
+        """,
+        (sid,),
+    ).fetchall()
+    reversed_lines: set[tuple[str, str]] = set()
+    triple_counts: dict[tuple[str, str, float], int] = defaultdict(int)
+    for rv in rev_rows:
+        po_no = str(rv["po_number"] or "").strip()
+        mat = str(rv["material_id"] or "").strip()
+        qty = float(rv["quantity"] or 0.0)
+        line_str = str(rv["po_line"] or "").strip()
+        if po_no and line_str.isdigit():
+            orig_line = int(line_str) - 50
+            if orig_line > 0:
+                reversed_lines.add((po_no, str(orig_line)))
+        if po_no and mat and qty != 0:
+            triple_counts[(po_no, mat, round(abs(qty), 2))] += 1
+    return reversed_lines, triple_counts
+
+
 def _compute_ld_for_supplier(
     db: TaktDB,
     ctx: _ContextData,
@@ -1896,6 +1927,8 @@ def _compute_ld_for_supplier(
     window_months = int(ct.get("ld_claim_window_months") or 12)
     cutoff_date = _subtract_months(ctx.as_of_date, window_months)
 
+    reversed_lines, triple_counts = _cancelled_reversal_counts(db, sid)
+
     rows = db.conn.execute(
         """
         SELECT * FROM purchase_orders
@@ -1911,6 +1944,19 @@ def _compute_ld_for_supplier(
     currency = ctx.suppliers.get(sid, {}).get("currency") or "EUR"
 
     for r in rows:
+        po_no = str(r["po_number"] or "").strip()
+        line_str = str(r["po_line"] or "").strip()
+        mat = str(r["material_id"] or "").strip()
+        qty_abs = round(abs(float(r["quantity"] or 0.0)), 2)
+        triple = (po_no, mat, qty_abs)
+        if (po_no, line_str) in reversed_lines:
+            if triple_counts.get(triple, 0) > 0:
+                triple_counts[triple] -= 1
+            continue
+        if triple_counts.get(triple, 0) > 0:
+            triple_counts[triple] -= 1
+            continue
+
         prom_d = _parse_date(r["promised_date"])
         act_d = _parse_date(r["actual_delivery_date"])
         if not prom_d or not act_d or act_d <= prom_d or act_d < cutoff_date:
@@ -2670,6 +2716,270 @@ def _detect_commercial_leakage(
             }
         )
 
+    # 5. Dual-Source Sourcing & Volume Award Optimization (from sourcing_memo + tiered vendor quotes)
+    ecn_rev_warnings: dict[tuple[str, str], str] = {}
+    for edoc in ctx.extracted_docs:
+        if (edoc.get("doc_type") or "").strip().lower() != "ecn":
+            continue
+        eej = _loads_json(edoc.get("extracted_json"), {})
+        if not isinstance(eej, dict):
+            continue
+        for chg in (eej.get("changes") or []):
+            if not isinstance(chg, dict):
+                continue
+            m_id = str(chg.get("material_id") or "").strip()
+            new_r = str(chg.get("new_rev") or "").strip()
+            ecn_i = str(chg.get("ecn_id") or "").strip()
+            if m_id and new_r:
+                ecn_rev_warnings[(m_id, ecn_i or "ECN")] = new_r
+
+    for mdoc in ctx.extracted_docs:
+        if (mdoc.get("doc_type") or "").strip().lower() != "sourcing_memo":
+            continue
+        mej = _loads_json(mdoc.get("extracted_json"), {})
+        if not isinstance(mej, dict):
+            continue
+        min_share = _as_float(mej.get("min_share_pct"), 20.0) or 20.0
+        if min_share > 50.0 or min_share <= 0.0:
+            min_share = 20.0
+        m_loc, m_quote = _extract_quote(mdoc.get("verbatim_quotes_json"), ("share", "award", "price", "release", "capacity"))
+        parts_list = mej.get("parts") if isinstance(mej.get("parts"), list) else []
+
+        for pitem in parts_list:
+            if not isinstance(pitem, dict):
+                continue
+            mat_id = str(pitem.get("material_id") or "").strip()
+            if not mat_id or mat_id not in ctx.components:
+                continue
+            ann_vol = _as_float(pitem.get("annual_volume"), 0.0) or 0.0
+            if ann_vol <= 0:
+                continue
+
+            mat_scs = [sc for sc in ctx.supplier_components if sc.get("component_id") == mat_id]
+            if len(mat_scs) < 2:
+                continue
+
+            split_by_sid: dict[str, float] = {}
+            raw_splits = pitem.get("current_splits") if isinstance(pitem.get("current_splits"), list) else []
+            for sp in raw_splits:
+                if not isinstance(sp, dict):
+                    continue
+                sp_name = str(sp.get("supplier_name") or "").strip().lower()
+                sp_pct = _as_float(sp.get("share_pct"))
+                if not sp_name or sp_pct is None:
+                    continue
+                for sc in mat_scs:
+                    sid = str(sc["supplier_id"])
+                    sname = str(ctx.suppliers.get(sid, {}).get("name") or "").lower()
+                    if sid.lower() == sp_name or sp_name in sname or sname in sp_name:
+                        split_by_sid[sid] = sp_pct
+                        break
+
+            supplier_profiles: list[dict[str, Any]] = []
+            for sc in mat_scs:
+                sid = str(sc["supplier_id"])
+                sup = ctx.suppliers.get(sid, {})
+                ct = ctx.contracts.get(sid, {})
+                annex = _parse_annex_prices(ct.get("annex_prices_json"))
+                base_p, base_cur = annex.get(mat_id, (None, None))
+                if base_p is None:
+                    base_p = _as_float(sc.get("unit_price"), 0.0) or 0.0
+                    base_cur = str(sc.get("currency") or sup.get("currency") or "EUR")
+                else:
+                    base_cur = str(base_cur or sc.get("currency") or sup.get("currency") or "EUR")
+
+                cur_share = split_by_sid.get(sid)
+                if cur_share is None:
+                    sc_sh = _as_float(sc.get("share"), 0.0) or 0.0
+                    cur_share = sc_sh * 100.0 if 0 < sc_sh <= 1.0 else sc_sh
+
+                xref = _loads_json(ct.get("part_xref_json"), {})
+                if not isinstance(xref, dict):
+                    xref = {}
+                sup_aliases = {mat_id.lower()}
+                for sp_code, acme_code in xref.items():
+                    if str(acme_code).strip().lower() == mat_id.lower():
+                        sup_aliases.add(str(sp_code).strip().lower())
+
+                tier_offers: list[tuple[float, bool, float, str, str]] = []  # (share_pct, is_open_ended, unit_eur, native_lbl, src)
+                stale_rev_note = ""
+                for ndoc in ctx.extracted_docs:
+                    if ndoc.get("supplier_id") != sid or (ndoc.get("doc_type") or "").strip().lower() != "notice":
+                        continue
+                    nej = _loads_json(ndoc.get("extracted_json"), {})
+                    if not isinstance(nej, dict):
+                        continue
+                    for pch in (nej.get("price_changes") or []):
+                        if not isinstance(pch, dict):
+                            continue
+                        pcode = str(pch.get("part_code") or "").strip().lower()
+                        if pcode not in sup_aliases:
+                            continue
+                        np = _as_float(pch.get("new_price"))
+                        if not np or np <= 0:
+                            continue
+                        ncur = str(pch.get("currency") or base_cur)
+                        np_eur = _to_eur(np, ncur, ctx.fx_to_eur)
+                        reason_txt = f"{pch.get('description') or ''} {pch.get('reason') or ''}"
+                        sh_m = re.search(r"(\d+(?:\.\d+)?)\s*%", reason_txt)
+                        t_share = float(sh_m.group(1)) if sh_m else cur_share
+                        open_ended = bool(re.search(r"(?:or\s+more|>=|\+|above|minimum)", reason_txt, re.I))
+                        tier_offers.append((t_share, open_ended, np_eur, f"{np:,.2f} {ncur}", ndoc["source_file"]))
+                    n_sum = f"{nej.get('summary') or ''} {ndoc.get('verbatim_quotes_json') or ''}"
+                    for (ecn_mat, ecn_i), target_r in ecn_rev_warnings.items():
+                        if ecn_mat == mat_id and re.search(r"\b(?:rev(?:ision)?\.?\s*)[A-Z]\b", n_sum, re.I):
+                            if not re.search(rf"\b(?:rev(?:ision)?\.?\s*){re.escape(target_r)}\b", n_sum, re.I):
+                                stale_rev_note = f"Quote {ndoc['source_file'].rsplit('/', 1)[-1]} references older rev vs {ecn_i} Rev. {target_r}"
+
+                base_eur = _to_eur(base_p, base_cur, ctx.fx_to_eur)
+                cur_tier_eur = base_eur
+                cur_tier_lbl = f"{base_p:,.2f} {base_cur}"
+                best_tier_eur = base_eur
+                best_tier_lbl = cur_tier_lbl
+                best_tier_share = 100.0 - min_share
+                best_tier_src = ct.get("source_file") or mdoc["source_file"]
+                if tier_offers:
+                    matching_cur = [t for t in tier_offers if abs(t[0] - cur_share) <= 5.0]
+                    if matching_cur:
+                        cur_tier_eur = matching_cur[0][2]
+                        cur_tier_lbl = matching_cur[0][3]
+                    valid_tiers = [t for t in tier_offers if min_share <= t[0] <= (100.0 - min_share)]
+                    if valid_tiers:
+                        best_t = min(valid_tiers, key=lambda t: (t[2], t[0]))
+                        if best_t[2] < best_tier_eur:
+                            best_tier_eur = best_t[2]
+                            best_tier_lbl = best_t[3]
+                            best_tier_share = (100.0 - min_share) if best_t[1] else max(best_t[0], min_share)
+                            best_tier_src = best_t[4]
+
+                qual_status = (sup.get("qualification_status") or "qualified").strip().lower()
+                supplier_profiles.append(
+                    {
+                        "sid": sid,
+                        "name": sup.get("name") or sid,
+                        "cur_share": cur_share,
+                        "cur_eur": cur_tier_eur,
+                        "cur_lbl": cur_tier_lbl,
+                        "best_eur": best_tier_eur,
+                        "best_lbl": best_tier_lbl,
+                        "best_share": best_tier_share,
+                        "best_src": best_tier_src,
+                        "qual_status": qual_status,
+                        "incoterm": ct.get("incoterm") or sup.get("incoterm") or "",
+                        "stale_rev_note": stale_rev_note,
+                    }
+                )
+
+            cur_spend_eur = sum(ann_vol * (sp["cur_share"] / 100.0) * sp["cur_eur"] for sp in supplier_profiles)
+            sorted_by_best = sorted(supplier_profiles, key=lambda x: x["best_eur"])
+            primary_opt = sorted_by_best[0]
+            backup_opt = sorted_by_best[1]
+            opt_primary_share = min(100.0 - min_share, max(primary_opt["best_share"], min_share))
+            opt_backup_share = max(min_share, 100.0 - opt_primary_share)
+            opt_spend_eur = ann_vol * ((opt_primary_share / 100.0) * primary_opt["best_eur"] + (opt_backup_share / 100.0) * backup_opt["cur_eur"])
+            savings_eur = round(max(0.0, cur_spend_eur - opt_spend_eur), 2)
+
+            owner_name, owner_email = owners.resolve_for_supplier(primary_opt["sid"], prefer_buyer=False, escalate_on_vacancy=True)
+            comp_desc = str(ctx.components.get(mat_id, {}).get("description") or pitem.get("description") or mat_id)
+            gates: list[str] = []
+            for sp in supplier_profiles:
+                if sp["qual_status"] != "qualified":
+                    gates.append(f"{sp['name']} requires valid PP-07 release before award increase")
+                if sp["stale_rev_note"]:
+                    gates.append(sp["stale_rev_note"])
+
+            evidence = [
+                _make_evidence(
+                    mdoc["source_file"],
+                    m_loc,
+                    f"2027 Volume Award Rules ({mat_id}: {ann_vol:,.0f} pcs/yr)",
+                    ", ".join(f"{sp['name']} {sp['cur_share']:.0f}% (€{sp['cur_eur']:.2f})" for sp in supplier_profiles),
+                    f"Min source share {min_share:.0f}%; target {primary_opt['name']} {opt_primary_share:.0f}% / {backup_opt['name']} {opt_backup_share:.0f}%",
+                    m_quote or f"Dual-source 2027 award for {mat_id} ({ann_vol:,.0f} pcs/yr).",
+                    float(mdoc.get("confidence") or 0.95),
+                )
+            ]
+            for sp in supplier_profiles:
+                evidence.append(
+                    _make_evidence(
+                        sp["best_src"],
+                        f"supplier_id={sp['sid']} · {mat_id}",
+                        f"{sp['name']} Offer & Qualification ({sp['qual_status']})",
+                        f"Current {sp['cur_share']:.0f}% @ {sp['cur_lbl']} (€{sp['cur_eur']:.2f}, {sp['incoterm']})",
+                        f"Best tier {sp['best_share']:.0f}% @ {sp['best_lbl']} (€{sp['best_eur']:.2f})",
+                        sp["stale_rev_note"] or f"Qualification status: {sp['qual_status']}. Landed baseline vs best volume tier.",
+                        1.0,
+                    )
+                )
+            evidence.extend(_match_market_news(ctx, primary_opt["sid"], mat_id, limit=1))
+
+            if savings_eur > 500.0:
+                impact_eur = savings_eur
+                impact_lbl = f"€{savings_eur:,.0f}/yr savings (€{cur_spend_eur:,.0f} spend)"
+                title_str = f"2027 Sourcing Award Arbitrage: {mat_id} ({primary_opt['name']} {opt_primary_share:.0f}% saves €{savings_eur:,.0f}/yr)"
+            else:
+                impact_eur = round(cur_spend_eur, 2)
+                impact_lbl = f"€{cur_spend_eur:,.0f}/yr competitive award ({ann_vol:,.0f} pcs)"
+                title_str = f"2027 Dual-Source Award Round: {mat_id} (€{cur_spend_eur:,.0f}/yr)"
+
+            options = [
+                {
+                    "id": "optimize_dual_source_split",
+                    "label": (
+                        f"Shift {mat_id} award toward {primary_opt['name']} ({opt_primary_share:.0f}%) / {backup_opt['name']} ({opt_backup_share:.0f}%)"
+                        + (f" — contingent on: {'; '.join(gates)}" if gates else "")
+                    ),
+                    "cost_or_impact": f"Saves €{savings_eur:,.0f}/yr on {ann_vol:,.0f} pcs while maintaining ≥{min_share:.0f}% second-source resilience" if savings_eur > 500 else f"Locks multi-tier pricing across €{cur_spend_eur:,.0f}/yr spend",
+                    "trade_off": "; ".join(gates) if gates else "Requires multi-tier landed RFQs & written capacity confirmation.",
+                    "recommended": True,
+                },
+                {
+                    "id": "solicit_multi_tier_rfqs",
+                    "label": f"Collect competing tiered quotations ({min_share:.0f}%–{100-min_share:.0f}%) & written H1/FY capacity from both sources",
+                    "cost_or_impact": f"Benchmarks €{cur_spend_eur:,.0f}/yr total landed cost before award freeze",
+                    "trade_off": "Takes 2–4 days for both vendors to confirm capacity ceilings.",
+                    "recommended": False,
+                },
+            ]
+
+            cases.append(
+                {
+                    "case_id": f"sourcing_award:{mat_id}",
+                    "case_type": "commercial_leakage",
+                    "severity": "high" if (savings_eur >= 25000 or gates) else "medium",
+                    "title": title_str,
+                    "summary": (
+                        f"Sourcing memo {mdoc['source_file']} launches 2027 dual-source award for {mat_id} ({comp_desc}, {ann_vol:,.0f} pcs/yr, €{cur_spend_eur:,.0f}/yr): "
+                        + " vs. ".join(f"{sp['name']} ({sp['cur_share']:.0f}% @ {sp['cur_lbl']})" for sp in supplier_profiles)
+                        + (f". Shifting to {primary_opt['name']} ({opt_primary_share:.0f}% @ {primary_opt['best_lbl']}) yields €{savings_eur:,.0f}/yr." if savings_eur > 500 else ".")
+                        + (f" Prerequisites: {'; '.join(gates)}." if gates else "")
+                    ),
+                    "supplier_id": primary_opt["sid"],
+                    "material_id": mat_id,
+                    "po_number": None,
+                    "impact_eur": impact_eur,
+                    "impact_label": impact_lbl,
+                    "days_of_cover_erp": None,
+                    "days_of_cover_true": None,
+                    "owner_name": owner_name,
+                    "owner_email": owner_email,
+                    "recommended_action": options[0]["label"],
+                    "options_json": json.dumps(options, ensure_ascii=False),
+                    "evidence_json": json.dumps(evidence, ensure_ascii=False),
+                    "autonomy_policy_key": "contract_renewal",
+                    "draft_to": owner_email,
+                    "draft_subject": f"DECISION PROPOSAL: 2027 Volume Award for {mat_id} ({comp_desc})",
+                    "draft_body": (
+                        f"Hi {owner_name},\n\n"
+                        f"Per {mdoc['source_file']}, here is the 2027 dual-source comparison for {mat_id} ({ann_vol:,.0f} pcs/yr, min share {min_share:.0f}%):\n"
+                        + "".join(f"- {sp['name']}: current {sp['cur_share']:.0f}% @ {sp['cur_lbl']} | best quoted {sp['best_share']:.0f}% @ {sp['best_lbl']} ({sp['qual_status']})\n" for sp in supplier_profiles)
+                        + (f"\nPrerequisites before award confirmation:\n- " + "\n- ".join(gates) + "\n" if gates else "")
+                        + f"\nRecommended action: {options[0]['label']}.\n\n"
+                        f"Regards,\nTakt Sourcing Engine"
+                    ),
+                }
+            )
+
     return cases
 
 
@@ -3145,6 +3455,174 @@ def _detect_erp_governance(
                 ),
             }
         )
+
+    # 5. Engineering Change Notice (ECN) Written Supplier Confirmation & Old-Revision Audit
+    inbound_thread_rows = db.conn.execute(
+        "SELECT case_id, from_email, body, parsed_update_json FROM email_threads WHERE direction = 'inbound'"
+    ).fetchall()
+
+    for doc in ctx.extracted_docs:
+        if (doc.get("doc_type") or "").strip().lower() != "ecn":
+            continue
+        ej = _loads_json(doc.get("extracted_json"), {})
+        if not isinstance(ej, dict):
+            continue
+        eff_date_str = str(_pick(ej, "effective_date") or doc.get("effective_date") or "").strip() or "upcoming effective date"
+        eff_d = _parse_date(eff_date_str)
+        ecn_loc, ecn_quote = _extract_quote(doc.get("verbatim_quotes_json"), ("rev", "ECN", "confirm", "effective", "written"))
+        changes = ej.get("changes") if isinstance(ej.get("changes"), list) else []
+
+        for chg in changes:
+            if not isinstance(chg, dict):
+                continue
+            ecn_id = str(chg.get("ecn_id") or "").strip()
+            mat_id = str(chg.get("material_id") or "").strip()
+            old_rev = str(chg.get("old_rev") or "").strip()
+            new_rev = str(chg.get("new_rev") or "").strip()
+            disp_txt = str(chg.get("disposition") or "").strip()
+            reason_txt = str(chg.get("reason") or "").strip()
+            if not ecn_id or not mat_id or not new_rev:
+                continue
+
+            mat_scs = [sc for sc in ctx.supplier_components if sc.get("component_id") == mat_id]
+            for sc in mat_scs:
+                sid = str(sc["supplier_id"])
+                sup = ctx.suppliers.get(sid, {})
+                sup_name = sup.get("name") or sid
+                sup_contact, sup_email = owners.supplier_email(sid)
+                owner_name, owner_email = owners.resolve_for_supplier(sid, prefer_buyer=True, escalate_on_vacancy=False)
+                ct = ctx.contracts.get(sid, {})
+                xref = _loads_json(ct.get("part_xref_json"), {})
+                if not isinstance(xref, dict):
+                    xref = {}
+                sup_codes = [mat_id] + [str(k) for k, v in xref.items() if str(v).strip() == mat_id]
+
+                confirmed_new = False
+                stale_old_source: str | None = None
+                new_rev_re = re.compile(rf"\b(?:rev(?:ision)?\.?\s*){re.escape(new_rev)}\b", re.I)
+                old_rev_re = re.compile(rf"\b(?:rev(?:ision)?\.?\s*){re.escape(old_rev)}\b", re.I) if old_rev else None
+
+                for sdoc in ctx.extracted_docs:
+                    if sdoc.get("supplier_id") != sid:
+                        continue
+                    s_blob = f"{sdoc.get('extracted_json') or ''} {sdoc.get('verbatim_quotes_json') or ''}"
+                    if not any(code.lower() in s_blob.lower() for code in sup_codes):
+                        continue
+                    if new_rev_re.search(s_blob):
+                        confirmed_new = True
+                        break
+                    if old_rev_re and old_rev_re.search(s_blob) and stale_old_source is None:
+                        stale_old_source = str(sdoc.get("source_file") or "")
+
+                if not confirmed_new and sup_email:
+                    for tr in inbound_thread_rows:
+                        if str(tr["from_email"] or "").strip().lower() != sup_email.lower():
+                            continue
+                        t_body = str(tr["body"] or "")
+                        t_parsed = _loads_json(tr["parsed_update_json"], {})
+                        is_resolved_reply = isinstance(t_parsed, dict) and bool(t_parsed.get("resolves_case"))
+                        if is_resolved_reply and (ecn_id.lower() in t_body.lower() or any(c.lower() in t_body.lower() for c in sup_codes)) and new_rev_re.search(t_body):
+                            confirmed_new = True
+                            break
+
+                if confirmed_new:
+                    continue
+
+                open_po_rows = db.conn.execute(
+                    """
+                    SELECT po_number, quantity, unit_price, currency
+                    FROM purchase_orders
+                    WHERE supplier_id = ? AND material_id = ?
+                      AND LOWER(COALESCE(status, '')) IN ('open', 'awaiting_approval')
+                    """,
+                    (sid, mat_id),
+                ).fetchall()
+                open_eur = round(
+                    sum(_to_eur(float(p["quantity"] or 0) * float(p["unit_price"] or 0), p["currency"], ctx.fx_to_eur) for p in open_po_rows),
+                    2,
+                )
+                po_list_str = ", ".join(sorted({p["po_number"] for p in open_po_rows}))
+
+                evidence = [
+                    _make_evidence(
+                        doc["source_file"],
+                        f"{ecn_id} · {ecn_loc}",
+                        f"ECN Drawing Change ({mat_id}: Rev. {old_rev or '?'} -> Rev. {new_rev})",
+                        f"Active supplier docs: {stale_old_source.rsplit('/', 1)[-1] + ' still quotes Rev. ' + old_rev if stale_old_source else 'No written Rev. ' + new_rev + ' confirmation'}",
+                        f"New POs effective {eff_date_str} must build to Rev. {new_rev}",
+                        ecn_quote or disp_txt or f"{ecn_id}: {mat_id} {old_rev}->{new_rev} ({reason_txt}).",
+                        float(doc.get("confidence") or 0.95),
+                    )
+                ]
+                if stale_old_source:
+                    evidence.append(
+                        _make_evidence(
+                            stale_old_source,
+                            f"material_id={mat_id}",
+                            f"Stale Revision Reference (Rev. {old_rev})",
+                            f"Quotes Rev. {old_rev}",
+                            f"Must update to Rev. {new_rev} per {ecn_id}",
+                            f"{sup_name} latest quotation/notice {stale_old_source} still references Rev. {old_rev}.",
+                            1.0,
+                        )
+                    )
+
+                days_to_eff = (eff_d - ctx.as_of_date).days if eff_d else None
+                urgency_lbl = f"{days_to_eff}d to cutoff" if (days_to_eff is not None and days_to_eff >= 0) else f"effective {eff_date_str}"
+                options = [
+                    {
+                        "id": "dispatch_ecn_written_confirmation",
+                        "label": f"Send formal {ecn_id} package ({mat_id} Rev. {old_rev}->{new_rev}) to {sup_name} & require written confirmation before {eff_date_str}",
+                        "cost_or_impact": f"Prevents obsolete-rev production / tooling surprises across {len(open_po_rows)} open POs (€{open_eur:,.0f})",
+                        "trade_off": "Requires transmitting controlled Rev. drawing + assessing any tooling insert lead time.",
+                        "recommended": True,
+                    },
+                    {
+                        "id": "audit_open_po_runout",
+                        "label": f"Verify pre-{eff_date_str} open POs ({po_list_str or 'none'}) under contract run-out & tooling rules",
+                        "cost_or_impact": "Protects existing stock & in-transit lots from rejection",
+                        "trade_off": "Does not authorize post-cutoff POs until supplier confirms Rev. " + new_rev + ".",
+                        "recommended": False,
+                    },
+                ]
+
+                cases.append(
+                    {
+                        "case_id": f"ecn_compliance:{ecn_id}:{sid}",
+                        "case_type": "erp_governance",
+                        "severity": "critical" if stale_old_source else "high",
+                        "title": f"ECN Unconfirmed ({ecn_id}): {sup_name} {mat_id} Rev. {old_rev} -> Rev. {new_rev}",
+                        "summary": (
+                            f"{doc['source_file']} mandates {mat_id} move from Rev. {old_rev or '?'} to Rev. {new_rev} effective {eff_date_str} ({reason_txt}), "
+                            f"but {sup_name} has not confirmed Rev. {new_rev} in writing"
+                            + (f" — and {stale_old_source} still quotes Rev. {old_rev}" if stale_old_source else "")
+                            + (f" ({len(open_po_rows)} open POs, €{open_eur:,.0f})." if open_po_rows else ".")
+                        ),
+                        "supplier_id": sid,
+                        "material_id": mat_id,
+                        "po_number": open_po_rows[0]["po_number"] if open_po_rows else None,
+                        "impact_eur": open_eur,
+                        "impact_label": f"Rev. {old_rev}->{new_rev} unconfirmed ({urgency_lbl})",
+                        "days_of_cover_erp": None,
+                        "days_of_cover_true": None,
+                        "owner_name": owner_name,
+                        "owner_email": owner_email,
+                        "recommended_action": options[0]["label"],
+                        "options_json": json.dumps(options, ensure_ascii=False),
+                        "evidence_json": json.dumps(evidence, ensure_ascii=False),
+                        "autonomy_policy_key": "key_account_chase",
+                        "draft_to": sup_email or owner_email,
+                        "draft_subject": f"ECN Notice {ecn_id}: {mat_id} Drawing Revision {old_rev} -> {new_rev} (Effective {eff_date_str})",
+                        "draft_body": (
+                            f"Dear {sup_contact},\n\n"
+                            f"Acme Engineering issued {ecn_id} moving {mat_id} from Rev. {old_rev or '?'} to Rev. {new_rev} effective {eff_date_str} ({reason_txt}). "
+                            f"{disp_txt}\n\n"
+                            + (f"Note: your recent document ({stale_old_source}) still references Rev. {old_rev}. " if stale_old_source else "")
+                            + f"Please confirm Rev. {new_rev} receipt in writing, advise any tooling/lead-time or unit-price impact, and confirm cutover readiness before new POs issue.\n\n"
+                            f"Best regards,\n{owner_name}"
+                        ),
+                    }
+                )
 
     return cases
 

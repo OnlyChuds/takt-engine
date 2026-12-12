@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -156,6 +158,20 @@ def _xlsx_to_text(path: Path) -> str:
     return "\n\n".join(sections)
 
 
+def _docx_to_text(path: Path) -> str:
+    """Extract readable paragraphs and tables from a .docx file using stdlib zipfile + XML."""
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(path) as zf:
+        raw_xml = zf.read("word/document.xml")
+    root = ET.fromstring(raw_xml)
+    lines: list[str] = []
+    for p in root.iter(f"{ns}p"):
+        txt = "".join(t.text or "" for t in p.iter(f"{ns}t")).strip()
+        if txt:
+            lines.append(txt)
+    return "\n".join(lines)[:20000]
+
+
 def _select_priority_files(db: TaktDB) -> tuple[list[dict[str, Any]], int]:
     """Select priority documents from synced_files, skipping already-extracted ones."""
     all_rows = db.conn.execute(
@@ -221,6 +237,8 @@ def _select_priority_files(db: TaktDB) -> tuple[list[dict[str, Any]], int]:
             "notice",
             "inspection_report",
             "market_news",
+            "ecn",
+            "sourcing_memo",
         ):
             include = True
         elif role == "receiving_scan":
@@ -340,6 +358,46 @@ def _build_prompt(role: str, rel_path: str, supplier_id: str | None, extra_text:
         )
         if extra_text:
             body += f"\nSpreadsheet Content:\n{extra_text}\n"
+        return header + body
+
+    if role == "ecn":
+        body = (
+            "Extract ALL engineering change notice (ECN) entries, effective dates, old/new drawing revisions, part disposition rules, and written supplier confirmation requirements.\n"
+            "Required JSON schema:\n"
+            "{\n"
+            '  "doc_type": "ecn",\n'
+            '  "effective_date": "YYYY-MM-DD"|null,\n'
+            '  "requires_supplier_written_confirmation": boolean,\n'
+            '  "changes": [{"ecn_id": string, "material_id": string|null, "description": string|null, "old_rev": string|null, "new_rev": string|null, "disposition": string|null, "reason": string|null}],\n'
+            '  "summary": string,\n'
+            '  "verbatim_quotes": [{"locator": string, "quote": string}],\n'
+            '  "language": string,\n'
+            '  "confidence": float\n'
+            "}\n"
+        )
+        if extra_text:
+            body += f"\nDocument Text:\n{extra_text}\n"
+        return header + body
+
+    if role == "sourcing_memo":
+        body = (
+            "Extract sourcing / volume award memo rules, minimum share constraints, and every dual-sourced part with its annual volume and current supplier share splits.\n"
+            "Required JSON schema:\n"
+            "{\n"
+            '  "doc_type": "sourcing_memo",\n'
+            '  "author": string|null,\n'
+            '  "date": "YYYY-MM-DD"|null,\n'
+            '  "min_share_pct": float|null,\n'
+            '  "parts": [{"material_id": string|null, "description": string|null, "annual_volume": int|null, "current_splits": [{"supplier_name": string, "share_pct": float}]}],\n'
+            '  "rules": [string],\n'
+            '  "summary": string,\n'
+            '  "verbatim_quotes": [{"locator": string, "quote": string}],\n'
+            '  "language": string,\n'
+            '  "confidence": float\n'
+            "}\n"
+        )
+        if extra_text:
+            body += f"\nMemo Text:\n{extra_text}\n"
         return header + body
 
     if role == "inspection_report":
@@ -488,6 +546,13 @@ def _build_rag_chunks(
         )
     if role == "notice" and data.get("price_changes"):
         summary_parts.append("price_changes: " + json.dumps(data["price_changes"], ensure_ascii=False))
+    if role == "ecn" and data.get("changes"):
+        summary_parts.append("changes: " + json.dumps(data["changes"], ensure_ascii=False))
+    if role == "sourcing_memo":
+        if data.get("parts"):
+            summary_parts.append("parts: " + json.dumps(data["parts"], ensure_ascii=False))
+        if data.get("rules"):
+            summary_parts.append("rules: " + json.dumps(data["rules"], ensure_ascii=False))
     if role in ("policy", "org_chart"):
         if data.get("vacant_roles"):
             summary_parts.append("vacant_roles: " + json.dumps(data["vacant_roles"], ensure_ascii=False))
@@ -747,6 +812,10 @@ async def _extract_one(
                     extra_text = _xlsx_to_text(abs_path)
                     prompt = _build_prompt(role, rel_path, supplier_id, extra_text=extra_text)
                     files = None
+                elif ext == ".docx":
+                    extra_text = _docx_to_text(abs_path)
+                    prompt = _build_prompt(role, rel_path, supplier_id, extra_text=extra_text)
+                    files = None
                 elif ext in MULTIMODAL_EXTS:
                     prompt = _build_prompt(role, rel_path, supplier_id)
                     files = [abs_path]
@@ -755,7 +824,7 @@ async def _extract_one(
                     prompt = _build_prompt(role, rel_path, supplier_id, extra_text=extra_text)
                     files = None
 
-                use_reasoning = role in ("contract", "contract_amendment_draft", "policy", "org_chart", "inspection_report")
+                use_reasoning = role in ("contract", "contract_amendment_draft", "policy", "org_chart", "inspection_report", "ecn", "sourcing_memo")
                 max_tokens = 8192 if role in ("contract", "contract_amendment_draft") else 4096
                 data, model_used = await gemini.generate_json(
                     prompt=prompt,

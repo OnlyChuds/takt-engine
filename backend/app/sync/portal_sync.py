@@ -112,6 +112,10 @@ def classify_file(rel_path: str) -> tuple[str, str | None]:
         return "contacts", None
     if low.startswith("context/weekly_plan") and ext == ".xlsx":
         return "weekly_plan", None
+    if low.startswith("context/") and ("ecn" in fname or "engineering_change" in fname):
+        return "ecn", None
+    if low.startswith("context/") and any(tok in fname for tok in ("memo", "volume_round", "sourcing", "award")):
+        return "sourcing_memo", None
     if low.startswith("news/") and ext == ".json":
         return "market_news", None
 
