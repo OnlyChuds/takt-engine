@@ -14,6 +14,16 @@ from backend.app.extract.gemini_client import GeminiClient
 from backend.app.store.db import TaktDB, utc_now_iso
 
 MULTIMODAL_EXTS = {".pdf", ".jpg", ".jpeg", ".png"}
+DRAFT_CONTRACT_RE = re.compile(
+    r"(?:^|[_\-\s.])(redline|draft|proposed|markup)(?:$|[_\-\s.])",
+    re.IGNORECASE,
+)
+
+
+def _is_draft_contract_path(rel_path: str | None) -> bool:
+    if not rel_path:
+        return False
+    return bool(DRAFT_CONTRACT_RE.search(Path(rel_path).stem))
 
 
 def _as_bool_int(val: Any) -> int | None:
@@ -202,7 +212,15 @@ def _select_priority_files(db: TaktDB) -> tuple[list[dict[str, Any]], int]:
         stem_low = Path(path_str).stem.lower()
         include = False
 
-        if role in ("contract", "policy", "org_chart", "notice", "inspection_report"):
+        if role in (
+            "contract",
+            "contract_amendment_draft",
+            "policy",
+            "org_chart",
+            "notice",
+            "inspection_report",
+            "market_news",
+        ):
             include = True
         elif role == "receiving_scan":
             if any(dn == stem_low or stem_low.endswith("_" + dn) or dn in stem_low for dn in priority_dns):
@@ -236,11 +254,24 @@ def _build_prompt(role: str, rel_path: str, supplier_id: str | None, extra_text:
         "Use null when a field is genuinely absent.\n\n"
     )
 
-    if role == "contract":
+    if role in ("contract", "contract_amendment_draft"):
+        draft_fields = ""
+        if role == "contract_amendment_draft":
+            draft_fields = (
+                '  "is_proposed_amendment": true,\n'
+                '  "waives_prior_claims": boolean,\n'
+                '  "waiver_clause_quote": string|null,\n'
+            )
         return header + (
             "Extract ALL commercial, delivery, penalty, price-change, renewal, release, and annex pricing/cross-reference terms.\n"
             "Note on rates: express percentages as decimals (e.g. 2% -> 0.02, 10% -> 0.10).\n"
-            "Required JSON schema:\n"
+            "Do NOT put renewal/signature deadlines into conditional_release_date (conditional_release_date is ONLY for temporary quality/PPAP conditional supplier releases).\n"
+            + (
+                "This document is a PROPOSED/REDLINE AMENDMENT. Set `waives_prior_claims=true` if it settles or waives prior liquidated damages or delay/commercial claims upon signature, and copy the exact clause into `waiver_clause_quote`.\n"
+                if role == "contract_amendment_draft"
+                else ""
+            )
+            + "Required JSON schema:\n"
             "{\n"
             '  "contract_no": string|null,\n'
             '  "effective_date": "YYYY-MM-DD"|null,\n'
@@ -261,7 +292,8 @@ def _build_prompt(role: str, rel_path: str, supplier_id: str | None, extra_text:
             '  "rush_order_clause": "verbatim summary including exact covered/excluded product categories"|null,\n'
             '  "shutdown_notice_deadline": "MM-DD" or "YYYY-MM-DD"|null,\n'
             '  "force_majeure_notes": string|null,\n'
-            '  "annex_prices": [{"material_id": string|null, "supplier_part_no": string|null, "description": string|null, "unit_price": float|null, "currency": string|null, "moq": int|null, "lead_time_days": int|null}],\n'
+            + draft_fields
+            + '  "annex_prices": [{"material_id": string|null, "supplier_part_no": string|null, "description": string|null, "unit_price": float|null, "currency": string|null, "moq": int|null, "lead_time_days": int|null}],\n'
             '  "part_xref": {"<supplier_part_no>": "<acme_part_id>"},\n'
             '  "verbatim_clauses": [{"section": string, "title": string, "quote": string}],\n'
             '  "language": string,\n'
@@ -382,7 +414,7 @@ def _build_prompt(role: str, rel_path: str, supplier_id: str | None, extra_text:
 
 def _normalize_quotes(role: str, data: dict[str, Any]) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    if role == "contract":
+    if role in ("contract", "contract_amendment_draft"):
         for c in data.get("verbatim_clauses") or []:
             if not isinstance(c, dict):
                 continue
@@ -414,6 +446,27 @@ def _build_rag_chunks(
 ) -> list[dict[str, str]]:
     chunks: list[dict[str, str]] = []
 
+    if role == "market_news":
+        for idx, item in enumerate(data.get("items") or [], start=1):
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or f"item #{idx}")
+            pub = str(item.get("published_at") or "").strip()
+            src = str(item.get("source") or "Market Feed").strip()
+            head = str(item.get("headline") or "").strip()
+            summ = str(item.get("summary") or "").strip()
+            regions = ", ".join(str(r) for r in (item.get("regions") or []) if r)
+            tags = ", ".join(str(t) for t in (item.get("tags") or []) if t)
+            content = f"[{pub} | {src}] {head}. {summ}".strip()
+            meta = "; ".join(x for x in (f"regions: {regions}" if regions else "", f"tags: {tags}" if tags else "") if x)
+            if meta:
+                content = f"{content} ({meta})"
+            if content:
+                chunks.append({"locator": item_id, "content": content})
+        if not chunks:
+            chunks.append({"locator": "summary", "content": f"Document: {rel_path} (market_news)"})
+        return chunks
+
     summary_parts = [f"Document: {rel_path}", f"Type: {role}"]
     if supplier_id:
         summary_parts.append(f"Supplier: {supplier_id}")
@@ -422,6 +475,7 @@ def _build_rag_chunks(
         "notice_kind", "effective_date", "expiry_date", "renewal_deadline",
         "incoterm", "payment_terms", "price_change_rule", "rush_order_clause",
         "special_terms_text", "required_action", "summary",
+        "waives_prior_claims", "waiver_clause_quote",
     ):
         val = data.get(key)
         if val not in (None, "", []):
@@ -448,6 +502,113 @@ def _build_rag_chunks(
             chunks.append({"locator": loc, "content": f"[{loc}] {txt}"})
 
     return chunks
+
+
+def _upsert_contract_terms(
+    db: TaktDB,
+    supplier_id: str,
+    data: dict[str, Any],
+    rel_path: str,
+) -> None:
+    db.conn.execute(
+        """
+        INSERT INTO contract_terms (
+            supplier_id, contract_no, effective_date, expiry_date, renewal_deadline,
+            incoterm, payment_terms, price_change_rule, price_notice_days,
+            price_fixed_calendar_year, price_requires_written_agreement,
+            ld_rate_per_week, ld_cap, ld_claim_window_months, ack_days,
+            conditional_release_date, conditional_days_limit, rush_order_clause,
+            shutdown_notice_deadline, force_majeure_notes,
+            annex_prices_json, part_xref_json, verbatim_clauses_json, source_file
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(supplier_id) DO UPDATE SET
+            contract_no = excluded.contract_no,
+            effective_date = excluded.effective_date,
+            expiry_date = excluded.expiry_date,
+            renewal_deadline = excluded.renewal_deadline,
+            incoterm = excluded.incoterm,
+            payment_terms = excluded.payment_terms,
+            price_change_rule = excluded.price_change_rule,
+            price_notice_days = excluded.price_notice_days,
+            price_fixed_calendar_year = excluded.price_fixed_calendar_year,
+            price_requires_written_agreement = excluded.price_requires_written_agreement,
+            ld_rate_per_week = excluded.ld_rate_per_week,
+            ld_cap = excluded.ld_cap,
+            ld_claim_window_months = excluded.ld_claim_window_months,
+            ack_days = excluded.ack_days,
+            conditional_release_date = excluded.conditional_release_date,
+            conditional_days_limit = excluded.conditional_days_limit,
+            rush_order_clause = excluded.rush_order_clause,
+            shutdown_notice_deadline = excluded.shutdown_notice_deadline,
+            force_majeure_notes = excluded.force_majeure_notes,
+            annex_prices_json = excluded.annex_prices_json,
+            part_xref_json = excluded.part_xref_json,
+            verbatim_clauses_json = excluded.verbatim_clauses_json,
+            source_file = excluded.source_file
+        """,
+        (
+            supplier_id,
+            data.get("contract_no"),
+            data.get("effective_date"),
+            data.get("expiry_date"),
+            data.get("renewal_deadline"),
+            data.get("incoterm"),
+            data.get("payment_terms"),
+            data.get("price_change_rule"),
+            _as_int(data.get("price_notice_days")),
+            _as_bool_int(data.get("price_fixed_calendar_year")),
+            _as_bool_int(data.get("price_requires_written_agreement")),
+            _as_float(data.get("ld_rate_per_week")),
+            _as_float(data.get("ld_cap")),
+            _as_int(data.get("ld_claim_window_months")),
+            _as_int(data.get("ack_days")),
+            data.get("conditional_release_date"),
+            _as_int(data.get("conditional_days_limit")),
+            data.get("rush_order_clause"),
+            data.get("shutdown_notice_deadline"),
+            data.get("force_majeure_notes"),
+            json.dumps(data.get("annex_prices") or [], ensure_ascii=False),
+            json.dumps(data.get("part_xref") or {}, ensure_ascii=False),
+            json.dumps(data.get("verbatim_clauses") or [], ensure_ascii=False),
+            rel_path,
+        ),
+    )
+
+
+def _reconcile_active_contract_terms(db: TaktDB) -> int:
+    """Restore any contract_terms row overwritten by a draft/redline from the supplier's active contract."""
+    rows = db.conn.execute("SELECT supplier_id, source_file FROM contract_terms").fetchall()
+    restored = 0
+    with db.conn:
+        for row in rows:
+            sid = row["supplier_id"]
+            src = row["source_file"]
+            if not _is_draft_contract_path(src):
+                continue
+            active = db.conn.execute(
+                """
+                SELECT source_file, extracted_json
+                FROM extracted_documents
+                WHERE supplier_id = ? AND doc_type = 'contract'
+                ORDER BY updated_at DESC
+                """,
+                (sid,),
+            ).fetchall()
+            chosen = next(
+                (a for a in active if not _is_draft_contract_path(a["source_file"])),
+                None,
+            )
+            if chosen:
+                try:
+                    data = json.loads(chosen["extracted_json"] or "{}")
+                except (ValueError, TypeError):
+                    data = {}
+                if isinstance(data, dict):
+                    _upsert_contract_terms(db, sid, data, chosen["source_file"])
+                    restored += 1
+                    continue
+            db.conn.execute("DELETE FROM contract_terms WHERE supplier_id = ?", (sid,))
+    return restored
 
 
 def _persist_extraction(
@@ -528,70 +689,8 @@ def _persist_extraction(
             ),
         )
 
-        if role == "contract" and supplier_id:
-            db.conn.execute(
-                """
-                INSERT INTO contract_terms (
-                    supplier_id, contract_no, effective_date, expiry_date, renewal_deadline,
-                    incoterm, payment_terms, price_change_rule, price_notice_days,
-                    price_fixed_calendar_year, price_requires_written_agreement,
-                    ld_rate_per_week, ld_cap, ld_claim_window_months, ack_days,
-                    conditional_release_date, conditional_days_limit, rush_order_clause,
-                    shutdown_notice_deadline, force_majeure_notes,
-                    annex_prices_json, part_xref_json, verbatim_clauses_json, source_file
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(supplier_id) DO UPDATE SET
-                    contract_no = excluded.contract_no,
-                    effective_date = excluded.effective_date,
-                    expiry_date = excluded.expiry_date,
-                    renewal_deadline = excluded.renewal_deadline,
-                    incoterm = excluded.incoterm,
-                    payment_terms = excluded.payment_terms,
-                    price_change_rule = excluded.price_change_rule,
-                    price_notice_days = excluded.price_notice_days,
-                    price_fixed_calendar_year = excluded.price_fixed_calendar_year,
-                    price_requires_written_agreement = excluded.price_requires_written_agreement,
-                    ld_rate_per_week = excluded.ld_rate_per_week,
-                    ld_cap = excluded.ld_cap,
-                    ld_claim_window_months = excluded.ld_claim_window_months,
-                    ack_days = excluded.ack_days,
-                    conditional_release_date = excluded.conditional_release_date,
-                    conditional_days_limit = excluded.conditional_days_limit,
-                    rush_order_clause = excluded.rush_order_clause,
-                    shutdown_notice_deadline = excluded.shutdown_notice_deadline,
-                    force_majeure_notes = excluded.force_majeure_notes,
-                    annex_prices_json = excluded.annex_prices_json,
-                    part_xref_json = excluded.part_xref_json,
-                    verbatim_clauses_json = excluded.verbatim_clauses_json,
-                    source_file = excluded.source_file
-                """,
-                (
-                    supplier_id,
-                    data.get("contract_no"),
-                    data.get("effective_date"),
-                    data.get("expiry_date"),
-                    data.get("renewal_deadline"),
-                    data.get("incoterm"),
-                    data.get("payment_terms"),
-                    data.get("price_change_rule"),
-                    _as_int(data.get("price_notice_days")),
-                    _as_bool_int(data.get("price_fixed_calendar_year")),
-                    _as_bool_int(data.get("price_requires_written_agreement")),
-                    _as_float(data.get("ld_rate_per_week")),
-                    _as_float(data.get("ld_cap")),
-                    _as_int(data.get("ld_claim_window_months")),
-                    _as_int(data.get("ack_days")),
-                    data.get("conditional_release_date"),
-                    _as_int(data.get("conditional_days_limit")),
-                    data.get("rush_order_clause"),
-                    data.get("shutdown_notice_deadline"),
-                    data.get("force_majeure_notes"),
-                    json.dumps(data.get("annex_prices") or [], ensure_ascii=False),
-                    json.dumps(data.get("part_xref") or {}, ensure_ascii=False),
-                    json.dumps(data.get("verbatim_clauses") or [], ensure_ascii=False),
-                    rel_path,
-                ),
-            )
+        if role == "contract" and supplier_id and not _is_draft_contract_path(rel_path):
+            _upsert_contract_terms(db, supplier_id, data, rel_path)
 
         db.conn.execute(
             """
@@ -625,33 +724,51 @@ async def _extract_one(
     async with sem:
         try:
             ext = abs_path.suffix.lower()
-            if ext == ".xlsx":
-                extra_text = _xlsx_to_text(abs_path)
-                prompt = _build_prompt(role, rel_path, supplier_id, extra_text=extra_text)
-                files = None
-            elif ext in MULTIMODAL_EXTS:
-                prompt = _build_prompt(role, rel_path, supplier_id)
-                files = [abs_path]
+            if role == "market_news" and ext == ".json":
+                raw = json.loads(abs_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+                    items = [x for x in raw["items"] if isinstance(x, dict)]
+                elif isinstance(raw, dict):
+                    items = [raw]
+                elif isinstance(raw, list):
+                    items = [x for x in raw if isinstance(x, dict)]
+                else:
+                    items = []
+                data = {
+                    "doc_type": "market_news",
+                    "items": items,
+                    "language": "en",
+                    "confidence": 1.0,
+                }
+                model_used = "deterministic-json"
             else:
-                extra_text = abs_path.read_text(encoding="utf-8", errors="replace")[:20000]
-                prompt = _build_prompt(role, rel_path, supplier_id, extra_text=extra_text)
-                files = None
+                if ext == ".xlsx":
+                    extra_text = _xlsx_to_text(abs_path)
+                    prompt = _build_prompt(role, rel_path, supplier_id, extra_text=extra_text)
+                    files = None
+                elif ext in MULTIMODAL_EXTS:
+                    prompt = _build_prompt(role, rel_path, supplier_id)
+                    files = [abs_path]
+                else:
+                    extra_text = abs_path.read_text(encoding="utf-8", errors="replace")[:20000]
+                    prompt = _build_prompt(role, rel_path, supplier_id, extra_text=extra_text)
+                    files = None
 
-            use_reasoning = role in ("contract", "policy", "org_chart", "inspection_report")
-            max_tokens = 8192 if role == "contract" else 4096
-            data, model_used = await gemini.generate_json(
-                prompt=prompt,
-                files=files,
-                reasoning=use_reasoning,
-                max_output_tokens=max_tokens,
-                temperature=0.0,
-            )
-            if isinstance(data, list):
-                data = data[0] if data and isinstance(data[0], dict) else {}
-            elif not isinstance(data, dict):
-                data = {}
-            if role == "receiving_scan":
-                data = _postprocess_receiving_scan(data)
+                use_reasoning = role in ("contract", "contract_amendment_draft", "policy", "org_chart", "inspection_report")
+                max_tokens = 8192 if role in ("contract", "contract_amendment_draft") else 4096
+                data, model_used = await gemini.generate_json(
+                    prompt=prompt,
+                    files=files,
+                    reasoning=use_reasoning,
+                    max_output_tokens=max_tokens,
+                    temperature=0.0,
+                )
+                if isinstance(data, list):
+                    data = data[0] if data and isinstance(data[0], dict) else {}
+                elif not isinstance(data, dict):
+                    data = {}
+                if role == "receiving_scan":
+                    data = _postprocess_receiving_scan(data)
 
             quotes = _normalize_quotes(role, data)
             raw_chunks = _build_rag_chunks(role, rel_path, supplier_id, data, quotes)
@@ -706,6 +823,7 @@ async def extract_priority_documents(
     extracted = sum(1 for ok, _, _ in results if ok)
     chunks_indexed = sum(n for ok, n, _ in results if ok)
     errors = [err for ok, _, err in results if not ok and err]
+    restored_contracts = _reconcile_active_contract_terms(db)
 
     db.log_audit(
         case_id=None,
@@ -716,6 +834,7 @@ async def extract_priority_documents(
             "skipped_done": skipped_done,
             "extracted": extracted,
             "chunks_indexed": chunks_indexed,
+            "restored_contracts": restored_contracts,
             "errors": errors,
         },
     )

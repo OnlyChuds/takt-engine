@@ -85,8 +85,76 @@ def _load_ignored_message_ids(db: TaktDB, data_dir: str | Path) -> set[str]:
     return ignored
 
 
+_SUBJECT_INTENT_PREFIXES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("liquidated damages", "ld claim", "penalty", "penalties", "§ 7"), ("ld_claim:",)),
+    (("price variance", "price drift", "price adjustment", "price increase", "price hike", "credit note", "annex a", "overcharge"), ("price_drift:", "price_notice:")),
+    (("shutdown", "holiday", "maintenance", "przestoj", "cny"), ("overdue_notice:", "line_stop:")),
+    (("incoterm", "exw", "ddp", "freight", "customs"), ("incoterm_clash:",)),
+    (("order confirmation", "missing oa", "acknowledgement", "acknowledgment"), ("missing_oa:",)),
+    (("schedule recovery", "schedule slip", "delivery slip", "delayed po"), ("delivery_slip:",)),
+    (("supply continuity", "expedite", "line-stop", "line stop", "stock cover", "carton"), ("line_stop:",)),
+    (("amendment", "redline", "waiver", "renewal", "lta", "expiry"), ("amendment_trap:", "contract_cliff:")),
+    (("aql", "porosity", "inspection", "8d", "quality"), ("aql_stock:",)),
+    (("scan mismatch", "migo", "phantom", "delivery note"), ("scan_mismatch:",)),
+]
+_ROUTING_STOPWORDS = {
+    "re", "fw", "fwd", "urgent", "notice", "request", "formal", "action",
+    "required", "with", "from", "that", "this", "your", "have", "will", "please",
+    "open", "line", "case", "order", "acme", "takt",
+}
+
+
+def _score_case_for_message(
+    case: sqlite3.Row,
+    subject: str,
+    body: str,
+    po_numbers: list[str],
+) -> int:
+    subj_low = (subject or "").lower()
+    body_low = (body or "").lower()
+    cid = str(case["case_id"] or "")
+    score = 0
+
+    for keywords, prefixes in _SUBJECT_INTENT_PREFIXES:
+        if any(kw in subj_low for kw in keywords):
+            if cid.startswith(prefixes):
+                score += 50
+            elif any(kw in f"{case['title'] or ''} {case['draft_subject'] or ''}".lower() for kw in keywords):
+                score += 20
+
+    case_po = str(case["po_number"] or "").strip()
+    if case_po and case_po in po_numbers:
+        score += 40
+    elif po_numbers:
+        hay_po = f"{case['summary'] or ''} {case['draft_body'] or ''}"
+        if any(po in hay_po for po in po_numbers):
+            score += 20
+
+    mat_id = str(case["material_id"] or "").strip()
+    if mat_id and (mat_id.lower() in subj_low or mat_id.lower() in body_low):
+        score += 15
+
+    subj_tokens = {
+        t for t in re.findall(r"[a-z0-9]{4,}", subj_low)
+        if t not in _ROUTING_STOPWORDS
+    }
+    case_tokens = set(
+        re.findall(r"[a-z0-9]{4,}", f"{case['title'] or ''} {case['draft_subject'] or ''}".lower())
+    )
+    score += 3 * len(subj_tokens & case_tokens)
+
+    st = str(case["status"] or "")
+    if st == "agent_sent":
+        score += 6
+    elif st == "reply_received":
+        score += 3
+    elif st == "open":
+        score += 1
+    return score
+
+
 def _match_case_for_message(db: TaktDB, msg: dict[str, Any]) -> sqlite3.Row | None:
-    """Match an inbound email to a case_id using header -> [Ref:] -> PO -> supplier email."""
+    """Match an inbound email to a case_id using header -> [Ref:] -> scored PO/supplier match."""
     from_email = (msg.get("from_email") or "").strip().lower()
     subject = msg.get("subject") or ""
     body = msg.get("body") or ""
@@ -135,71 +203,48 @@ def _match_case_for_message(db: TaktDB, msg: dict[str, Any]) -> sqlite3.Row | No
     if from_email in internal_emails and from_email not in supplier_emails:
         return None
 
-    # 3. PO number matching any known purchase_orders.po_number in DB
     known_pos = {
         str(r["po_number"]).strip()
         for r in db.conn.execute("SELECT DISTINCT po_number FROM purchase_orders WHERE COALESCE(po_number, '') != ''").fetchall()
     }
     po_numbers = [tok for tok in dict.fromkeys(_TOKEN_RE.findall(combined_text)) if tok in known_pos]
-    for po in po_numbers:
-        row = db.conn.execute(
-            """
-            SELECT *
-            FROM cases
-            WHERE po_number = ?
-              AND status IN ('agent_sent', 'reply_received', 'open')
-            ORDER BY
-              CASE status WHEN 'agent_sent' THEN 0 WHEN 'reply_received' THEN 1 ELSE 2 END,
-              updated_at DESC
-            LIMIT 1
-            """,
-            (po,),
-        ).fetchone()
-        if row is not None:
-            return row
 
-        row = db.conn.execute(
-            """
-            SELECT *
-            FROM cases
-            WHERE (summary LIKE ? OR draft_body LIKE ?)
-              AND status IN ('agent_sent', 'reply_received', 'open')
-            ORDER BY
-              CASE status WHEN 'agent_sent' THEN 0 WHEN 'reply_received' THEN 1 ELSE 2 END,
-              updated_at DESC
-            LIMIT 1
-            """,
-            (f"%{po}%", f"%{po}%"),
-        ).fetchone()
-        if row is not None:
-            return row
-
-    # 4. Sender email matching suppliers.contact_email
-    if from_email:
-        sup = db.conn.execute(
+    sup_row = (
+        db.conn.execute(
             "SELECT supplier_id FROM suppliers WHERE LOWER(contact_email) = LOWER(?) LIMIT 1",
             (from_email,),
         ).fetchone()
-        if sup is not None:
-            row = db.conn.execute(
+        if from_email
+        else None
+    )
+
+    candidates: list[sqlite3.Row] = []
+    if sup_row is not None:
+        candidates = db.conn.execute(
+            "SELECT * FROM cases WHERE supplier_id = ? ORDER BY updated_at DESC",
+            (sup_row["supplier_id"],),
+        ).fetchall()
+    elif po_numbers:
+        seen_ids: set[str] = set()
+        for po in po_numbers:
+            rows = db.conn.execute(
                 """
-                SELECT *
-                FROM cases
-                WHERE supplier_id = ?
-                ORDER BY
-                  CASE status
-                    WHEN 'agent_sent' THEN 0
-                    WHEN 'reply_received' THEN 1
-                    WHEN 'open' THEN 2
-                    ELSE 3
-                  END,
-                  updated_at DESC
-                LIMIT 1
+                SELECT * FROM cases
+                WHERE (po_number = ? OR summary LIKE ? OR draft_body LIKE ?)
+                  AND status IN ('agent_sent', 'reply_received', 'open')
                 """,
-                (sup["supplier_id"],),
-            ).fetchone()
-            if row is not None:
-                return row
+                (po, f"%{po}%", f"%{po}%"),
+            ).fetchall()
+            for r in rows:
+                if r["case_id"] not in seen_ids:
+                    seen_ids.add(r["case_id"])
+                    candidates.append(r)
+
+    if candidates:
+        return max(
+            candidates,
+            key=lambda r: (_score_case_for_message(r, subject, body, po_numbers), str(r["updated_at"] or "")),
+        )
 
     return None
 
@@ -248,6 +293,47 @@ async def generate_case_draft(
     )
     if not rag_chunks and case["supplier_id"]:
         rag_chunks = db.hybrid_search(query=search_terms, top_k=5)
+
+    # Pull up to 3 relevant market_news chunks for should-cost & logistics counter-arguments
+    news_rows = db.conn.execute(
+        "SELECT source_file, locator, content FROM doc_chunks WHERE doc_type = 'market_news'"
+    ).fetchall()
+    market_intel: list[dict[str, str]] = []
+    if news_rows:
+        sup_country = (supplier["country"] or "").strip().lower() if supplier else ""
+        sup_cat = (supplier["category"] or "").strip().lower() if supplier else ""
+        mat_desc = ""
+        if case["material_id"]:
+            crow = db.conn.execute(
+                "SELECT description FROM components WHERE component_id = ?",
+                (case["material_id"],),
+            ).fetchone()
+            if crow:
+                mat_desc = str(crow["description"] or "").lower()
+        intel_terms = set(re.findall(r"[a-z0-9]{4,}", f"{search_terms} {sup_cat} {mat_desc}".lower()))
+        if "aluminium" in intel_terms:
+            intel_terms.add("aluminum")
+        if "aluminum" in intel_terms:
+            intel_terms.add("aluminium")
+        scored_news: list[tuple[int, dict[str, str]]] = []
+        for nr in news_rows:
+            content_low = str(nr["content"] or "").lower()
+            hits = sum(1 for t in intel_terms if t in content_low)
+            if sup_country and f"regions: {sup_country}" in content_low:
+                hits += 2
+            if hits > 0:
+                scored_news.append(
+                    (
+                        hits,
+                        {
+                            "source_file": nr["source_file"],
+                            "locator": nr["locator"],
+                            "content": nr["content"],
+                        },
+                    )
+                )
+        scored_news.sort(key=lambda x: x[0], reverse=True)
+        market_intel = [item for _, item in scored_news[:3]]
 
     effective_to = (draft_to or case["draft_to"] or "").strip()
     supplier_email = (supplier["contact_email"] or "").strip() if supplier else ""
@@ -339,17 +425,17 @@ async def generate_case_draft(
     if conversation_history:
         if same_recipient_in_thread:
             thread_rule = (
-                "\n7. This is a FOLLOW-UP REPLY in an active thread with the same recipient. "
+                "\n8. This is a FOLLOW-UP REPLY in an active thread with the same recipient. "
                 "Directly address every claim, question, or commitment in their latest inbound message, "
                 "quote verbatim contract clauses/evidence when refuting pushback, and use a 'Re: ' subject aligned with the thread."
             )
         else:
             thread_rule = (
-                "\n7. This is an ESCALATION / REDIRECTION to a new recipient on an existing thread. "
+                "\n8. This is an ESCALATION / REDIRECTION to a new recipient on an existing thread. "
                 "Briefly summarize what happened in prior messages (e.g., OOO/pushback/commitments) "
                 "and state the exact decision, sign-off, or action required from this new recipient."
             )
-    extra_rule_idx = 8 if thread_rule else 7
+    extra_rule_idx = 9 if thread_rule else 8
     extra_rule = f"\n{extra_rule_idx}. Additional user instruction: {instruction}" if instruction else ""
 
     prompt = f"""You are Takt's procurement & supply-chain action agent drafting an operational/commercial email.
@@ -362,7 +448,8 @@ Strict rules:
 3. End the body with the subtle tracking tag: [Ref: {case_id}]
 4. Sign off appropriately on behalf of the case owner ({case["owner_name"] or "Procurement Team"}).
 5. NO-ATTACHMENT GUARDRAIL: Outbound emails are plain text with NO file attachments. Never write "attached", "please find attached", or "enclosed" — instead quote verbatim clauses/figures inline and cite the exact source filename or section.
-6. CLAUSE SCOPE VERIFICATION: Before invoking any contract clause (e.g., rush-order, LD, price-change), verify from the clause wording that it covers the specific material/category in this case and does not exclude it.{thread_rule}{extra_rule}
+6. CLAUSE SCOPE VERIFICATION: Before invoking any contract clause (e.g., rush-order, LD, price-change), verify from the clause wording that it covers the specific material/category in this case and does not exclude it.
+7. MARKET INTELLIGENCE & SHOULD-COST: If `market_intelligence` contains relevant commodity cost benchmarks, export-control delays, or carrier congestion, cite them quantitatively as should-cost or logistics counter-arguments (e.g., comparing raw-material index moves against supplier price-hike claims).{thread_rule}{extra_rule}
 
 Case Details:
 {json.dumps({
@@ -405,6 +492,9 @@ Decision Options:
 
 Relevant Document Chunks (Hybrid RAG):
 {json.dumps(rag_chunks, ensure_ascii=False, indent=2)}
+
+Market Intelligence (Live Commodity & Logistics Feeds):
+{json.dumps(market_intel, ensure_ascii=False, indent=2)}
 
 Return strictly valid JSON with keys:
 {{
