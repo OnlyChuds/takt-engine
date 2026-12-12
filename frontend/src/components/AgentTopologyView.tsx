@@ -181,9 +181,38 @@ export function AgentTopologyView({
     };
   }, [dashboard, cases, policies]);
 
+  const liveEmailDispatch = useMemo(() => {
+    const HOT_WINDOW_MS = 12_000;
+    const isFresh = (ts: string | null | undefined) => {
+      if (!ts) return false;
+      const parsed = Date.parse(ts);
+      if (Number.isNaN(parsed)) return false;
+      const age = nowMs - parsed;
+      return age >= -5000 && age <= HOT_WINDOW_MS;
+    };
+
+    for (const evt of recentEvents) {
+      if (evt.type === "email_sent" && isFresh(evt.timestamp)) {
+        const to = typeof evt.payload?.to === "string" ? evt.payload.to : null;
+        return { active: true, recipient: to };
+      }
+    }
+    for (const audit of dashboard?.recent_audit || []) {
+      if (audit.action === "approved_and_sent" && isFresh(audit.timestamp)) {
+        const to =
+          typeof audit.details?.to === "string" ? audit.details.to : null;
+        return { active: true, recipient: to };
+      }
+    }
+    return { active: false, recipient: null as string | null };
+  }, [dashboard?.recent_audit, nowMs, recentEvents]);
+
   const nodes: AgentNodeSpec[] = useMemo(() => {
     const syncWorking = busyAction === "sync";
-    const mailWorking = busyAction === "autopilot" || busyAction === "poll";
+    const mailWorking =
+      busyAction === "autopilot" ||
+      busyAction === "poll" ||
+      liveEmailDispatch.active;
 
     return [
       {
@@ -282,7 +311,9 @@ export function AgentTopologyView({
           : stats.activeThreads > 0 || stats.eligibleAutoCases.length > 0
           ? "active"
           : "standby",
-        statusLabel: mailWorking
+        statusLabel: liveEmailDispatch.active
+          ? "Sending"
+          : mailWorking
           ? "Executing"
           : stats.activeThreads > 0
           ? "Live Loop"
@@ -311,7 +342,7 @@ export function AgentTopologyView({
         icon: FileText,
       },
     ];
-  }, [busyAction, policies.length, stats]);
+  }, [busyAction, liveEmailDispatch.active, policies.length, stats]);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedId) || nodes[2],
@@ -614,6 +645,19 @@ export function AgentTopologyView({
               }
             />
 
+            {/* 8. Outbound Email Dispatch Arc (active when sending an email) */}
+            {liveEmailDispatch.active && (
+              <path
+                id="pipe-autopilot-outbound"
+                d="M 1082 152 C 1098 152, 1105 112, 1112 72"
+                fill="none"
+                stroke="#5856D6"
+                strokeWidth={2.75}
+                filter="url(#indigoGlow)"
+                className="agent-flow-line-fast"
+              />
+            )}
+
             {/* Animated Signal Packets along Live Hot Pipelines */}
             {pipeState.syncToReconcile === "hot" && (
               <circle r="4" fill="#5856D6" filter="url(#indigoGlow)">
@@ -685,6 +729,16 @@ export function AgentTopologyView({
               </circle>
             )}
 
+            {liveEmailDispatch.active && (
+              <circle r="4.5" fill="#5856D6" filter="url(#indigoGlow)">
+                <animateMotion
+                  dur="0.9s"
+                  repeatCount="indefinite"
+                  path="M 1082 152 C 1098 152, 1105 112, 1112 72"
+                />
+              </circle>
+            )}
+
             {/* Terminal Port Dots */}
             {[
               [282, 152],
@@ -752,6 +806,27 @@ export function AgentTopologyView({
                     aria-hidden="true"
                     className="agent-radar-pulse pointer-events-none absolute -inset-1 rounded-lg border border-[#5856D6]/40"
                   />
+                )}
+
+                {/* Outbound Mail Dispatch Ring & Flying Envelope Badge */}
+                {node.id === "autopilot" && liveEmailDispatch.active && (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className="agent-mail-ring pointer-events-none absolute -inset-1 rounded-lg border-2 border-[#5856D6]/55"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="agent-mail-fly pointer-events-none absolute -top-2 right-2 inline-flex items-center gap-1 rounded-full bg-[#5856D6] px-2 py-0.5 text-[10px] font-medium text-white shadow-[0_4px_12px_rgba(88,86,214,0.35)]"
+                    >
+                      <Send className="h-2.5 w-2.5" />
+                      <span>
+                        {liveEmailDispatch.recipient
+                          ? `Sent → ${liveEmailDispatch.recipient.split("@")[0]}`
+                          : "Email Sent"}
+                      </span>
+                    </span>
+                  </>
                 )}
 
                 <div className="flex items-start justify-between gap-2">
